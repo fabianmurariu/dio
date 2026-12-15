@@ -63,7 +63,7 @@ impl TypeInfo {
 /// - param_infos: Type info for each parameter
 /// - return_info: Type info for the return value
 /// - arg_values: One ABI leaf per logical parameter (storage pointer for aggregates)
-pub fn codegen_call(
+pub(crate) fn codegen_call(
     ctx: &mut CompilationContext,
     func_id: usize,
     param_infos: &[TypeInfo],
@@ -117,7 +117,7 @@ pub(crate) fn materialized_arg<S: Staged>(ctx: &mut CompilationContext, arg: S) 
 }
 
 /// Generate code to get a function's address (for returning function pointers)
-pub fn codegen_func_addr(ctx: &mut CompilationContext, func_id: usize) -> ValueId {
+pub(crate) fn codegen_func_addr(ctx: &mut CompilationContext, func_id: usize) -> ValueId {
     let func_ref = ctx.declare_func(func_id);
     ctx.func_addr(func_ref)
 }

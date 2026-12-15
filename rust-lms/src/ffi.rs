@@ -782,34 +782,38 @@ where
     }
 }
 
-/// ABI compatibility accepted only by `call_externN_unchecked`.
-///
-/// # Safety
-///
-/// `Self` and `Expected` must lower to identical argument ABI values. This
-/// witnesses representation only; the unchecked call's caller must still
-/// establish pointer validity, lifetime, and aliasing for any reference target.
+mod unchecked_arg_sealed {
+    /// `Self` and `E` lower to identical argument ABI values: the crate's list below.
+    pub trait Sealed<E> {}
+}
+
+/// ABI compatibility accepted only by `call_externN_unchecked`: `Self` lowers to the same
+/// argument ABI value as `Expected`. Sealed: the pairs are the crate's own claims. This
+/// witnesses representation only; the unchecked call's caller must still establish
+/// pointer validity, lifetime, and aliasing for any reference target.
 #[doc(hidden)]
-pub unsafe trait UncheckedExternArg<Expected: StagedType>: StagedType {}
+pub trait UncheckedExternArg<Expected: StagedType>: StagedType {}
 
-unsafe impl<T: StagedType> UncheckedExternArg<T> for T {}
+impl<T: StagedType + unchecked_arg_sealed::Sealed<E>, E: StagedType> UncheckedExternArg<E> for T {}
 
-unsafe impl<T: StagedType> UncheckedExternArg<SRef<T>> for SPtr<T> {}
-unsafe impl<T: StagedType> UncheckedExternArg<SRef<T>> for SMutPtr<T> {}
-unsafe impl<T: StagedType> UncheckedExternArg<SRefMut<T>> for SMutPtr<T> {}
-unsafe impl<T: StagedType> UncheckedExternArg<SRef<T>> for SRefMut<T> {}
+impl<T: StagedType> unchecked_arg_sealed::Sealed<T> for T {}
 
-unsafe impl<T: StagedType> UncheckedExternArg<SRef<Slice<T>>> for RawSlice<T> {}
-unsafe impl<T: StagedType> UncheckedExternArg<SRef<Slice<T>>> for RawSliceMut<T> {}
-unsafe impl<T: StagedType> UncheckedExternArg<SRefMut<Slice<T>>> for RawSliceMut<T> {}
-unsafe impl<T: StagedType> UncheckedExternArg<SRef<Slice<T>>> for SRefMut<Slice<T>> {}
+impl<T: StagedType> unchecked_arg_sealed::Sealed<SRef<T>> for SPtr<T> {}
+impl<T: StagedType> unchecked_arg_sealed::Sealed<SRef<T>> for SMutPtr<T> {}
+impl<T: StagedType> unchecked_arg_sealed::Sealed<SRefMut<T>> for SMutPtr<T> {}
+impl<T: StagedType> unchecked_arg_sealed::Sealed<SRef<T>> for SRefMut<T> {}
+
+impl<T: StagedType> unchecked_arg_sealed::Sealed<SRef<Slice<T>>> for RawSlice<T> {}
+impl<T: StagedType> unchecked_arg_sealed::Sealed<SRef<Slice<T>>> for RawSliceMut<T> {}
+impl<T: StagedType> unchecked_arg_sealed::Sealed<SRefMut<Slice<T>>> for RawSliceMut<T> {}
+impl<T: StagedType> unchecked_arg_sealed::Sealed<SRef<Slice<T>>> for SRefMut<Slice<T>> {}
 
 // The reverse direction: a slice reference handed to an extern declared with
 // `FatSlice<T>`/`FatSliceMut<T>`. Both lower to the identical `(ptr, len)`
 // argument pair.
-unsafe impl<T: StagedType> UncheckedExternArg<RawSlice<T>> for SRef<Slice<T>> {}
-unsafe impl<T: StagedType> UncheckedExternArg<RawSlice<T>> for SRefMut<Slice<T>> {}
-unsafe impl<T: StagedType> UncheckedExternArg<RawSliceMut<T>> for SRefMut<Slice<T>> {}
+impl<T: StagedType> unchecked_arg_sealed::Sealed<RawSlice<T>> for SRef<Slice<T>> {}
+impl<T: StagedType> unchecked_arg_sealed::Sealed<RawSlice<T>> for SRefMut<Slice<T>> {}
+impl<T: StagedType> unchecked_arg_sealed::Sealed<RawSliceMut<T>> for SRefMut<Slice<T>> {}
 
 /// Call an external function with 0 arguments. `Out` is the function's own
 /// return type (`S::Ret`), so callers never restate it.

@@ -273,7 +273,8 @@ unsafe impl<K: ByteKind> RuntimeResult for ByteView<K> {
 
 // SAFETY: the view and the table's address, as `RawByteView` lays them out. A long
 // value's table outlives the kernel: `RawByteView::new`'s contract.
-unsafe impl<K: ByteKind> ConstantType for ByteView<K> {
+impl<K: ByteKind> crate::types::constant_sealed::Sealed for ByteView<K> {}
+impl<K: ByteKind> ConstantType for ByteView<K> {
     fn codegen_constant(value: &RawByteView, ctx: &mut CompilationContext<'_>) -> RawValue {
         let view = u128::codegen_constant(&value.view, ctx);
         let buffers = const_ptr::<ByteBuffer>(value.buffers).codegen(ctx);

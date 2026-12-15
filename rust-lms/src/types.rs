@@ -471,15 +471,20 @@ pub unsafe trait StagedType {
     }
 }
 
+pub(crate) mod constant_sealed {
+    /// Only rust-lms's own types are constants: each `codegen_constant` must produce the
+    /// exact IR type and bit-level representation its [`StagedType`](super::StagedType)
+    /// declares, and that is the crate's claim to make.
+    pub trait Sealed {}
+}
+
 /// Types that can be compile-time constants.
 ///
 /// Not all StagedType values can be constants (e.g., function types cannot),
-/// so this is a separate trait.
-/// # Safety
-///
-/// [`Self::codegen_constant`] must produce the exact IR type and bit-level
-/// representation declared by [`StagedType`] and must represent `value`.
-pub unsafe trait ConstantType: StagedType {
+/// so this is a separate trait. Sealed: [`Self::codegen_constant`] must produce the exact
+/// IR type and bit-level representation declared by [`StagedType`], so only the crate's
+/// own types implement it.
+pub trait ConstantType: StagedType + constant_sealed::Sealed {
     /// Generate code for a constant value
     fn codegen_constant(value: &Self::RuntimeValue, ctx: &mut CompilationContext<'_>) -> RawValue;
 }
@@ -663,7 +668,9 @@ macro_rules! impl_int_staged_type {
             }
         }
 
-        unsafe impl ConstantType for $ty {
+        impl constant_sealed::Sealed for $ty {}
+
+        impl ConstantType for $ty {
             fn codegen_constant(value: &$ty, ctx: &mut CompilationContext<'_>) -> RawValue {
                 RawValue::scalar(ctx.iconst(Self::scalar_type(), *value as i64))
             }
@@ -694,7 +701,9 @@ unsafe impl StagedType for i64 {
     }
 }
 
-unsafe impl ConstantType for i64 {
+impl constant_sealed::Sealed for i64 {}
+
+impl ConstantType for i64 {
     fn codegen_constant(value: &i64, ctx: &mut CompilationContext<'_>) -> RawValue {
         RawValue::scalar(ctx.iconst(Self::scalar_type(), *value))
     }
@@ -718,7 +727,9 @@ unsafe impl StagedType for u64 {
     }
 }
 
-unsafe impl ConstantType for u64 {
+impl constant_sealed::Sealed for u64 {}
+
+impl ConstantType for u64 {
     fn codegen_constant(value: &u64, ctx: &mut CompilationContext<'_>) -> RawValue {
         RawValue::scalar(ctx.iconst(Self::scalar_type(), *value as i64))
     }
@@ -745,7 +756,8 @@ unsafe impl StagedType for i128 {
 /// A 128-bit constant, as its two 64-bit halves.
 macro_rules! impl_constant_128 {
     ($($ty:ty),+) => {$(
-        unsafe impl ConstantType for $ty {
+        impl constant_sealed::Sealed for $ty {}
+        impl ConstantType for $ty {
             fn codegen_constant(value: &$ty, ctx: &mut CompilationContext<'_>) -> RawValue {
                 let lo = ctx.iconst(ScalarType::I64, *value as i64);
                 let hi = ctx.iconst(ScalarType::I64, (*value >> 64) as i64);
@@ -793,7 +805,9 @@ unsafe impl StagedType for i32 {
     }
 }
 
-unsafe impl ConstantType for i32 {
+impl constant_sealed::Sealed for i32 {}
+
+impl ConstantType for i32 {
     fn codegen_constant(value: &i32, ctx: &mut CompilationContext<'_>) -> RawValue {
         RawValue::scalar(ctx.iconst(Self::scalar_type(), *value as i64))
     }
@@ -817,7 +831,9 @@ unsafe impl StagedType for u32 {
     }
 }
 
-unsafe impl ConstantType for u32 {
+impl constant_sealed::Sealed for u32 {}
+
+impl ConstantType for u32 {
     fn codegen_constant(value: &u32, ctx: &mut CompilationContext<'_>) -> RawValue {
         RawValue::scalar(ctx.iconst(Self::scalar_type(), *value as i64))
     }
@@ -841,7 +857,9 @@ unsafe impl StagedType for f32 {
     }
 }
 
-unsafe impl ConstantType for f32 {
+impl constant_sealed::Sealed for f32 {}
+
+impl ConstantType for f32 {
     fn codegen_constant(value: &f32, ctx: &mut CompilationContext<'_>) -> RawValue {
         RawValue::scalar(ctx.f32const(*value))
     }
@@ -865,7 +883,9 @@ unsafe impl StagedType for bool {
     }
 }
 
-unsafe impl ConstantType for bool {
+impl constant_sealed::Sealed for bool {}
+
+impl ConstantType for bool {
     fn codegen_constant(value: &bool, ctx: &mut CompilationContext<'_>) -> RawValue {
         RawValue::scalar(ctx.iconst(Self::scalar_type(), if *value { 1 } else { 0 }))
     }
@@ -889,7 +909,9 @@ unsafe impl StagedType for f64 {
     }
 }
 
-unsafe impl ConstantType for f64 {
+impl constant_sealed::Sealed for f64 {}
+
+impl ConstantType for f64 {
     fn codegen_constant(value: &f64, ctx: &mut CompilationContext<'_>) -> RawValue {
         RawValue::scalar(ctx.f64const(*value))
     }
@@ -913,7 +935,9 @@ unsafe impl StagedType for () {
     }
 }
 
-unsafe impl ConstantType for () {
+impl constant_sealed::Sealed for () {}
+
+impl ConstantType for () {
     fn codegen_constant(_value: &(), ctx: &mut CompilationContext<'_>) -> RawValue {
         RawValue::scalar(ctx.iconst(Self::scalar_type(), 0))
     }

@@ -5,11 +5,7 @@
 //! - `VarRef<T>`: Typed variable references (just indices, Copy-able)
 //! - `Const<T>`: Typed constants (Copy-able)
 
-use std::{
-    collections::HashMap,
-    marker::PhantomData,
-    ops::{Deref, DerefMut},
-};
+use std::{collections::HashMap, marker::PhantomData};
 
 // Entity types named only by the opaque handles' Cranelift conversions below. Cranelift's
 // `Value` is aliased so the neutral AST-level `Value` (defined below) owns the bare name.
@@ -32,20 +28,25 @@ pub struct ValueId {
     ty: ScalarType,
 }
 
-/// A neutral staged value — the result of [`Staged::codegen`] and the AST-level currency.
+/// An untyped neutral value: the crate's plumbing under [`Value<T>`].
 ///
-/// A `Value` is a value's *shape* ([`Shape`]), tracked by the neutral layer itself:
+/// A value's *shape* ([`Shape`]), tracked by the neutral layer itself:
 ///
-/// - [`Scalar`](Value::Scalar) — one backend SSA leaf ([`ValueId`]): a scalar, a unit, or
-///   the pointer to a value held in memory.
-/// - [`Leaves`](Value::Leaves) — several SSA leaves held directly: a slice's `(data ptr,
-///   len)`, a small struct's fields. On Cranelift these are registers; on LLVM SSA values.
-///   Written to memory only where canonical storage is required (an ABI boundary, a store
-///   through a pointer, a field address).
+/// - [`Scalar`](RawValue::Scalar) — one backend SSA leaf ([`ValueId`]): a scalar, a unit,
+///   or the pointer to a value held in memory.
+/// - [`Leaves`](RawValue::Leaves) — several SSA leaves held directly: a slice's `(data
+///   ptr, len)`, a small struct's fields. On Cranelift these are registers; on LLVM SSA
+///   values. Written to memory only where canonical storage is required (an ABI boundary,
+///   a store through a pointer, a field address).
 ///
-/// Backends still speak only in leaves — a `Value` is composed/destructured entirely in the
+/// Backends still speak only in leaves — a value is composed/destructured entirely in the
 /// neutral layer.
+///
+/// Public only because the sealed numeric and constant traits pass it through their
+/// codegen hooks. Nothing outside the crate can turn one into a [`Value<T>`], so it
+/// cannot reach a [`Staged::codegen`] result.
 #[derive(Clone, Copy, Debug)]
+#[doc(hidden)]
 pub enum RawValue {
     Scalar(ValueId),
     Leaves(Inline<ValueId>),
@@ -585,15 +586,38 @@ pub trait Backend {
 
 // `CompilationContext` derefs to its backend so `ctx.<op>()` routes there with no
 // per-op delegators. Its own inherent methods (below) and fields take precedence.
-impl<'c> Deref for CompilationContext<'c> {
-    type Target = dyn Backend + 'c;
-    fn deref(&self) -> &Self::Target {
-        &*self.backend
+impl CompilationContext<'_> {
+    // Backend operations with no neutral check to add, forwarded so the backend itself
+    // stays private to the crate.
+    pub(crate) fn switch_to_block(&mut self, block: BlockHandle) {
+        self.backend.switch_to_block(block)
     }
-}
-impl<'c> DerefMut for CompilationContext<'c> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut *self.backend
+    pub(crate) fn seal_block(&mut self, block: BlockHandle) {
+        self.backend.seal_block(block)
+    }
+    pub(crate) fn alloc_stack_slot(&mut self, size: u32, align_shift: u8) -> StackSlotId {
+        self.backend.alloc_stack_slot(size, align_shift)
+    }
+    pub(crate) fn import_signature(&mut self, sig: &SigSpec) -> SigRefId {
+        self.backend.import_signature(sig)
+    }
+    pub(crate) fn declare_func(&mut self, func_id: usize) -> FuncRefId {
+        self.backend.declare_func(func_id)
+    }
+    pub(crate) fn declare_extern_func(&mut self, extern_id: usize) -> FuncRefId {
+        self.backend.declare_extern_func(extern_id)
+    }
+    pub(crate) fn ctz(&mut self, a: ValueId) -> ValueId {
+        self.backend.ctz(a)
+    }
+    pub(crate) fn clz(&mut self, a: ValueId) -> ValueId {
+        self.backend.clz(a)
+    }
+    pub(crate) fn popcnt(&mut self, a: ValueId) -> ValueId {
+        self.backend.popcnt(a)
+    }
+    pub(crate) fn bswap(&mut self, a: ValueId) -> ValueId {
+        self.backend.bswap(a)
     }
 }
 
@@ -673,7 +697,7 @@ impl<'c> CompilationContext<'c> {
     // These inherent methods are the checked neutral operation boundary. They shadow the
     // backend methods exposed through `Deref`, validate neutral types once, then delegate.
     #[doc(hidden)]
-    pub fn iconst(&mut self, ty: ScalarType, imm: i64) -> ValueId {
+    pub(crate) fn iconst(&mut self, ty: ScalarType, imm: i64) -> ValueId {
         assert!(
             ty.is_integer() || ty == ScalarType::Bool,
             "iconst: expected an integer or Bool result type, found {ty:?}"
@@ -686,19 +710,19 @@ impl<'c> CompilationContext<'c> {
     }
 
     #[doc(hidden)]
-    pub fn null_ptr(&mut self) -> ValueId {
+    pub(crate) fn null_ptr(&mut self) -> ValueId {
         let result = self.backend.null_ptr();
         expect_type(result, ScalarType::Ptr, "null_ptr")
     }
 
     #[doc(hidden)]
-    pub fn f64const(&mut self, value: f64) -> ValueId {
+    pub(crate) fn f64const(&mut self, value: f64) -> ValueId {
         let result = self.backend.f64const(value);
         expect_type(result, ScalarType::F64, "f64const")
     }
 
     #[doc(hidden)]
-    pub fn f32const(&mut self, value: f32) -> ValueId {
+    pub(crate) fn f32const(&mut self, value: f32) -> ValueId {
         let result = self.backend.f32const(value);
         expect_type(result, ScalarType::F32, "f32const")
     }
@@ -726,7 +750,7 @@ impl<'c> CompilationContext<'c> {
     checked_binary_op!(ushr, bitwise_binary);
 
     #[doc(hidden)]
-    pub fn icmp(&mut self, cc: IntCmp, a: ValueId, b: ValueId) -> ValueId {
+    pub(crate) fn icmp(&mut self, cc: IntCmp, a: ValueId, b: ValueId) -> ValueId {
         let ty = same_type(a, b, "icmp");
         assert!(
             ty.is_integer() || matches!(ty, ScalarType::Bool | ScalarType::Ptr),
@@ -743,7 +767,7 @@ impl<'c> CompilationContext<'c> {
     }
 
     #[doc(hidden)]
-    pub fn icmp_imm(&mut self, cc: IntCmp, value: ValueId, imm: i64) -> ValueId {
+    pub(crate) fn icmp_imm(&mut self, cc: IntCmp, value: ValueId, imm: i64) -> ValueId {
         let ty = value.scalar_type();
         assert!(
             ty.is_integer() || matches!(ty, ScalarType::Bool | ScalarType::Ptr),
@@ -760,14 +784,14 @@ impl<'c> CompilationContext<'c> {
     }
 
     #[doc(hidden)]
-    pub fn fcmp(&mut self, cc: FloatCmp, a: ValueId, b: ValueId) -> ValueId {
+    pub(crate) fn fcmp(&mut self, cc: FloatCmp, a: ValueId, b: ValueId) -> ValueId {
         float_binary(a, b, "fcmp");
         let result = self.backend.fcmp(cc, a, b);
         expect_type(result, ScalarType::Bool, "fcmp")
     }
 
     #[doc(hidden)]
-    pub fn select(&mut self, cond: ValueId, a: ValueId, b: ValueId) -> ValueId {
+    pub(crate) fn select(&mut self, cond: ValueId, a: ValueId, b: ValueId) -> ValueId {
         expect_type(cond, ScalarType::Bool, "select condition");
         let ty = same_type(a, b, "select");
         let result = self.backend.select(cond, a, b);
@@ -782,7 +806,7 @@ impl<'c> CompilationContext<'c> {
     }
 
     #[doc(hidden)]
-    pub fn sextend(&mut self, to: ScalarType, value: ValueId) -> ValueId {
+    pub(crate) fn sextend(&mut self, to: ScalarType, value: ValueId) -> ValueId {
         let from = value.scalar_type();
         Self::check_integer_cast(from, to, "sextend");
         assert!(
@@ -794,7 +818,7 @@ impl<'c> CompilationContext<'c> {
     }
 
     #[doc(hidden)]
-    pub fn uextend(&mut self, to: ScalarType, value: ValueId) -> ValueId {
+    pub(crate) fn uextend(&mut self, to: ScalarType, value: ValueId) -> ValueId {
         let from = value.scalar_type();
         Self::check_integer_cast(from, to, "uextend");
         assert!(
@@ -806,7 +830,7 @@ impl<'c> CompilationContext<'c> {
     }
 
     #[doc(hidden)]
-    pub fn ireduce(&mut self, to: ScalarType, value: ValueId) -> ValueId {
+    pub(crate) fn ireduce(&mut self, to: ScalarType, value: ValueId) -> ValueId {
         let from = value.scalar_type();
         Self::check_integer_cast(from, to, "ireduce");
         assert!(
@@ -818,7 +842,7 @@ impl<'c> CompilationContext<'c> {
     }
 
     #[doc(hidden)]
-    pub fn iconcat(&mut self, lo: ValueId, hi: ValueId) -> ValueId {
+    pub(crate) fn iconcat(&mut self, lo: ValueId, hi: ValueId) -> ValueId {
         expect_type(lo, ScalarType::I64, "iconcat");
         expect_type(hi, ScalarType::I64, "iconcat");
         let result = self.backend.iconcat(lo, hi);
@@ -826,7 +850,7 @@ impl<'c> CompilationContext<'c> {
     }
 
     #[doc(hidden)]
-    pub fn fcvt_from_sint(&mut self, to: ScalarType, value: ValueId) -> ValueId {
+    pub(crate) fn fcvt_from_sint(&mut self, to: ScalarType, value: ValueId) -> ValueId {
         assert!(
             value.scalar_type().is_integer() && to.is_float(),
             "fcvt_from_sint: expected integer -> float, found {:?} -> {to:?}",
@@ -837,7 +861,7 @@ impl<'c> CompilationContext<'c> {
     }
 
     #[doc(hidden)]
-    pub fn fpromote(&mut self, to: ScalarType, value: ValueId) -> ValueId {
+    pub(crate) fn fpromote(&mut self, to: ScalarType, value: ValueId) -> ValueId {
         let from = value.scalar_type();
         assert!(
             from.is_float() && to.is_float() && from.bit_width() < to.bit_width(),
@@ -848,7 +872,7 @@ impl<'c> CompilationContext<'c> {
     }
 
     #[doc(hidden)]
-    pub fn fcvt_from_uint(&mut self, to: ScalarType, value: ValueId) -> ValueId {
+    pub(crate) fn fcvt_from_uint(&mut self, to: ScalarType, value: ValueId) -> ValueId {
         assert!(
             value.scalar_type().is_integer() && to.is_float(),
             "fcvt_from_uint: expected integer -> float, found {:?} -> {to:?}",
@@ -859,7 +883,7 @@ impl<'c> CompilationContext<'c> {
     }
 
     #[doc(hidden)]
-    pub fn bitcast(&mut self, to: ScalarType, value: ValueId) -> ValueId {
+    pub(crate) fn bitcast(&mut self, to: ScalarType, value: ValueId) -> ValueId {
         let from = value.scalar_type();
         assert!(
             (from.is_integer() || from.is_float()) && (to.is_integer() || to.is_float()),
@@ -875,46 +899,52 @@ impl<'c> CompilationContext<'c> {
     }
 
     #[doc(hidden)]
-    pub fn load(&mut self, ty: ScalarType, ptr: ValueId, offset: i32) -> ValueId {
+    pub(crate) fn load(&mut self, ty: ScalarType, ptr: ValueId, offset: i32) -> ValueId {
         expect_type(ptr, ScalarType::Ptr, "load pointer");
         let result = self.backend.load(ty, ptr, offset, self.load_kind);
         expect_type(result, ty, "load")
     }
 
     #[doc(hidden)]
-    pub fn load_unaligned(&mut self, ty: ScalarType, ptr: ValueId, offset: i32) -> ValueId {
+    pub(crate) fn load_unaligned(&mut self, ty: ScalarType, ptr: ValueId, offset: i32) -> ValueId {
         expect_type(ptr, ScalarType::Ptr, "load pointer");
         let result = self.backend.load_unaligned(ty, ptr, offset, self.load_kind);
         expect_type(result, ty, "load")
     }
 
     #[doc(hidden)]
-    pub fn store(&mut self, value: ValueId, ptr: ValueId, offset: i32) {
+    pub(crate) fn store(&mut self, value: ValueId, ptr: ValueId, offset: i32) {
         expect_type(ptr, ScalarType::Ptr, "store pointer");
         self.backend.store(value, ptr, offset);
     }
 
     #[doc(hidden)]
-    pub fn store_unaligned(&mut self, value: ValueId, ptr: ValueId, offset: i32) {
+    pub(crate) fn store_unaligned(&mut self, value: ValueId, ptr: ValueId, offset: i32) {
         expect_type(ptr, ScalarType::Ptr, "store pointer");
         self.backend.store_unaligned(value, ptr, offset);
     }
 
     #[doc(hidden)]
-    pub fn stack_addr(&mut self, slot: StackSlotId, offset: i32) -> ValueId {
+    pub(crate) fn stack_addr(&mut self, slot: StackSlotId, offset: i32) -> ValueId {
         let result = self.backend.stack_addr(slot, offset);
         expect_type(result, ScalarType::Ptr, "stack_addr")
     }
 
     #[doc(hidden)]
-    pub fn copy_nonoverlapping(&mut self, dst: ValueId, src: ValueId, size: usize, align: usize) {
+    pub(crate) fn copy_nonoverlapping(
+        &mut self,
+        dst: ValueId,
+        src: ValueId,
+        size: usize,
+        align: usize,
+    ) {
         expect_type(dst, ScalarType::Ptr, "copy_nonoverlapping destination");
         expect_type(src, ScalarType::Ptr, "copy_nonoverlapping source");
         self.backend.copy_nonoverlapping(dst, src, size, align);
     }
 
     #[doc(hidden)]
-    pub fn ptr_offset_bytes(&mut self, ptr: ValueId, offset: ValueId) -> ValueId {
+    pub(crate) fn ptr_offset_bytes(&mut self, ptr: ValueId, offset: ValueId) -> ValueId {
         expect_type(ptr, ScalarType::Ptr, "ptr_offset_bytes pointer");
         expect_type(offset, ScalarType::I64, "ptr_offset_bytes offset");
         let result = self.backend.ptr_offset_bytes(ptr, offset);
@@ -922,21 +952,21 @@ impl<'c> CompilationContext<'c> {
     }
 
     #[doc(hidden)]
-    pub fn ptr_offset_const(&mut self, ptr: ValueId, bytes: i64) -> ValueId {
+    pub(crate) fn ptr_offset_const(&mut self, ptr: ValueId, bytes: i64) -> ValueId {
         expect_type(ptr, ScalarType::Ptr, "ptr_offset_const pointer");
         let result = self.backend.ptr_offset_const(ptr, bytes);
         expect_type(result, ScalarType::Ptr, "ptr_offset_const")
     }
 
     #[doc(hidden)]
-    pub fn addr_to_ptr(&mut self, addr: ValueId) -> ValueId {
+    pub(crate) fn addr_to_ptr(&mut self, addr: ValueId) -> ValueId {
         expect_type(addr, ScalarType::I64, "addr_to_ptr address");
         let result = self.backend.addr_to_ptr(addr);
         expect_type(result, ScalarType::Ptr, "addr_to_ptr")
     }
 
     #[doc(hidden)]
-    pub fn append_block_param(&mut self, block: BlockHandle, ty: ScalarType) -> ValueId {
+    pub(crate) fn append_block_param(&mut self, block: BlockHandle, ty: ScalarType) -> ValueId {
         let result = self.backend.append_block_param(block, ty);
         self.block_params
             .get_mut(&block)
@@ -946,7 +976,12 @@ impl<'c> CompilationContext<'c> {
     }
 
     #[doc(hidden)]
-    pub fn block_param(&mut self, block: BlockHandle, index: usize, ty: ScalarType) -> ValueId {
+    pub(crate) fn block_param(
+        &mut self,
+        block: BlockHandle,
+        index: usize,
+        ty: ScalarType,
+    ) -> ValueId {
         let actual = *self
             .block_params
             .get(&block)
@@ -962,7 +997,7 @@ impl<'c> CompilationContext<'c> {
     }
 
     #[doc(hidden)]
-    pub fn create_block(&mut self) -> BlockHandle {
+    pub(crate) fn create_block(&mut self) -> BlockHandle {
         let block = self.backend.create_block();
         assert!(
             self.block_params.insert(block, Vec::new()).is_none(),
@@ -989,13 +1024,13 @@ impl<'c> CompilationContext<'c> {
     }
 
     #[doc(hidden)]
-    pub fn jump(&mut self, target: BlockHandle, args: &[ValueId]) {
+    pub(crate) fn jump(&mut self, target: BlockHandle, args: &[ValueId]) {
         self.check_block_args("jump", target, args);
         self.backend.jump(target, args);
     }
 
     #[doc(hidden)]
-    pub fn brif(
+    pub(crate) fn brif(
         &mut self,
         cond: ValueId,
         then_block: BlockHandle,
@@ -1015,13 +1050,18 @@ impl<'c> CompilationContext<'c> {
     }
 
     #[doc(hidden)]
-    pub fn br_table(&mut self, index: ValueId, default: BlockHandle, targets: &[BlockHandle]) {
+    pub(crate) fn br_table(
+        &mut self,
+        index: ValueId,
+        default: BlockHandle,
+        targets: &[BlockHandle],
+    ) {
         expect_type(index, ScalarType::I32, "br_table");
         self.backend.br_table(index, default, targets);
     }
 
     #[doc(hidden)]
-    pub fn declare_var(&mut self, ty: ScalarType) -> VarHandle {
+    pub(crate) fn declare_var(&mut self, ty: ScalarType) -> VarHandle {
         let var = self.backend.declare_var(ty);
         assert_eq!(
             var.scalar_type(),
@@ -1032,19 +1072,19 @@ impl<'c> CompilationContext<'c> {
     }
 
     #[doc(hidden)]
-    pub fn def_var(&mut self, var: VarHandle, value: ValueId) {
+    pub(crate) fn def_var(&mut self, var: VarHandle, value: ValueId) {
         expect_type(value, var.scalar_type(), "def_var");
         self.backend.def_var(var, value);
     }
 
     #[doc(hidden)]
-    pub fn use_var(&mut self, var: VarHandle) -> ValueId {
+    pub(crate) fn use_var(&mut self, var: VarHandle) -> ValueId {
         let result = self.backend.use_var(var);
         expect_type(result, var.scalar_type(), "use_var")
     }
 
     #[doc(hidden)]
-    pub fn call(&mut self, func: FuncRefId, args: &[ValueId]) -> Option<ValueId> {
+    pub(crate) fn call(&mut self, func: FuncRefId, args: &[ValueId]) -> Option<ValueId> {
         let result = self.backend.call(func, args);
         assert_eq!(
             result.map(ValueId::scalar_type),
@@ -1055,7 +1095,7 @@ impl<'c> CompilationContext<'c> {
     }
 
     #[doc(hidden)]
-    pub fn call_indirect(
+    pub(crate) fn call_indirect(
         &mut self,
         sig: SigRefId,
         callee: ValueId,
@@ -1072,7 +1112,7 @@ impl<'c> CompilationContext<'c> {
     }
 
     #[doc(hidden)]
-    pub fn func_addr(&mut self, func: FuncRefId) -> ValueId {
+    pub(crate) fn func_addr(&mut self, func: FuncRefId) -> ValueId {
         let result = self.backend.func_addr(func);
         expect_type(result, ScalarType::Ptr, "func_addr")
     }
