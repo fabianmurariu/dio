@@ -276,6 +276,20 @@ Exit: one regression test per hole; no new `unsafe`.
 
 ### M1: Pointers aligned by construction (R3)
 
+**Status: done** (2026-12-15). As planned, with these differences:
+
+- `stack_alloc` (untyped 8-aligned bytes, only ever re-typed) is removed; `stack_array`
+  sizes its slot from the runtime type's Rust layout, so it can hold an `Opaque<T>`.
+  The chunked slot and the reused-slot `COption` are now allocated typed. sql-gen's
+  grouping used `stack_alloc` for one packed key record: `RecordLayout::stack_record`
+  replaces it.
+- `ConstPtr::from_addr_unchecked` is private: `const_ptr`/`const_mut_ptr` are the only
+  ways to bake an address.
+- Four aligned casts remain, each in the one helper that projects its kind of memory:
+  a record field (`DynamicRecord`/`RecordRef`), the `SVec` buffer, the chunked buffer.
+- The count barely moves: M1 is about the guarantee (`ptr_cast` cannot misalign, a
+  baked pointer is aligned, `ptr_offset` is safe). The bulk of the cut is M2–M5.
+
 1. `const` alignment assertion in `ptr_cast`/`ptr_cast_mut`; add `unsafe fn
    ptr_cast_aligned` for the over-aligning case and migrate its callers.
 2. `const_ptr`/`const_mut_ptr` assert that the baked address is aligned.
@@ -428,11 +442,11 @@ tokens in code (not comments).
 
 | | today | after M0 | M1 | M2 | M3 | M4 | M5 | target |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| rust-lms src | 513 | 516 | | | | | | ≤ 90 |
-| rust-lms-derive (templates) | 21 | 22 | | | | | | ≤ 20 |
-| rust-lms-std src | 82 | 82 | | | | | | ≤ 15 |
-| arrow-lms src | 61 | 61 | | | | | | ≤ 10 |
-| all tests + benches | 360 | 370 | | | | | | ≤ 20 |
+| rust-lms src | 513 | 516 | 502 | | | | | ≤ 90 |
+| rust-lms-derive (templates) | 21 | 22 | 22 | | | | | ≤ 20 |
+| rust-lms-std src | 82 | 82 | 80 | | | | | ≤ 15 |
+| arrow-lms src | 61 | 61 | 62 | | | | | ≤ 10 |
+| all tests + benches | 360 | 370 | 370 | | | | | ≤ 20 |
 
 What legitimately remains:
 
