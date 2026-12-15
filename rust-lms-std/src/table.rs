@@ -106,7 +106,7 @@ impl EntryLayout {
     }
 
     /// Reserves one of the caller's fields.
-    pub fn field<T: StagedType + CopyType + 'static>(&mut self) -> FieldId<T> {
+    pub fn field<T: StagedType + CopyType + ZeroValid + 'static>(&mut self) -> FieldId<T> {
         self.record.field()
     }
 

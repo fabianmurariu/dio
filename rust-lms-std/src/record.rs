@@ -75,7 +75,18 @@ impl RecordLayout {
 
     /// Reserve the next field of staged type `T`, returning its typed, layout-bound
     /// token. The field is placed at the next `T`-aligned offset.
-    pub fn field<T: StagedType + CopyType + 'static>(&mut self) -> FieldId<T> {
+    ///
+    /// `T` must be [`ZeroValid`]: stack records and fresh table entries start zeroed, so
+    /// a reference field would start as a null `&T`.
+    ///
+    /// ```compile_fail
+    /// use rust_lms::prelude::*;
+    /// use rust_lms_std::RecordLayout;
+    ///
+    /// let mut layout = RecordLayout::new();
+    /// let _f = layout.field::<SRef<i64>>();
+    /// ```
+    pub fn field<T: StagedType + CopyType + ZeroValid + 'static>(&mut self) -> FieldId<T> {
         let a = T::align_of().max(1);
         let offset = align_up(self.size, a);
         let index = self.count;

@@ -10,7 +10,7 @@ use crate::{
 };
 
 use crate::{
-    label::{Label, zeroed},
+    label::{Label, placeholder},
     staged::IntoStaged,
 };
 
@@ -703,7 +703,7 @@ pub trait StagedIterator: Sized {
         O: StagedOpt + 'static,
         O::Item: CopyType + 'static,
     {
-        let result = ctx.var(zeroed::<O::Item>());
+        let result = ctx.var(placeholder::<O::Item>());
         let found = ctx.var(false);
         self.for_each(ctx, move |ctx, elem| {
             f(ctx, elem).eliminate(
@@ -766,8 +766,8 @@ where
     KE: Staged<Out = K> + 'static,
     K: Ordered,
 {
-    let best = ctx.var(zeroed::<I::Item>());
-    let best_key = ctx.var(zeroed::<K>());
+    let best = ctx.var(placeholder::<I::Item>());
+    let best_key = ctx.var(placeholder::<K>());
     let found = ctx.var(false);
     iter.for_each(ctx, move |ctx, elem| {
         let k = ctx.bind(key(ctx, elem));

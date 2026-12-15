@@ -2,7 +2,7 @@
 
 use crate::{
     ctx::Ctx,
-    label::{Label, zeroed},
+    label::{Label, placeholder},
     num::{Ordered, eq},
     staged::{Staged, Var},
     types::{CopyType, StagedType},
@@ -39,7 +39,7 @@ where
         DedupCursor {
             inner: self.inner.open(ctx),
             key: self.key,
-            last: ctx.var(zeroed::<K>()),
+            last: ctx.var(placeholder::<K>()),
             seen: ctx.var(false),
         }
     }

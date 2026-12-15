@@ -498,6 +498,70 @@ pub unsafe trait ConstantType: StagedType {
 /// must have ordinary Rust copy semantics.
 pub unsafe trait CopyType: StagedType<RuntimeValue: Copy> + Copy {}
 
+/// Staged types whose all-zero bit pattern is a valid value: integers, floats, `bool`,
+/// `()`, raw pointers (null), and structs of those (`#[derive(StagedType)]` implements
+/// it when every field is `ZeroValid`). References and slices are not: a zeroed one is
+/// a null `&T`.
+///
+/// What [`zeroed`](crate::label::zeroed), zero-filled stack records and fresh hash-table
+/// entries require of their fields.
+///
+/// ```compile_fail
+/// use rust_lms::prelude::*;
+/// use rust_lms::label::zeroed;
+///
+/// // A null `&i64` handed to the host.
+/// fn null_ref() -> impl Staged<Out = SRef<i64>> {
+///     zeroed::<SRef<i64>>()
+/// }
+/// ```
+///
+/// A derived struct is `ZeroValid` only when all its fields are:
+///
+/// ```
+/// use rust_lms::prelude::*;
+/// use rust_lms::label::zeroed;
+///
+/// #[repr(C)]
+/// #[derive(Clone, Copy, StagedType)]
+/// struct Point { x: i64, y: f64 }
+///
+/// fn main() {
+///     let _ = zeroed::<Point>();
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use rust_lms::prelude::*;
+/// use rust_lms::label::zeroed;
+///
+/// #[repr(C)]
+/// #[derive(Clone, Copy, StagedType)]
+/// struct Holder {
+///     #[staged(SRef<i64>)]
+///     r: *const i64,
+/// }
+///
+/// fn main() {
+///     let _ = zeroed::<Holder>();
+/// }
+/// ```
+///
+/// # Safety
+///
+/// `size_of::<Self::RuntimeValue>()` zero bytes must be a valid `Self::RuntimeValue`, and a
+/// valid value of the staged type for every staged operation on it.
+pub unsafe trait ZeroValid: StagedType {}
+
+macro_rules! impl_zero_valid {
+    ($($ty:ty),+ $(,)?) => {$(
+        // SAFETY: zero is a valid integer, float (+0.0), `false` and `()`.
+        unsafe impl ZeroValid for $ty {}
+    )+};
+}
+
+impl_zero_valid!(i8, u8, i16, u16, i32, u32, i64, u64, i128, u128, f32, f64, bool, ());
+
 mod direct_value_sealed {
     pub trait Sealed {}
 }

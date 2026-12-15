@@ -24,7 +24,7 @@ use std::marker::PhantomData;
 use crate::{
     ctx::Ctx,
     ffi::stack_array,
-    label::{Label, zeroed},
+    label::{Label, placeholder},
     num::{Ordered, add, eq, ge, int_cast, le, lt, select, shl, shr, sub},
     refer::{SMutPtr, SPtr, SRef, load, load_mut, ptr_cast_mut, ptr_offset, ptr_offset_mut, store},
     slice::{Slice, SliceOps},
@@ -92,9 +92,9 @@ where
 {
     fn vars(ctx: &Ctx) -> Self {
         Self {
-            key: ctx.var(zeroed::<K>()),
-            key_end: ctx.var(zeroed::<SPtr<K>>()),
-            value_end: ctx.var(zeroed::<SPtr<V>>()),
+            key: ctx.var(placeholder::<K>()),
+            key_end: ctx.var(placeholder::<SPtr<K>>()),
+            value_end: ctx.var(placeholder::<SPtr<V>>()),
             left: ctx.var(0u64),
         }
     }

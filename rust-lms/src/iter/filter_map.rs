@@ -2,7 +2,7 @@
 
 use crate::{
     ctx::Ctx,
-    label::{Label, zeroed},
+    label::{Label, placeholder},
     staged::Var,
     staged_opt::StagedOpt,
 };
@@ -72,7 +72,7 @@ where
                 close = Some(c);
                 f(ctx, elem).eliminate(ctx, |ctx, v| ctx.goto(got, v), |ctx| ctx.again(again));
             });
-            zeroed::<O::Item>()
+            placeholder::<O::Item>()
         });
         (value, close.expect("the inner step is staged exactly once"))
     }

@@ -162,7 +162,7 @@ pub mod prelude {
         },
         types::{
             ConstantType, CopyType, DirectValue, FloatCmp, IntCmp, Leaves, RuntimeParam,
-            RuntimeResult, ScalarType, Shape, StagedType,
+            RuntimeResult, ScalarType, Shape, StagedType, ZeroValid,
         },
     };
     // Re-export derive macro

@@ -11,7 +11,7 @@
 use crate::{
     control::not,
     ctx::Ctx,
-    label::{Label, zeroed},
+    label::{Label, placeholder},
     staged::Var,
 };
 
@@ -171,7 +171,7 @@ where
                 ctx.store(active, false);
                 ctx.again(again);
             });
-            zeroed::<Self::Item>()
+            placeholder::<Self::Item>()
         });
         let staged_once = "each step is staged exactly once";
         (

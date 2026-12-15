@@ -18,7 +18,7 @@
 use crate::{
     ctx::Ctx,
     ffi::stack_array,
-    label::{Label, zeroed},
+    label::{Label, placeholder},
     num::{Ordered, add, eq, int_cast, le, lt, min, select},
     refer::{SMutPtr, load_mut, ptr_offset_mut, store},
     staged::{Const, Staged, Var},
@@ -92,7 +92,7 @@ where
             Plan::Chain => State::Chain {
                 heads: (0..k)
                     .map(|_| {
-                        let head = ctx.var(zeroed::<I::Item>());
+                        let head = ctx.var(placeholder::<I::Item>());
                         (head, ctx.var(Const::new(K::min_sentinel())))
                     })
                     .collect(),
@@ -165,7 +165,7 @@ where
     fn next(self, ctx: &Ctx, done: Label<'_>) -> (Var<C::Item>, Self::Close) {
         if self.cursors.is_empty() {
             ctx.exit(done);
-            return (ctx.bind(zeroed::<C::Item>()), Vec::new());
+            return (ctx.bind(placeholder::<C::Item>()), Vec::new());
         }
         let parts = self.cursors.into_iter().map(Some).collect();
         match self.state {
@@ -281,7 +281,7 @@ where
                 &mut dispatch,
                 &mut arm,
             );
-            zeroed::<C::Item>()
+            placeholder::<C::Item>()
         });
         ctx.if_then(lt(filled, k as u32), |ctx| {
             ctx.store(filled, add(filled, 1u32));
@@ -378,7 +378,7 @@ where
                 unsafe { load_mut(ptr_offset_mut(s.heads, int_cast::<i64, u32, _>(winner))) };
             ctx.goto(got, head);
         });
-        zeroed::<C::Item>()
+        placeholder::<C::Item>()
     });
     (item, closes)
 }

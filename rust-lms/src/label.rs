@@ -100,7 +100,7 @@ impl Again<'_> {
 
 use crate::{
     staged::{CompilationContext, Staged, Value, ValueId, leaf_types, value_of},
-    types::{ScalarType, Shape, StagedType},
+    types::{ScalarType, Shape, StagedType, ZeroValid},
 };
 
 /// A `T` of all zeros (null pointers, `0.0` floats): the start of a variable nothing
@@ -109,7 +109,15 @@ use crate::{
 /// constant of `T`.
 pub struct Zeroed<T>(PhantomData<fn() -> T>);
 
-pub fn zeroed<T>() -> Zeroed<T> {
+/// A `T` of all zeros, for a `T` whose zero bytes are a valid value ([`ZeroValid`]).
+pub fn zeroed<T: ZeroValid>() -> Zeroed<T> {
+    Zeroed(PhantomData)
+}
+
+/// A zeroed placeholder of any `T`: the initial value of a variable every path assigns
+/// before reading, or the fall-through of a body that always jumps. Crate-private because
+/// for a reference type the zeros are a null `&T`, which nothing may read.
+pub(crate) fn placeholder<T>() -> Zeroed<T> {
     Zeroed(PhantomData)
 }
 

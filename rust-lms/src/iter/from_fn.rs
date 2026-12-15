@@ -4,7 +4,7 @@ use std::marker::PhantomData;
 
 use crate::{ctx::Ctx, staged::Var, staged_opt::StagedOpt};
 
-use crate::label::{Label, zeroed};
+use crate::label::{Label, placeholder};
 
 use super::traits::{Cursor, StagedIterator};
 
@@ -75,7 +75,7 @@ where
         let next = self.next;
         let item = ctx.join(|ctx, got| {
             next(ctx).eliminate(ctx, |ctx, v| ctx.goto(got, v), |ctx| ctx.exit(done));
-            zeroed::<O::Item>()
+            placeholder::<O::Item>()
         });
         (item, ())
     }

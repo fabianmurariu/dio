@@ -4,7 +4,7 @@ use std::marker::PhantomData;
 
 use crate::{
     ctx::Ctx,
-    label::{Label, zeroed},
+    label::{Label, placeholder},
     staged::Var,
     types::StagedType,
 };
@@ -42,6 +42,6 @@ impl<T: StagedType + 'static> Cursor for EmptyCursor<T> {
 
     fn next(self, ctx: &Ctx, done: Label<'_>) -> (Var<T>, ()) {
         ctx.exit(done);
-        (ctx.bind(zeroed::<T>()), ())
+        (ctx.bind(placeholder::<T>()), ())
     }
 }

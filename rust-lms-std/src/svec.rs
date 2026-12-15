@@ -14,9 +14,16 @@ use rust_lms::prelude::*;
 /// The stable control block: buffer pointer, element length, element capacity.
 /// `#[repr(C)]` + `StagedType` so the kernel reads/writes `ptr`/`len`/`cap` by
 /// field; `elem_size`/`elem_align` are host bookkeeping (the monomorphic
-/// [`svec_grow`] extern and [`HostVec`]'s allocation math), never touched by the
+/// `svec_grow` extern and [`HostVec`]'s allocation math), never touched by the
 /// kernel. Lives at a fixed host address ([`HostVec`] boxes it); its address is
 /// baked into the kernel.
+///
+/// The fields are private, and so are their staged field tokens: code outside this
+/// module cannot point `ptr` somewhere else and have `svec_grow` reallocate it.
+///
+/// ```compile_fail
+/// let _ = rust_lms_std::RawVecType::ptr();
+/// ```
 #[repr(C)]
 #[derive(Clone, Copy, StagedType)]
 pub struct RawVec {
@@ -39,6 +46,12 @@ fn allocation_layout(cap: usize, elem_size: usize, elem_align: usize) -> Layout 
     let Ok(layout) = Layout::from_size_align(bytes, elem_align) else {
         std::process::abort();
     };
+    // `alloc`/`realloc` of zero bytes is undefined behaviour. A control block only
+    // reaches here with a zero size if it was not made by `HostVec` (a zeroed `RawVec`
+    // returned by a kernel, say): refuse it rather than trust it.
+    if layout.size() == 0 {
+        std::process::abort();
+    }
     layout
 }
 
@@ -146,7 +159,9 @@ impl<R> Drop for HostVec<R> {
 /// (element size/align ride in the control block), so it serves any `SVec<T>`.
 #[extern_fn]
 #[unsafe(no_mangle)]
-pub extern "C" fn svec_grow(v: &mut RawVec) {
+// Not `pub`: host code has no business growing a control block; kernels reach it
+// through `SvecGrowExtern`.
+pub(crate) extern "C" fn svec_grow(v: &mut RawVec) {
     let new_cap = if v.cap == 0 {
         4
     } else {

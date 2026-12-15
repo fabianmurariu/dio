@@ -152,10 +152,6 @@ pub fn derive_staged_type(input: TokenStream) -> TokenStream {
 
     let struct_name = &input.ident;
     let visibility = &input.vis;
-    let field_visibility = match visibility {
-        syn::Visibility::Inherited => quote! { pub(super) },
-        _ => quote! { #visibility },
-    };
 
     // Split the struct's generics so every generated impl/type carries them.
     // `<'a, M: StagedType>` -> impl_generics (with bounds), ty_generics (`<'a, M>`),
@@ -231,7 +227,6 @@ pub fn derive_staged_type(input: TokenStream) -> TokenStream {
         return derive_borrowed(
             struct_name,
             visibility,
-            &field_visibility,
             named_fields,
             &staged_types,
             &first.lifetime,
@@ -290,6 +285,7 @@ pub fn derive_staged_type(input: TokenStream) -> TokenStream {
         .map(|(idx, (field, marker))| {
         let field_name = field.ident.as_ref().unwrap();
         let staged_ty = resolve_staged_ty(field);
+        let field_visibility = field_token_visibility(&field.vis);
 
         // The marker is a pure `PhantomData` handle, so it needs no bounds and
         // no `where`; only the `Field` impl references the parent struct (as
@@ -346,6 +342,20 @@ pub fn derive_staged_type(input: TokenStream) -> TokenStream {
         }
         for ty in &staged_types {
             preds.push(quote! { #ty: ::rust_lms::types::CopyType });
+        }
+        quote! { where #(#preds),* }
+    };
+
+    // All-zero bytes are a valid struct exactly when they are for every field. The
+    // `for<'__zv>` keeps a bound on a concrete field type (`SRef<i64>: ZeroValid`, false)
+    // from being a hard error: the impl then simply does not apply.
+    let zero_where = {
+        let mut preds: Vec<proc_macro2::TokenStream> = Vec::new();
+        if let Some(wc) = trusted_where_clause {
+            preds.extend(wc.predicates.iter().map(|p| quote! { #p }));
+        }
+        for ty in &staged_types {
+            preds.push(quote! { for<'__zv> #ty: ::rust_lms::types::ZeroValid });
         }
         quote! { where #(#preds),* }
     };
@@ -410,6 +420,10 @@ pub fn derive_staged_type(input: TokenStream) -> TokenStream {
         }
 
         unsafe impl #trusted_impl_generics ::rust_lms::types::CopyType for #struct_name #ty_generics #copy_where {}
+
+        // SAFETY: every field's staged type is `ZeroValid` and its runtime value is the
+        // field's Rust type (`LAYOUT_VALID`), so zero bytes are a valid struct.
+        unsafe impl #trusted_impl_generics ::rust_lms::types::ZeroValid for #struct_name #ty_generics #zero_where {}
     };
 
     TokenStream::from(expanded)
@@ -418,6 +432,32 @@ pub fn derive_staged_type(input: TokenStream) -> TokenStream {
 // =============================================================================
 // Borrowed structs: one lifetime, rebound per call
 // =============================================================================
+
+/// The visibility of a field's token inside the generated `…Type` module (one level below
+/// the struct): exactly the field's own visibility, re-rooted. A private field's token is
+/// `pub(super)`, so only the struct's module can name it; it must never be as public as
+/// the struct, or code outside could write a private field through `field_mut`.
+fn field_token_visibility(vis: &syn::Visibility) -> proc_macro2::TokenStream {
+    match vis {
+        syn::Visibility::Public(_) => quote! { pub },
+        syn::Visibility::Inherited => quote! { pub(super) },
+        syn::Visibility::Restricted(r) => {
+            let path = &r.path;
+            let first = path.segments.first().map(|s| s.ident.to_string());
+            match first.as_deref() {
+                Some("crate") if path.segments.len() == 1 => quote! { pub(crate) },
+                Some("self") if path.segments.len() == 1 => quote! { pub(super) },
+                Some("super") if path.segments.len() == 1 => quote! { pub(in super::super) },
+                Some("self") => {
+                    let rest = path.segments.iter().skip(1);
+                    quote! { pub(in super #(:: #rest)*) }
+                }
+                Some("super") => quote! { pub(in super :: #path) },
+                _ => quote! { pub(in #path) },
+            }
+        }
+    }
+}
 
 /// Whether `tokens` mention the lifetime `lt` anywhere, including nested groups.
 fn mentions_lifetime(tokens: proc_macro2::TokenStream, lt: &syn::Lifetime) -> bool {
@@ -490,7 +530,6 @@ fn borrowed_slice_elem<'t>(ty: &'t Type, lt: &syn::Lifetime) -> Option<&'t Type>
 fn derive_borrowed(
     struct_name: &syn::Ident,
     visibility: &syn::Visibility,
-    field_visibility: &proc_macro2::TokenStream,
     named_fields: &Punctuated<syn::Field, Token![,]>,
     staged_types: &[Type],
     lt: &syn::Lifetime,
@@ -574,6 +613,7 @@ fn derive_borrowed(
         .zip(staged_types)
         .enumerate()
         .map(|(idx, ((name, marker), staged_ty))| {
+            let field_visibility = field_token_visibility(&named_fields[idx].vis);
             quote! {
                 #field_visibility struct #marker;
 

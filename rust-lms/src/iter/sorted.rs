@@ -14,7 +14,7 @@
 use crate::{
     control::not,
     ctx::Ctx,
-    label::{Label, zeroed},
+    label::{Label, placeholder},
     num::select,
     staged::{Staged, Var},
     types::CopyType,
@@ -46,7 +46,7 @@ where
         Lookahead {
             cursor,
             // Never read before the first pull writes it (`need` starts true).
-            head: ctx.var(zeroed::<C::Item>()),
+            head: ctx.var(placeholder::<C::Item>()),
             need: ctx.var(true),
         }
     }

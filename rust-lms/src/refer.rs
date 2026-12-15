@@ -176,6 +176,10 @@ unsafe impl<T: StagedType> RuntimeResult for SMutPtr<T> {
 
 unsafe impl<T: StagedType> CopyType for SPtr<T> {}
 unsafe impl<T: StagedType> CopyType for SMutPtr<T> {}
+// SAFETY: a null raw pointer is a valid raw pointer; dereferencing one is already an
+// `unsafe` staging operation.
+unsafe impl<T: StagedType> crate::types::ZeroValid for SPtr<T> {}
+unsafe impl<T: StagedType> crate::types::ZeroValid for SMutPtr<T> {}
 
 // =============================================================================
 // Load: Dereference to read a value
