@@ -1,5 +1,6 @@
 //! Back-to-front iteration: [`Rev`].
 
+use crate::iter::traits::Internal;
 use crate::{
     ctx::Ctx,
     num::{gt, sub},
@@ -73,17 +74,20 @@ impl<I: IndexedSource> Cursor for RevCursor<I> {
         ctx.exit_unless(gt(i, 0u64), done);
         ctx.store(i, sub(i, 1u64));
         // SAFETY: `i > 0` held before the decrement, so `i < count` here.
-        let item = ctx.bind(unsafe { IndexedSource::get_at(self.src, i) });
+        let item = ctx.bind(unsafe { IndexedSource::get_at(self.src, i, Internal) });
         (item, ())
     }
 
-    fn indexed_len(&mut self, _ctx: &Ctx) -> Option<Var<u64>> {
+    fn indexed_len(&mut self, _ctx: &Ctx, _: Internal) -> Option<Var<u64>> {
         Some(self.len)
     }
 
-    unsafe fn next_at(self, ctx: &Ctx, index: Var<u64>) -> (Var<I::Item>, ()) {
+    unsafe fn next_at(self, ctx: &Ctx, index: Var<u64>, _: Internal) -> (Var<I::Item>, ()) {
         let at = ctx.bind(sub(sub(self.len, 1u64), index));
         // SAFETY: `index < len`, so `len - 1 - index < len`.
-        (ctx.bind(unsafe { IndexedSource::get_at(self.src, at) }), ())
+        (
+            ctx.bind(unsafe { IndexedSource::get_at(self.src, at, Internal) }),
+            (),
+        )
     }
 }

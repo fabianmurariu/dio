@@ -1528,7 +1528,6 @@ impl<O: StagedType> Staged for Box<dyn DynStaged<O>> {
 /// `'static`, which is what actually enters the `'static` action queue. The two
 /// must have identical layout — they differ only in phantom lifetimes.
 ///
-
 /// Deliberately **not** a `Staged` supertrait: if the borrow-carrying handle
 /// were itself `Staged`, method resolution would prefer its by-value slice ops
 /// over the lifetime-free ones it derefs to, and every ordinary read would drag
@@ -1620,7 +1619,7 @@ impl<T: StagedType> Var<T> {
     ///
     /// ```ignore
     /// ctx.store(n, arr.reborrow().len());       // arr still usable
-    /// let sub = unsafe { arr.subslice_unchecked(0u64, n) };  // arr consumed
+    /// let sub = arr.get_range(0u64, n);         // arr consumed
     /// ```
     ///
     /// Taking `&mut self` keeps projecting a unique capability behind unique

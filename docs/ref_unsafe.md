@@ -98,6 +98,7 @@ runtime test) before it is fixed. Every one has been checked against the code.
 | H9 | `RecordLayout` is `Copy` and keeps growing after `stack_record` sized a slot. `DynamicRecord` keeps only the layout id (record.rs:78/152/252). | `let r = l.stack_record(ctx); let c = l.field::<u128>(); …; r.set(ctx, c, v)` writes past the slot. | Freeze layouts (`LayoutBuilder::finish() -> Layout`, non-`Copy`). Records carry their size. The brand becomes `u64` (M0) |
 | H10 | Record fields accept reference types (`SRef<T>`, `SRef<Slice<T>>`, `BorrowedSlice`), but stack records and table entries start zeroed. A host-owned table can also keep a per-call reference. | `l.field::<SRef<i64>>()` then `load_ref(r.get(ctx, f))` on a fresh record dereferences null. | Record fields bounded on a plain-data trait (`ZeroValid` from H1) (M0) |
 | H11 | `StagedTable::for_each` loads `chunks` once, but a nested `find_or_insert` can reallocate the chunk `Vec` (table.rs:558, 273). Needs one `unsafe StagedTable::new`, but the contract does not forbid it. | Insert ≥ 256 keys from inside `for_each`. | Chunk directory that never moves (`Vec<Box<[u128]>>` behind a fixed-capacity directory), or reload per iteration (M0); `&mut` exclusivity in M4 |
+| H12 | A `Var` bound inside a branch, loop body or labelled block can be kept (in an outer Rust variable) and used after it. On a path that skipped its definition the backend variable reads as zero. Found during M3. | `ctx.if_then(flag, \|ctx\| kept = Some(ctx.bind(r)))`, then `load_ref(kept.unwrap())` with `flag` false dereferences null. | Codegen forgets the variables a scope first defined when it ends, so a later use is a staging panic; `flat_map` hoists its inner cursor's state with a crate-private `unsafe` marker. **Fixed** (M3, aa1f703) |
 
 Further latent issues (not UB on their own, but fix them while you're there):
 
@@ -391,6 +392,53 @@ plan:
 Exit: no `*_unchecked` call outside `rust-lms/src`; no `while_loop(lt(i, n))` + index
 pattern in tests or benches.
 
+**Status: done** (2026-12-15; commits aa1f703, f9f3290, 5db8a5f, 1351217 and the one that
+records this). The exit holds, and the compiler now enforces it: the unchecked slice
+accessors are crate-private, so outside rust-lms they no longer exist, and the
+`while_loop(lt(i, n))` loops left in tests and benches count or use `get_or`. Differences
+from the plan:
+
+- **A new hole, H12** (§3): a `Var` defined in a branch could escape it. Found while
+  writing branded indices, whose soundness depends on it. Fixed first.
+- **`Indices<'s>`, split from `Branded`.** The brand is a length, not a slice:
+  `with_len(ctx, len, |ctx, rows| ..)` brands any length, and `Branded<'s, R>` (a slice
+  under its own length) derefs to it. Other crates build their own typed views over the
+  brand; arrow's `Column` is the first. `Indices::assume` (`unsafe`) brands a length that
+  a crate's own data guarantees.
+- **Seal, not `pub(crate)`, for random access.** `Cursor::indexed_len`/`next_at` and
+  `IndexedSource::get_at` stay trait methods, because `zip`/`rev` call them through
+  generic cursors. Each takes an `Internal` token from a private module, so no other crate
+  can call or override them. Its cursors keep the defaults (no random access).
+  `range_iter`'s two methods still carry their `unsafe`.
+- **Unchecked slice access** is a crate-private trait, `UncheckedSliceOps`. Its users are
+  branded indices, iterators and the checked accessors. `get_ptr_unchecked` had no user
+  left and is gone. A `compile_fail` doctest on `SliceOps` pins that `get_unchecked` is
+  out of reach.
+- **Arrow (items 5 and 7).**
+  - `Column<'s, A>` reads rows at an `Idx<'s>`: `is_valid`, `get` (a `StagedOpt` that
+    reads the value only on a valid row) and `value` (primitive and Boolean arrays, via a
+    sealed `DenseArray`).
+  - There are two ways to get a column. `rows.column(ctx, array, ..)` puts any array
+    under a row range with one length compare. `SchemaBatch::rows` gives a batch's rows
+    and every column under them with none: `SchemaBatch::new`'s contract now includes
+    the row counts, which the host already checks.
+  - `value_unchecked` is gone. `ValidityView::is_valid` is crate-private.
+  - The crate's own unchecked reads go through one helper (`ptr_offset` + `load`), and
+    `Bitmap` keeps a word offset instead of a sub-slice.
+  - `valid_rows` was not needed.
+- **`kmerge_rows` is safe** (item 6). `Heap::push` stores a row only while the heap has
+  room, and only as many elements as both slices hold. Unsorted keys cost the output's
+  order, not memory safety. Liveness is the general lifetime-free `SRef` question, G5
+  (M4).
+  - `kmerge`'s `heads[j]` keeps its two crate-internal `unsafe`s: a staged fixed-size
+    array would remove them, but they are not reachable from the public API.
+- **`SVec::get`/`set` are deleted** (item 4). The views (`as_slice`/`as_mut_slice`) are
+  ordinary slices.
+- **Gaps left** for M4/M5, found while migrating:
+  - no safe `&mut` element reference;
+  - `get_range` inside a loop needs `eliminate` and a placeholder;
+  - CSR walks check each `offsets[j + 1]` once per vertex.
+
 ### M4: Host state as typed per-call parameters (R5, R2)
 
 1. `SVec`: the handle is built from `Var<SRefMut<Opaque<RawVec>>>`; `new` is safe; the
@@ -472,15 +520,17 @@ Exit: `call_externN_unchecked` is used only with `unsafe fn` targets.
 These are targets, recorded after each milestone. The library numbers count `unsafe`
 tokens in code (not comments). The M2 column is the M1 count plus the change measured
 between the two commits with one method (`git grep` on non-comment lines): −125, +8, −5,
-−6, −8.
+−6, −8. The M3 column adds, the same way, the change from the M2 commit (5172783):
++4, 0, −4, +2, −141. M3 moved `unsafe` from public APIs into the library, where it is
+written once: the library counts barely move, while the callers' count falls by 39%.
 
 | | today | after M0 | M1 | M2 | M3 | M4 | M5 | target |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| rust-lms src | 513 | 516 | 502 | 377 | | | | ≤ 90 |
-| rust-lms-derive (templates) | 21 | 22 | 22 | 30 | | | | ≤ 20 |
-| rust-lms-std src | 82 | 82 | 80 | 75 | | | | ≤ 15 |
-| arrow-lms src | 61 | 61 | 62 | 56 | | | | ≤ 10 |
-| all tests + benches | 360 | 370 | 370 | 362 | | | | ≤ 20 |
+| rust-lms src | 513 | 516 | 502 | 377 | 381 | | | ≤ 90 |
+| rust-lms-derive (templates) | 21 | 22 | 22 | 30 | 30 | | | ≤ 20 |
+| rust-lms-std src | 82 | 82 | 80 | 75 | 71 | | | ≤ 15 |
+| arrow-lms src | 61 | 61 | 62 | 56 | 58 | | | ≤ 10 |
+| all tests + benches | 360 | 370 | 370 | 362 | 221 | | | ≤ 20 |
 
 What legitimately remains:
 

@@ -161,25 +161,21 @@ fn heap_merge(
     offsets: Var<S>,
     k: usize,
 ) -> impl StagedIterator<Item = ZipItem<u64, u64>> {
-    // SAFETY: the parts are sorted, and `offsets` has `k + 1` entries, so there are at
-    // most `k` rows.
-    unsafe {
-        kmerge_rows(k, move |ctx, heap| {
-            // Walk the offsets once, carrying each part's end over as the next's start.
-            let start = ctx.var(offsets.get_or(0u64, 0u64));
-            offsets.with_indices(ctx, |ctx, offsets| {
-                offsets.for_each_index_from(ctx, 1u64, |ctx, i| {
-                    let end = ctx.bind(offsets.get(i));
-                    values.get_range(start, end).eliminate(
-                        ctx,
-                        |ctx, part| heap.push(ctx, part, part),
-                        |_| {},
-                    );
-                    ctx.store(start, end);
-                });
+    kmerge_rows(k, move |ctx, heap| {
+        // Walk the offsets once, carrying each part's end over as the next's start.
+        let start = ctx.var(offsets.get_or(0u64, 0u64));
+        offsets.with_indices(ctx, |ctx, offsets| {
+            offsets.for_each_index_from(ctx, 1u64, |ctx, i| {
+                let end = ctx.bind(offsets.get(i));
+                values.get_range(start, end).eliminate(
+                    ctx,
+                    |ctx, part| heap.push(ctx, part, part),
+                    |_| {},
+                );
+                ctx.store(start, end);
             });
-        })
-    }
+        });
+    })
 }
 
 /// `merge` with the plan of a variant named `chain` or `linear`.

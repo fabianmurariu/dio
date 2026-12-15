@@ -65,8 +65,8 @@ use crate::{
     ctx::Ctx,
     num::{add, ge, lt},
     slice::{
-        MutSliceType, SliceGetRefUnchecked, SliceGetUnchecked, SliceMutOps, SliceOps,
-        SliceSetUnchecked, SliceSwapUnchecked, TrustedSliceOps, TrustedSliceType,
+        MutSliceType, SliceGetRefUnchecked, SliceGetUnchecked, SliceOps, SliceSetUnchecked,
+        SliceSwapUnchecked, TrustedSliceType, UncheckedSliceOps,
     },
     staged::{CompilationContext, IntoStaged, LifetimeErased, Staged, Value, Var, VarUse},
     types::{CopyType, StagedType},

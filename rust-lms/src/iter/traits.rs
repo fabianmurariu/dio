@@ -159,7 +159,7 @@ pub trait Cursor: Sized {
     /// for the length (a range's element count) lands there and is emitted only
     /// when someone asks. The decision itself is ordinary Rust at stage 0, so it
     /// costs nothing at runtime.
-    fn indexed_len(&mut self, ctx: &Ctx) -> Option<Var<u64>> {
+    fn indexed_len(&mut self, ctx: &Ctx, _: Internal) -> Option<Var<u64>> {
         let _ = ctx;
         None
     }
@@ -170,11 +170,27 @@ pub trait Cursor: Sized {
     ///
     /// Only valid when [`indexed_len`](Self::indexed_len) returned `Some(len)`,
     /// and `index < len` at execution.
-    unsafe fn next_at(self, ctx: &Ctx, index: Var<u64>) -> (Var<Self::Item>, Self::Close) {
+    unsafe fn next_at(
+        self,
+        ctx: &Ctx,
+        index: Var<u64>,
+        _: Internal,
+    ) -> (Var<Self::Item>, Self::Close) {
         let _ = (ctx, index);
         unreachable!("next_at on a cursor without random access")
     }
 }
+
+/// The sealing token of random access ([`Cursor::indexed_len`]/[`Cursor::next_at`],
+/// [`IndexedSource::get_at`]): a public type in a private module, so another crate can
+/// neither name it nor make one. Its cursors keep the defaults (no random access) and
+/// can call none of the three; inside rust-lms, `zip` and `rev` use them with the
+/// length they checked.
+mod internal {
+    #[derive(Clone, Copy)]
+    pub struct Internal;
+}
+pub(crate) use internal::Internal;
 
 /// Releases what a traversal holds (an extern iterator handle, …).
 ///
@@ -564,7 +580,7 @@ pub trait StagedIterator: Sized {
         Self::Item: 'static,
     {
         let mut cursor = self.open(ctx);
-        if let Some(len) = cursor.indexed_len(ctx) {
+        if let Some(len) = cursor.indexed_len(ctx, Internal) {
             return len;
         }
         let count = ctx.var(0u64);
@@ -840,7 +856,7 @@ pub trait IndexedSource: Clone + 'static {
     ///
     /// At execution, `index` must be less than the length returned by `len` for
     /// this source.
-    unsafe fn get_at(self, index: Var<u64>) -> Self::GetExpr;
+    unsafe fn get_at(self, index: Var<u64>, _: Internal) -> Self::GetExpr;
 }
 
 // =============================================================================

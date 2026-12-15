@@ -149,9 +149,9 @@ pub mod prelude {
         },
         slice::{
             AsRawSlice, AsSlice, BorrowedSlice, BorrowedSliceMut, MutSliceType, RawSliceOps,
-            RawSliceType, ReprRawSliceOps, ReprSliceOps, Slice, SliceGetOr, SliceGetPtrUnchecked,
-            SliceGetRange, SliceLen, SliceMutOps, SliceOps, SliceRepr, SliceSet,
-            SliceSliceUnchecked, SliceType, TrustedSliceOps, TrustedSliceType,
+            RawSliceType, ReprRawSliceOps, ReprSliceOps, Slice, SliceGetOr, SliceGetRange,
+            SliceLen, SliceMutOps, SliceOps, SliceRepr, SliceSet, SliceSliceUnchecked, SliceType,
+            TrustedSliceOps, TrustedSliceType,
         },
         staged::{
             Assign, BoxableStaged, CompilationContext, Const, DynStaged, IntoStaged,

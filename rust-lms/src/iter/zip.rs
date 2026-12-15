@@ -1,5 +1,6 @@
 //! Zip combinator — pairs elements from two sources at the same index.
 
+use crate::iter::traits::Internal;
 use crate::types::IntCmp;
 use rust_lms_derive::StagedType;
 
@@ -183,9 +184,11 @@ where
     fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         // SAFETY: `ZipGetAt` is only constructed by a bounded zip loop or by
         // `IndexedSource::get_at`, whose caller supplies the same bound.
-        let first = unsafe { IndexedSource::get_at(self.iter.clone(), self.index) }.codegen(ctx);
+        let first =
+            unsafe { IndexedSource::get_at(self.iter.clone(), self.index, Internal) }.codegen(ctx);
         // SAFETY: the zip length is the minimum of both source lengths.
-        let second = unsafe { IndexedSource::get_at(self.other.clone(), self.index) }.codegen(ctx);
+        let second =
+            unsafe { IndexedSource::get_at(self.other.clone(), self.index, Internal) }.codegen(ctx);
 
         Value::from_raw(
             pair::<<I as IndexedSource>::Item, <S as IndexedSource>::Item>(
@@ -284,7 +287,7 @@ where
     fn open(self, ctx: &Ctx) -> Self::Cursor {
         let mut a = self.iter.open(ctx);
         let mut b = self.other.open(ctx);
-        let shared = match (a.indexed_len(ctx), b.indexed_len(ctx)) {
+        let shared = match (a.indexed_len(ctx, Internal), b.indexed_len(ctx, Internal)) {
             (Some(len_a), Some(len_b)) => Some(SharedIndex {
                 len: ctx.bind(ZipLen::new(len_a, len_b)),
                 pos: ctx.var(0u64),
@@ -325,9 +328,9 @@ where
             Some(SharedIndex { len, pos }) => {
                 ctx.exit_if(ge(pos, len), done);
                 // SAFETY: `pos < len = min(len_a, len_b)`.
-                let (x, ca) = unsafe { self.a.next_at(ctx, pos) };
+                let (x, ca) = unsafe { self.a.next_at(ctx, pos, Internal) };
                 // SAFETY: as above.
-                let (y, cb) = unsafe { self.b.next_at(ctx, pos) };
+                let (y, cb) = unsafe { self.b.next_at(ctx, pos, Internal) };
                 ctx.store(pos, add(pos, 1u64));
                 (ctx.bind(Pair::new(x, y)), (ca, cb))
             }
@@ -341,15 +344,20 @@ where
         }
     }
 
-    fn indexed_len(&mut self, _ctx: &Ctx) -> Option<Var<u64>> {
+    fn indexed_len(&mut self, _ctx: &Ctx, _: Internal) -> Option<Var<u64>> {
         self.shared.map(|s| s.len)
     }
 
-    unsafe fn next_at(self, ctx: &Ctx, index: Var<u64>) -> (Var<Self::Item>, Self::Close) {
+    unsafe fn next_at(
+        self,
+        ctx: &Ctx,
+        index: Var<u64>,
+        _: Internal,
+    ) -> (Var<Self::Item>, Self::Close) {
         // SAFETY: `index < len = min(len_a, len_b)`, forwarded from the caller.
-        let (x, ca) = unsafe { self.a.next_at(ctx, index) };
+        let (x, ca) = unsafe { self.a.next_at(ctx, index, Internal) };
         // SAFETY: as above.
-        let (y, cb) = unsafe { self.b.next_at(ctx, index) };
+        let (y, cb) = unsafe { self.b.next_at(ctx, index, Internal) };
         (ctx.bind(Pair::new(x, y)), (ca, cb))
     }
 }
@@ -400,7 +408,7 @@ where
         Zip::new(self.iter.bind(ctx), self.other.bind(ctx))
     }
 
-    unsafe fn get_at(self, index: Var<u64>) -> Self::GetExpr {
+    unsafe fn get_at(self, index: Var<u64>, _: Internal) -> Self::GetExpr {
         ZipGetAt::new(self.iter, self.other, index)
     }
 }

@@ -479,32 +479,6 @@ impl<T: StagedType + CopyType + 'static> SVec<T> {
         raw_vec_len(ctx, self.ctrl)
     }
 
-    /// Element `i` (unchecked). `*(data + i)`.
-    ///
-    /// # Safety
-    ///
-    /// At execution, `i` must be less than the vector's initialized length.
-    pub unsafe fn get(&self, ctx: &Ctx, i: Var<u64>) -> Var<T> {
-        let idx = ctx.bind(int_cast::<i64, u64, _>(i));
-        // SAFETY: callers of this unchecked operation must keep `i < len`;
-        // `SVec::new` guarantees the allocation and element layout.
-        ctx.bind(unsafe { load_mut(ptr_offset_mut(self.data(), idx)) })
-    }
-
-    /// Store `v` at element `i` (unchecked). `*(data + i) = v`.
-    ///
-    /// # Safety
-    ///
-    /// At execution, `i` must be less than the vector's allocated capacity. If
-    /// it is beyond the current length, callers must also maintain the vector's
-    /// initialized-length invariant before the vector is read or dropped.
-    pub unsafe fn set(&mut self, ctx: &Ctx, i: Var<u64>, v: Var<T>) {
-        let idx = ctx.bind(int_cast::<i64, u64, _>(i));
-        // SAFETY: callers of this unchecked operation must keep `i < cap`;
-        // `SVec::new` guarantees the allocation and element layout.
-        ctx.emit(unsafe { store(ptr_offset_mut(self.data(), idx), v) });
-    }
-
     /// Append `v`, growing the buffer if full. `if len==cap { grow }; data[len]=v; len++`.
     ///
     /// Requires `&mut self`, so growth cannot overlap a view of the same handle:

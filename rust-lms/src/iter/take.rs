@@ -1,5 +1,6 @@
 //! Counted prefixes and suffixes: [`Take`] and [`Skip`].
 
+use crate::iter::traits::Internal;
 use crate::{
     ctx::Ctx,
     label::Label,
@@ -65,14 +66,14 @@ impl<C: Cursor> Cursor for TakeCursor<C> {
         (elem, close)
     }
 
-    fn indexed_len(&mut self, ctx: &Ctx) -> Option<Var<u64>> {
-        let len = self.inner.indexed_len(ctx)?;
+    fn indexed_len(&mut self, ctx: &Ctx, _: Internal) -> Option<Var<u64>> {
+        let len = self.inner.indexed_len(ctx, Internal)?;
         Some(ctx.bind(select(lt(len, self.n), len, self.n)))
     }
 
-    unsafe fn next_at(self, ctx: &Ctx, index: Var<u64>) -> (Var<C::Item>, C::Close) {
+    unsafe fn next_at(self, ctx: &Ctx, index: Var<u64>, _: Internal) -> (Var<C::Item>, C::Close) {
         // SAFETY: `index < min(len, n) <= len`.
-        unsafe { self.inner.next_at(ctx, index) }
+        unsafe { self.inner.next_at(ctx, index, Internal) }
     }
 }
 
@@ -135,14 +136,14 @@ impl<C: Cursor> Cursor for SkipCursor<C> {
         })
     }
 
-    fn indexed_len(&mut self, ctx: &Ctx) -> Option<Var<u64>> {
-        let len = self.inner.indexed_len(ctx)?;
+    fn indexed_len(&mut self, ctx: &Ctx, _: Internal) -> Option<Var<u64>> {
+        let len = self.inner.indexed_len(ctx, Internal)?;
         Some(ctx.bind(select(lt(self.n, len), sub(len, self.n), 0u64)))
     }
 
-    unsafe fn next_at(self, ctx: &Ctx, index: Var<u64>) -> (Var<C::Item>, C::Close) {
+    unsafe fn next_at(self, ctx: &Ctx, index: Var<u64>, _: Internal) -> (Var<C::Item>, C::Close) {
         let at = ctx.bind(add(index, self.n));
         // SAFETY: `index < len - n`, so `index + n < len`.
-        unsafe { self.inner.next_at(ctx, at) }
+        unsafe { self.inner.next_at(ctx, at, Internal) }
     }
 }

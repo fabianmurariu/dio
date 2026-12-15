@@ -294,15 +294,11 @@ impl Args {
         count: Var<u64>,
         n: Var<u64>,
     ) -> KMergeRows<u64, u64, impl FnOnce(&Ctx, &Heap<u64, u64>)> {
-        // SAFETY: the heap gets `count <= capacity` rows, each sorted, in the graph's
-        // arrays, which outlive the kernel.
-        unsafe {
-            kmerge_rows(capacity, move |ctx, heap| {
-                range(0u64, count).for_each(ctx, |ctx, j| {
-                    self.push(ctx, heap, ctx.bind(first + j), n);
-                })
+        kmerge_rows(capacity, move |ctx, heap| {
+            range(0u64, count).for_each(ctx, |ctx, j| {
+                self.push(ctx, heap, ctx.bind(first + j), n);
             })
-        }
+        })
     }
 }
 

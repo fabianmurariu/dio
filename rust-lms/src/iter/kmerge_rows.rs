@@ -18,6 +18,10 @@
 //! unpredictably more often than not.
 //!
 //! Rows that are empty when pushed are never stored.
+//!
+//! Safe: [`Heap::push`] stores a row only while the heap has room, and only as many
+//! elements as both its slices hold. Keys that are not sorted cost the order of the
+//! output, not memory safety: every read is of a row's own elements.
 
 use std::marker::PhantomData;
 
@@ -25,7 +29,7 @@ use crate::{
     ctx::Ctx,
     ffi::stack_array,
     label::{Label, placeholder},
-    num::{Ordered, add, eq, ge, int_cast, le, lt, select, shl, shr, sub},
+    num::{Ordered, add, eq, ge, int_cast, le, lt, min, select, shl, shr, sub},
     refer::{SMutPtr, SPtr, SRef, load, load_mut, ptr_cast_mut, ptr_offset, ptr_offset_mut, store},
     slice::{Slice, SliceOps},
     staged::{Const, Staged, Var},
@@ -41,14 +45,10 @@ use super::{
 /// key. Not stable: equal keys come in any order.
 ///
 /// `fill` is staged once, when the merge opens, and pushes rows with
-/// [`Heap::push`], typically from loops of its own.
-///
-/// # Safety
-///
-/// At execution, `fill` pushes at most `capacity` non-empty rows; each row's keys are
-/// sorted ascending, its values are as many as its keys, and both stay live and
-/// unchanged until the merge ends.
-pub unsafe fn kmerge_rows<K, V, F>(capacity: usize, fill: F) -> KMergeRows<K, V, F>
+/// [`Heap::push`], typically from loops of its own. The merge holds at most `capacity`
+/// non-empty rows: one pushed past that is dropped. Each row's keys must be sorted
+/// ascending for the output to be.
+pub fn kmerge_rows<K, V, F>(capacity: usize, fill: F) -> KMergeRows<K, V, F>
 where
     F: FnOnce(&Ctx, &Heap<K, V>),
 {
@@ -70,6 +70,7 @@ pub struct KMergeRows<K, V, F> {
 /// the others over the first `len` records. `top.left == 0` once every row is dry.
 pub struct Heap<K: StagedType, V: StagedType> {
     records: Records<K, V>,
+    capacity: u64,
     len: Var<u64>,
     top: Row<K, V>,
 }
@@ -141,22 +142,26 @@ where
     K: Ordered,
     V: CopyType + 'static,
 {
-    /// Add a row: `keys` sorted ascending, and as many `values`. An empty row is
-    /// skipped.
+    /// Add a row: `keys` sorted ascending, and `values` alongside, as many elements as
+    /// both hold. An empty row is skipped, and so is one that finds the heap full
+    /// (`capacity` rows): one compare per row, none per element.
     pub fn push(&self, ctx: &Ctx, keys: Var<SRef<Slice<K>>>, values: Var<SRef<Slice<V>>>) {
-        let n = ctx.bind(keys.len());
-        ctx.if_then(lt(0u64, n), |ctx| {
-            let key_ptr = ctx.bind(keys.into_ptr());
-            let len = int_cast::<i64, u64, _>(n);
-            let row = Row {
-                // SAFETY: the row is non-empty, so its first key is in it.
-                key: ctx.bind(unsafe { load(key_ptr) }),
-                // One past the last element of each slice.
-                key_end: ctx.bind(ptr_offset(key_ptr, len)),
-                value_end: ctx.bind(ptr_offset(values.into_ptr(), len)),
-                left: n,
-            };
-            self.sift_up(ctx, &row);
+        let n = ctx.bind(min(keys.len(), values.len()));
+        let room = ctx.bind(lt(self.len, Const::<u64>::new(self.capacity)));
+        ctx.if_then(room, |ctx| {
+            ctx.if_then(lt(0u64, n), |ctx| {
+                let key_ptr = ctx.bind(keys.into_ptr());
+                let len = int_cast::<i64, u64, _>(n);
+                let row = Row {
+                    // SAFETY: `n > 0` elements in both slices, so the first key is in it.
+                    key: ctx.bind(unsafe { load(key_ptr) }),
+                    // One past the last element of each slice.
+                    key_end: ctx.bind(ptr_offset(key_ptr, len)),
+                    value_end: ctx.bind(ptr_offset(values.into_ptr(), len)),
+                    left: n,
+                };
+                self.sift_up(ctx, &row);
+            });
         });
     }
 
@@ -268,6 +273,7 @@ where
     fn open(self, ctx: &Ctx) -> Heap<K, V> {
         let heap = Heap {
             records: Records::new(ctx, self.capacity),
+            capacity: self.capacity as u64,
             len: ctx.var(0u64),
             top: Row::vars(ctx),
         };
@@ -296,7 +302,8 @@ where
 }
 
 /// The heap's rows: a stack array of `capacity` records of four words, a [`Row`]'s
-/// fields. Indices are the heap's, always below the capacity.
+/// fields. Indices are the heap's, always below the capacity: `push` stores a row only
+/// while `len < capacity`.
 struct Records<K: StagedType, V: StagedType> {
     base: Var<SMutPtr<u64>>,
     _kv: PhantomData<fn() -> (K, V)>,

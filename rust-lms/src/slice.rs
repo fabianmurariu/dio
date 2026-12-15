@@ -449,13 +449,13 @@ pub trait SliceType: StagedType + slice_type_sealed::Sealed {
 /// }
 /// ```
 pub trait TrustedSliceType: SliceType + slice_type_sealed::TrustedSealed {
-    /// Reference-to-element produced by `get_ref_unchecked`:
+    /// Reference to an element (`Branded::get_ref`, iterators):
     /// `SRef<T>` for a shared slice, `SRefMut<T>` for a unique one.
     type ElemRef: StagedType;
 }
 
 /// A trusted slice that is additionally **writable and exclusive**. Gates every
-/// mutating op (`set`, `set_unchecked`, `swap_unchecked`) so they cannot be
+/// mutating op (`set`, a branded view's `set` and `swap`) so they cannot be
 /// reached from a shared slice.
 ///
 /// Writability alone is not enough — a raw *mutable* descriptor is writable but
@@ -876,33 +876,11 @@ impl<S, I> Staged for SliceGetRefUnchecked<S, I>
 where
     S: Staged,
     // A *reference* to an element requires trusted provenance; a raw descriptor
-    // can only ever yield a pointer (`SliceGetPtrUnchecked`).
+    // can only ever yield a pointer (`into_ptr` and `ptr_offset`).
     S::Out: TrustedSliceType,
     I: Staged<Out = u64>,
 {
     type Out = <S::Out as TrustedSliceType>::ElemRef;
-
-    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
-        let index = self.index.codegen(ctx);
-        let data_ptr = ctx.slice_data_ptr(self.slice);
-        Value::scalar(element_addr::<S>(ctx, data_ptr, index.leaf()))
-    }
-}
-
-/// Get a lifetime-free raw pointer to an element without bounds checking.
-#[derive(Clone, Copy)]
-pub struct SliceGetPtrUnchecked<S, I> {
-    slice: S,
-    index: I,
-}
-
-impl<S, I> Staged for SliceGetPtrUnchecked<S, I>
-where
-    S: Staged,
-    S::Out: SliceType,
-    I: Staged<Out = u64>,
-{
-    type Out = SPtr<ElemOf<S>>;
 
     fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         let index = self.index.codegen(ctx);
@@ -1152,10 +1130,10 @@ where
 // capability licenses:
 //
 // ```text
-//   SliceOps        : SliceType         len, into_ptr, get_unchecked,
-//                                       get_ptr_unchecked, get_range, subslice_unchecked
-//   TrustedSliceOps : TrustedSliceType  get_or, get_ref_unchecked
-//   SliceMutOps     : MutSliceType      set, set_unchecked, swap_unchecked
+//   SliceOps        : SliceType         len, into_ptr, get_range
+//   TrustedSliceOps : TrustedSliceType  get_or, partition_point
+//   SliceMutOps     : MutSliceType      set, map_in_place, fill
+//   (crate-private) UncheckedSliceOps   get/get_ptr/subslice/get_ref/set/swap_unchecked
 //   RawSliceOps     : RawSliceType      assume_shared, assume_unique
 // ```
 //
@@ -1170,9 +1148,22 @@ where
 
 /// Operations available from a slice's **representation** alone.
 ///
-/// `len`, `as_ptr` and `subslice_unchecked` dereference nothing — they read or
+/// `len`, `into_ptr` and `get_range` dereference nothing — they read or
 /// arithmetically adjust a `(ptr, len)` pair you already hold — so they are
 /// available on every [`SliceType`], raw descriptors included.
+///
+/// There is no unchecked element access outside rust-lms: elements are read through
+/// iterators, the checked accessors, or a branded view
+/// ([`with_indices`](crate::index::SliceIndexOps::with_indices)), whose indices are in
+/// bounds by construction.
+///
+/// ```compile_fail
+/// use rust_lms::prelude::*;
+///
+/// fn read(xs: Var<SRef<Slice<i64>>>) {
+///     let _ = unsafe { xs.get_unchecked(0u64) }; // crate-private
+/// }
+/// ```
 // `len` is staged; host-side emptiness is unknowable, so there is no `is_empty`.
 #[allow(clippy::len_without_is_empty)]
 pub trait SliceOps: Staged + Sized
@@ -1195,6 +1186,65 @@ where
         SliceAsPtr { slice: self }
     }
 
+    /// Derive a sub-slice over `[start, end)` **with bounds checking**,
+    /// yielding a [`StagedOpt`]: `Some` when `start <= end && end <= len`,
+    /// otherwise `None`.
+    ///
+    /// Safe, and available on every origin — checking bounds and adjusting a
+    /// `(ptr, len)` pair dereferences nothing, so a raw descriptor gets a
+    /// checked *raw* sub-slice just as a trusted slice gets a trusted one.
+    ///
+    /// Takes two arguments rather than a `start..end` range: `Range<Idx>` has a
+    /// single index type, so the common mixed form — a literal start with a
+    /// staged end, `0u64 .. len` — is a type error at the `..` itself. That is
+    /// 5 of the 25 sub-slice call sites in this workspace, and they are the
+    /// dynamic ones.
+    ///
+    /// Consuming the receiver is what prevents a unique parent from being used
+    /// alongside its own sub-slice:
+    ///
+    /// ```compile_fail
+    /// use rust_lms::prelude::*;
+    ///
+    /// fn overlapping(mut slice: Var<SRefMut<Slice<i64>>>) {
+    ///     let sub = slice.get_range(0u64, 1u64);
+    ///     let _parent = slice.reborrow().len(); // `slice` was consumed above
+    ///     let _ = sub;
+    /// }
+    /// ```
+    fn get_range<START, END>(
+        self,
+        start: START,
+        end: END,
+    ) -> SliceGetRange<Self, START::Staged, END::Staged>
+    where
+        START: IntoStaged<u64>,
+        END: IntoStaged<u64>,
+    {
+        SliceGetRange {
+            slice: self,
+            start: start.into_staged(),
+            end: end.into_staged(),
+        }
+    }
+}
+
+impl<S> SliceOps for S
+where
+    S: Staged + Sized,
+    S::Out: SliceType,
+{
+}
+
+/// Element access with **no bounds check**: crate-private. Outside the crate, a slice is
+/// read through iterators, the checked accessors, or a branded view
+/// ([`with_indices`](crate::index::SliceIndexOps::with_indices)), whose indices are in
+/// bounds by construction; the branded view, the iterators and the checked accessors are
+/// built on these.
+pub(crate) trait UncheckedSliceOps: Staged + Sized
+where
+    Self::Out: SliceType,
+{
     /// Read an element by value without bounds checking (`CopyType` elements).
     ///
     /// # Safety
@@ -1214,73 +1264,11 @@ where
         }
     }
 
-    /// A raw pointer to element `index`.
-    ///
-    /// Mutability follows the slice, via [`SliceType::DataPtr`]. Available on
-    /// every origin: computing an element address dereferences nothing.
-    ///
-    /// # Safety
-    ///
-    /// At execution, `index` must be less than this slice's length, and any
-    /// later dereference must satisfy the source storage's lifetime and
-    /// aliasing requirements.
-    unsafe fn get_ptr_unchecked<I>(self, index: I) -> SliceGetPtrUnchecked<Self, I::Staged>
-    where
-        I: IntoStaged<u64>,
-    {
-        SliceGetPtrUnchecked {
-            slice: self,
-            index: index.into_staged(),
-        }
-    }
-
-    /// Derive a sub-slice over `[start, end)` **with bounds checking**,
-    /// yielding a [`StagedOpt`]: `Some` when `start <= end && end <= len`,
-    /// otherwise `None`.
-    ///
-    /// Safe, and available on every origin — checking bounds and adjusting a
-    /// `(ptr, len)` pair dereferences nothing, so a raw descriptor gets a
-    /// checked *raw* sub-slice just as a trusted slice gets a trusted one.
-    ///
-    /// Takes two arguments rather than a `start..end` range: `Range<Idx>` has a
-    /// single index type, so the common mixed form — a literal start with a
-    /// staged end, `0u64 .. len` — is a type error at the `..` itself. That is
-    /// 5 of the 25 sub-slice call sites in this workspace, and they are the
-    /// dynamic ones.
-    fn get_range<START, END>(
-        self,
-        start: START,
-        end: END,
-    ) -> SliceGetRange<Self, START::Staged, END::Staged>
-    where
-        START: IntoStaged<u64>,
-        END: IntoStaged<u64>,
-    {
-        SliceGetRange {
-            slice: self,
-            start: start.into_staged(),
-            end: end.into_staged(),
-        }
-    }
-
     /// Derive a sub-slice over `[start, end)`.
     ///
     /// Closed under capability *and* provenance: the result reports
     /// `Out = Self::Out`, so a sub-slice of a `&mut [T]` stays writable and a
     /// sub-slice of a raw descriptor stays raw.
-    ///
-    /// Consuming the receiver is what prevents a unique parent from being used
-    /// alongside its own sub-slice:
-    ///
-    /// ```compile_fail
-    /// use rust_lms::prelude::*;
-    ///
-    /// fn overlapping(mut slice: Var<SRefMut<Slice<i64>>>) {
-    ///     let sub = unsafe { slice.subslice_unchecked(0u64, 1u64) };
-    ///     let _parent = slice.reborrow().len(); // `slice` was consumed above
-    ///     let _ = sub;
-    /// }
-    /// ```
     ///
     /// # Safety
     ///
@@ -1300,9 +1288,74 @@ where
             end: end.into_staged(),
         }
     }
+
+    /// Project a reference to an element. Mutability follows the slice:
+    /// `SRef<T>` from `&[T]`, `SRefMut<T>` from `&mut [T]`, carried by
+    /// [`TrustedSliceType::ElemRef`].
+    ///
+    /// # Safety
+    ///
+    /// At execution, `index` must be less than this slice's length, and the
+    /// result must obey the source slice's aliasing contract.
+    unsafe fn get_ref_unchecked<I>(self, index: I) -> SliceGetRefUnchecked<Self, I::Staged>
+    where
+        Self::Out: TrustedSliceType,
+        I: IntoStaged<u64>,
+    {
+        SliceGetRefUnchecked {
+            slice: self,
+            index: index.into_staged(),
+        }
+    }
+
+    /// Write an element without bounds checking.
+    ///
+    /// # Safety
+    ///
+    /// At execution, `index` must be less than this slice's length and the
+    /// slice must remain exclusively accessible for the write.
+    unsafe fn set_unchecked<I, V>(
+        self,
+        index: I,
+        value: V,
+    ) -> SliceSetUnchecked<Self, I::Staged, V::Staged>
+    where
+        Self::Out: MutSliceType,
+        I: IntoStaged<u64>,
+        V: IntoStaged<ElemOf<Self>>,
+    {
+        SliceSetUnchecked {
+            slice: self,
+            index: index.into_staged(),
+            value: value.into_staged(),
+        }
+    }
+
+    /// Swap two elements (`CopyType` elements only).
+    ///
+    /// # Safety
+    ///
+    /// At execution, both indices must be less than this slice's length.
+    unsafe fn swap_unchecked<I, J>(
+        self,
+        i: I,
+        j: J,
+    ) -> SliceSwapUnchecked<Self, I::Staged, J::Staged>
+    where
+        Self::Out: MutSliceType,
+        I: IntoStaged<u64>,
+        J: IntoStaged<u64>,
+        ElemOf<Self>: CopyType,
+    {
+        SliceSwapUnchecked {
+            slice: self,
+            i: i.into_staged(),
+            j: j.into_staged(),
+        }
+    }
 }
 
-impl<S> SliceOps for S
+impl<S> UncheckedSliceOps for S
 where
     S: Staged + Sized,
     S::Out: SliceType,
@@ -1393,24 +1446,6 @@ where
         }
     }
 
-    /// Project a reference to an element. Mutability follows the slice:
-    /// `SRef<T>` from `&[T]`, `SRefMut<T>` from `&mut [T]`, carried by
-    /// [`TrustedSliceType::ElemRef`].
-    ///
-    /// # Safety
-    ///
-    /// At execution, `index` must be less than this slice's length, and the
-    /// result must obey the source slice's aliasing contract.
-    unsafe fn get_ref_unchecked<I>(self, index: I) -> SliceGetRefUnchecked<Self, I::Staged>
-    where
-        I: IntoStaged<u64>,
-    {
-        SliceGetRefUnchecked {
-            slice: self,
-            index: index.into_staged(),
-        }
-    }
-
     /// The index of the first element for which `pred` is false, like
     /// [`<[T]>::partition_point`](slice::partition_point).
     ///
@@ -1477,50 +1512,6 @@ where
             slice: self,
             index: index.into_staged(),
             value: value.into_staged(),
-        }
-    }
-
-    /// Write an element without bounds checking.
-    ///
-    /// # Safety
-    ///
-    /// At execution, `index` must be less than this slice's length and the
-    /// slice must remain exclusively accessible for the write.
-    unsafe fn set_unchecked<I, V>(
-        self,
-        index: I,
-        value: V,
-    ) -> SliceSetUnchecked<Self, I::Staged, V::Staged>
-    where
-        I: IntoStaged<u64>,
-        V: IntoStaged<ElemOf<Self>>,
-    {
-        SliceSetUnchecked {
-            slice: self,
-            index: index.into_staged(),
-            value: value.into_staged(),
-        }
-    }
-
-    /// Swap two elements (`CopyType` elements only).
-    ///
-    /// # Safety
-    ///
-    /// At execution, both indices must be less than this slice's length.
-    unsafe fn swap_unchecked<I, J>(
-        self,
-        i: I,
-        j: J,
-    ) -> SliceSwapUnchecked<Self, I::Staged, J::Staged>
-    where
-        I: IntoStaged<u64>,
-        J: IntoStaged<u64>,
-        ElemOf<Self>: CopyType,
-    {
-        SliceSwapUnchecked {
-            slice: self,
-            i: i.into_staged(),
-            j: j.into_staged(),
         }
     }
 

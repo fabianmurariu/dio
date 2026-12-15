@@ -4,6 +4,7 @@
 //! and `i64` (see [`RangeStep`]). The step is always forward (`>= 1`); the loop
 //! runs while `i < end`, incrementing `i` by `step` each iteration.
 
+use crate::iter::traits::Internal;
 use std::marker::PhantomData;
 
 use crate::{
@@ -194,11 +195,11 @@ impl<T: RangeStep> Cursor for RangeCursor<T> {
         (item, ())
     }
 
-    fn indexed_len(&mut self, ctx: &Ctx) -> Option<Var<u64>> {
+    fn indexed_len(&mut self, ctx: &Ctx, _: Internal) -> Option<Var<u64>> {
         Some(T::count(ctx, self.start, self.end, self.step))
     }
 
-    unsafe fn next_at(self, ctx: &Ctx, index: Var<u64>) -> (Var<T>, ()) {
+    unsafe fn next_at(self, ctx: &Ctx, index: Var<u64>, _: Internal) -> (Var<T>, ()) {
         (T::nth(ctx, self.start, self.step, index), ())
     }
 }
@@ -257,7 +258,7 @@ where
         }
     }
 
-    unsafe fn get_at(self, index: Var<u64>) -> Self::GetExpr {
+    unsafe fn get_at(self, index: Var<u64>, _: Internal) -> Self::GetExpr {
         // Total for any `index`; the `unsafe` contract is about staying inside
         // `count`, which only affects whether the value is *in* the range.
         add(self.start, mul(index, self.step))

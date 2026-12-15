@@ -18,31 +18,28 @@ fn compile(dedup: bool) -> Kernel {
     let f = compiler.fun4(
         "kmerge_rows",
         move |ctx, keys: Var<S>, values: Var<S>, offsets: Var<S>, out: Var<Out>| {
-            // SAFETY: the host passes at most CAPACITY rows of sorted keys.
-            let merge = unsafe {
-                kmerge_rows(CAPACITY, move |ctx, heap| {
-                    // Row `j` is `offsets[j]..offsets[j + 1]`: walk the offsets once,
-                    // carrying each row's end over as the next row's start.
-                    let start = ctx.var(offsets.get_or(0u64, 0u64));
-                    offsets.with_indices(ctx, |ctx, offsets| {
-                        offsets.for_each_index_from(ctx, 1u64, |ctx, i| {
-                            let end = ctx.bind(offsets.get(i));
-                            keys.get_range(start, end).eliminate(
-                                ctx,
-                                |ctx, keys| {
-                                    values.get_range(start, end).eliminate(
-                                        ctx,
-                                        |ctx, values| heap.push(ctx, keys, values),
-                                        |_| {},
-                                    )
-                                },
-                                |_| {},
-                            );
-                            ctx.store(start, end);
-                        });
+            let merge = kmerge_rows(CAPACITY, move |ctx, heap| {
+                // Row `j` is `offsets[j]..offsets[j + 1]`: walk the offsets once,
+                // carrying each row's end over as the next row's start.
+                let start = ctx.var(offsets.get_or(0u64, 0u64));
+                offsets.with_indices(ctx, |ctx, offsets| {
+                    offsets.for_each_index_from(ctx, 1u64, |ctx, i| {
+                        let end = ctx.bind(offsets.get(i));
+                        keys.get_range(start, end).eliminate(
+                            ctx,
+                            |ctx, keys| {
+                                values.get_range(start, end).eliminate(
+                                    ctx,
+                                    |ctx, values| heap.push(ctx, keys, values),
+                                    |_| {},
+                                )
+                            },
+                            |_| {},
+                        );
+                        ctx.store(start, end);
                     });
-                })
-            };
+                });
+            });
             let n = ctx.var(0u64);
             let body = move |ctx: &Ctx, pair: Var<ZipItem<u64, u64>>| {
                 ctx.bind(out.set(n, pair.second()));
@@ -126,4 +123,29 @@ proptest! {
         expected.dedup();
         prop_assert_eq!(keys, expected);
     }
+}
+
+/// A row pushed when the heap is full is dropped, not written past the heap.
+#[test]
+fn rows_past_the_capacity_are_dropped() {
+    let kernel = compile(false);
+    let rows: Vec<Vec<u64>> = (0..CAPACITY as u64 + 3).map(|j| vec![j]).collect();
+    // A value is `key * 16 + row`, and row `j`'s one key is `j`.
+    let mut merged: Vec<u64> = run(&kernel, &rows).iter().map(|v| v >> 4).collect();
+    merged.sort();
+    assert_eq!(merged, (0..CAPACITY as u64).collect::<Vec<_>>());
+}
+
+/// A row merges as many elements as both of its slices hold.
+#[test]
+fn a_row_is_as_long_as_its_shorter_slice() {
+    let mut compiler = Compiler::new().with_backend(JitBackend::Cranelift);
+    let f = compiler.fun2("count", |ctx, keys: Var<S>, values: Var<S>| {
+        kmerge_rows(CAPACITY, move |ctx, heap| heap.push(ctx, keys, values)).count(ctx)
+    });
+    let kernel = compiler.compile(f).expect("compile");
+    let call = |k: &[u64], v: &[u64]| kernel.as_fn().call(k, v);
+    assert_eq!(call(&[1, 2, 3, 4], &[10, 20]), 2);
+    assert_eq!(call(&[1, 2], &[10, 20, 30]), 2);
+    assert_eq!(call(&[1, 2], &[]), 0);
 }

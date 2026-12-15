@@ -1,5 +1,6 @@
 //! Index-carrying iteration: [`Enumerate`].
 
+use crate::iter::traits::Internal;
 use crate::{ctx::Ctx, num::add, staged::Var, types::CopyType};
 
 use crate::label::Label;
@@ -72,13 +73,18 @@ where
         (pair, close)
     }
 
-    fn indexed_len(&mut self, ctx: &Ctx) -> Option<Var<u64>> {
-        self.inner.indexed_len(ctx)
+    fn indexed_len(&mut self, ctx: &Ctx, _: Internal) -> Option<Var<u64>> {
+        self.inner.indexed_len(ctx, Internal)
     }
 
-    unsafe fn next_at(self, ctx: &Ctx, index: Var<u64>) -> (Var<Self::Item>, C::Close) {
+    unsafe fn next_at(
+        self,
+        ctx: &Ctx,
+        index: Var<u64>,
+        _: Internal,
+    ) -> (Var<Self::Item>, C::Close) {
         // SAFETY: forwarded from the caller.
-        let (elem, close) = unsafe { self.inner.next_at(ctx, index) };
+        let (elem, close) = unsafe { self.inner.next_at(ctx, index, Internal) };
         (ctx.bind(Pair::new(index, elem)), close)
     }
 }

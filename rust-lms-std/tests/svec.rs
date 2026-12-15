@@ -63,15 +63,8 @@ fn get_after_grow() {
                 let v = ctx.bind(int_cast::<i64, u64, _>(i));
                 svec.push(ctx, v);
             });
-            // sum via get
-            let acc = ctx.var(0i64);
-            let count = svec.len(ctx);
-            range(0u64, count).for_each(ctx, |ctx, j| {
-                // SAFETY: the range bound is `svec.len()`, so `j < len`.
-                let e = unsafe { svec.get(ctx, j) };
-                ctx.store(acc, add(acc, e));
-            });
-            acc
+            // sum through a view
+            svec.as_slice().staged_iter().sum(ctx)
         });
         let compiled = compiler.compile(sum_fn).expect("compile");
 
@@ -100,13 +93,11 @@ fn set_overwrites() {
                 let zero = ctx.var(0u64);
                 svec.push(ctx, zero);
             });
-            // set[2] = 42, set[4] = 7
-            let (two, forty_two) = (ctx.var(2u64), ctx.var(42u64));
-            // SAFETY: five initialized elements were pushed above.
-            unsafe { svec.set(ctx, two, forty_two) };
-            let (four, seven) = (ctx.var(4u64), ctx.var(7u64));
-            // SAFETY: five initialized elements were pushed above.
-            unsafe { svec.set(ctx, four, seven) };
+            // [2] = 42, [4] = 7, through a branded view: one check each
+            svec.as_mut_slice().with_indices(ctx, |ctx, xs| {
+                xs.check(ctx, 2u64, |ctx, i| ctx.emit(xs.set(i, 42u64)));
+                xs.check(ctx, 4u64, |ctx, i| ctx.emit(xs.set(i, 7u64)));
+            });
             svec.len(ctx)
         });
         let compiled = compiler.compile(build).expect("compile");

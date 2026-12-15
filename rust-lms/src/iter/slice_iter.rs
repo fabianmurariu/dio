@@ -9,13 +9,14 @@
 //! `TrustedSliceType`, so nothing has vouched for the memory the loop would
 //! read. Promote it with `assume_shared` first.
 
+use crate::iter::traits::Internal;
 use std::marker::PhantomData;
 
 use crate::{
     ctx::Ctx,
     label::Label,
     num::{add, ge},
-    slice::{SliceGetUnchecked, SliceLen, SliceOps, TrustedSliceType},
+    slice::{SliceGetUnchecked, SliceLen, SliceOps, TrustedSliceType, UncheckedSliceOps},
     staged::{LifetimeErased, Staged, Var, VarUse},
     types::{CopyType, StagedType},
 };
@@ -153,11 +154,11 @@ where
         (elem, ())
     }
 
-    fn indexed_len(&mut self, _ctx: &Ctx) -> Option<Var<u64>> {
+    fn indexed_len(&mut self, _ctx: &Ctx, _: Internal) -> Option<Var<u64>> {
         Some(self.len)
     }
 
-    unsafe fn next_at(self, ctx: &Ctx, index: Var<u64>) -> (Var<T>, ()) {
+    unsafe fn next_at(self, ctx: &Ctx, index: Var<u64>, _: Internal) -> (Var<T>, ()) {
         // SAFETY: forwarded from the caller (`index < len`).
         (unsafe { self.load(ctx, index) }, ())
     }
@@ -205,9 +206,9 @@ where
         ctx.bind(self.slice)
     }
 
-    unsafe fn get_at(self, index: Var<u64>) -> Self::GetExpr {
+    unsafe fn get_at(self, index: Var<u64>, _: Internal) -> Self::GetExpr {
         // SAFETY: forwarded from `IndexedSource::get_at`'s caller.
-        unsafe { SliceOps::get_unchecked(self.slice, index) }
+        unsafe { crate::slice::UncheckedSliceOps::get_unchecked(self.slice, index) }
     }
 }
 
@@ -237,9 +238,9 @@ where
         ctx.bind(self)
     }
 
-    unsafe fn get_at(self, index: Var<u64>) -> Self::GetExpr {
+    unsafe fn get_at(self, index: Var<u64>, _: Internal) -> Self::GetExpr {
         // SAFETY: forwarded from `IndexedSource::get_at`'s caller.
-        unsafe { SliceOps::get_unchecked(self, index) }
+        unsafe { crate::slice::UncheckedSliceOps::get_unchecked(self, index) }
     }
 }
 

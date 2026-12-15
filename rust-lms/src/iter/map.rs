@@ -1,5 +1,6 @@
 //! Map combinator — transforms each element.
 
+use crate::iter::traits::Internal;
 use std::marker::PhantomData;
 
 use crate::{
@@ -78,13 +79,13 @@ where
         (ctx.bind((self.map_fn)(ctx, elem)), close)
     }
 
-    fn indexed_len(&mut self, ctx: &Ctx) -> Option<Var<u64>> {
-        self.inner.indexed_len(ctx)
+    fn indexed_len(&mut self, ctx: &Ctx, _: Internal) -> Option<Var<u64>> {
+        self.inner.indexed_len(ctx, Internal)
     }
 
-    unsafe fn next_at(self, ctx: &Ctx, index: Var<u64>) -> (Var<U>, C::Close) {
+    unsafe fn next_at(self, ctx: &Ctx, index: Var<u64>, _: Internal) -> (Var<U>, C::Close) {
         // SAFETY: forwarded from the caller.
-        let (elem, close) = unsafe { self.inner.next_at(ctx, index) };
+        let (elem, close) = unsafe { self.inner.next_at(ctx, index, Internal) };
         (ctx.bind((self.map_fn)(ctx, elem)), close)
     }
 }

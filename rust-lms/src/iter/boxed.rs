@@ -13,6 +13,7 @@
 //! again. The forwarding calls name the `dyn` impl: the blanket impls also cover the
 //! boxes, and a method call could pick the box's own impl and recurse.
 
+use crate::iter::traits::Internal;
 use crate::{ctx::Ctx, label::Label, staged::Var, types::StagedType};
 
 use super::traits::{Close, Cursor, IntoStagedIterator, StagedIterator};
@@ -89,7 +90,7 @@ impl<'a, T: StagedType + 'static> IntoStagedIterator for BoxedStagedIter<'a, T> 
 /// [`Cursor`], dyn-compatible.
 pub trait ErasedCursor<'a, T: StagedType> {
     fn next_erased(self: Box<Self>, ctx: &Ctx, done: Label<'_>) -> (Var<T>, BoxedClose<'a>);
-    fn indexed_len_erased(&mut self, ctx: &Ctx) -> Option<Var<u64>>;
+    fn indexed_len_erased(&mut self, ctx: &Ctx, _: Internal) -> Option<Var<u64>>;
     /// # Safety
     ///
     /// As [`Cursor::next_at`].
@@ -97,6 +98,7 @@ pub trait ErasedCursor<'a, T: StagedType> {
         self: Box<Self>,
         ctx: &Ctx,
         index: Var<u64>,
+        _: Internal,
     ) -> (Var<T>, BoxedClose<'a>);
 }
 
@@ -110,17 +112,18 @@ where
         (item, Box::new(close))
     }
 
-    fn indexed_len_erased(&mut self, ctx: &Ctx) -> Option<Var<u64>> {
-        self.indexed_len(ctx)
+    fn indexed_len_erased(&mut self, ctx: &Ctx, _: Internal) -> Option<Var<u64>> {
+        self.indexed_len(ctx, Internal)
     }
 
     unsafe fn next_at_erased(
         self: Box<Self>,
         ctx: &Ctx,
         index: Var<u64>,
+        _: Internal,
     ) -> (Var<C::Item>, BoxedClose<'a>) {
         // SAFETY: forwarded from the caller.
-        let (item, close) = unsafe { (*self).next_at(ctx, index) };
+        let (item, close) = unsafe { (*self).next_at(ctx, index, Internal) };
         (item, Box::new(close))
     }
 }
@@ -133,13 +136,13 @@ impl<'a, T: StagedType> Cursor for BoxedCursor<'a, T> {
         <dyn ErasedCursor<'a, T>>::next_erased(self, ctx, done)
     }
 
-    fn indexed_len(&mut self, ctx: &Ctx) -> Option<Var<u64>> {
-        <dyn ErasedCursor<'a, T>>::indexed_len_erased(&mut **self, ctx)
+    fn indexed_len(&mut self, ctx: &Ctx, _: Internal) -> Option<Var<u64>> {
+        <dyn ErasedCursor<'a, T>>::indexed_len_erased(&mut **self, ctx, Internal)
     }
 
-    unsafe fn next_at(self, ctx: &Ctx, index: Var<u64>) -> (Var<T>, BoxedClose<'a>) {
+    unsafe fn next_at(self, ctx: &Ctx, index: Var<u64>, _: Internal) -> (Var<T>, BoxedClose<'a>) {
         // SAFETY: forwarded from the caller.
-        unsafe { <dyn ErasedCursor<'a, T>>::next_at_erased(self, ctx, index) }
+        unsafe { <dyn ErasedCursor<'a, T>>::next_at_erased(self, ctx, index, Internal) }
     }
 }
 

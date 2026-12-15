@@ -57,7 +57,9 @@ impls (`T: Num`, `S::Out: MutSliceType`, lifetime bounds) — that's the type sy
   count (`FfiValidity`). Generic code is generic in the `ArrowArray` trait at stage 0.
   A batch (`FfiBatch`) holds `FfiArray`s, an enum of the arrays; `FfiRecordBatch::new`
   checks a batch against the schema on the host, and the kernel reads each column as
-  its own type through `SchemaBatch::column::<A>`, checked while staging. `Bitmap<W>`
+  its own type through `SchemaBatch::column::<A>`, checked while staging. Rows are read
+  through a `Column<'s, A>` at branded indices (`SchemaBatch::rows`, or
+  `rows.column(..)` on any `Indices`), with no `unsafe` and no per-row check. `Bitmap<W>`
   reads bitmaps kernels keep for themselves (db4's sets of positions). Output is not
   here: sql-gen writes through `OutCols`, db4 through its blocks.
 - `sql-gen/` — the SQL engine: datafusion parses SQL → we lower its `LogicalPlan`
