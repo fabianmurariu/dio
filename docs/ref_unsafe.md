@@ -1,0 +1,421 @@
+# Refactoring `unsafe` out of dio
+
+Status: plan, 2026-12-15. Scope: `rust-lms`, `rust-lms-derive`, `rust-lms-std`,
+`arrow-lms` (sql-gen and mlir-spike are out of scope).
+
+The complaint is "dio has 1000+ uses of `unsafe`". The count is real, but it is
+mostly not where the risk is. This document:
+
+1. measures where the `unsafe` comes from,
+2. states the guarantees rust-lms means to give, and which ones the type system
+   already enforces,
+3. lists the APIs that are **safe today but can cause UB** (these come first, whatever
+   the count),
+4. sets the design rules that replace most of the `unsafe`,
+5. breaks the work into milestones, each with its exit criteria.
+
+The design decisions in §4 were settled with the project owner:
+
+- `Staged` becomes safe through a **typed `Value<T>`**.
+- Unchecked indexing is replaced by **iterators plus branded indices**.
+- Host state reaches kernels as **typed per-call parameters**.
+- Pointers are **aligned by construction**.
+
+---
+
+## 1. Where the `unsafe` is
+
+Counts are of lines matching `\bunsafe\b` in `*.rs`. These include doc comments and
+`#[unsafe(no_mangle)]`.
+
+| crate | src | tests + benches |
+|---|---:|---:|
+| rust-lms | 513 | 253 |
+| rust-lms-std | 82 | 76 |
+| arrow-lms | 61 | 31 |
+| rust-lms-derive | 21 | — |
+| **total** | **677** | **360** (1037 overall) |
+
+By syntactic kind (workspace, excluding sql-gen):
+
+| kind | count | what drives it |
+|---|---:|---|
+| `unsafe { … }` blocks | ~548 | calls to the `unsafe fn`s below, mostly in tests |
+| `unsafe impl` | 257 | `Staged` (109), `StagedType` (35), `CopyType`/`RuntimeParam`/`RuntimeResult`/`ConstantType` (66), `UncheckedExternArg` (12), auto traits |
+| `unsafe fn` | 111 | raw pointer ops, `*_unchecked` indexing, `new` of things that bake host addresses |
+| `unsafe extern` / `#[unsafe(no_mangle)]` | 79 | `#[extern_fn]` targets; the `no_mangle` is vestigial |
+| `unsafe trait` | 15 | see §2 |
+
+Sorted by **cause** rather than syntax, the picture is:
+
+| cause | approx. | is it real risk? |
+|---|---:|---|
+| **Gate-only.** `unsafe impl Staged` (and similar) whose `codegen` only composes children. It is unsafe because `CompilationContext` lets *any* `codegen` emit raw `load`/`store`/`addr_to_ptr`, and `Deref`s to the backend. | ~200 | no: the risk is in ~15 primitives, not in the 109 impls |
+| **Unchecked indexing in callers.** `get_unchecked`/`set_unchecked`/`subslice_unchecked`/`next_at`/`get_at`/`value_unchecked`/`is_valid`/`SVec::get/set`, almost always inside a hand-written `while_loop(lt(i, n))`. | ~180 | yes, but the bound is usually provable by construction (an iterator) |
+| **Baked host addresses.** `SVec::new`, `StagedTable::new`, `StagedRun::new`, `StagedPool::new`, `ByteLiterals::constant`, `OpaqueIterFns::iter`, `start_borrowed`, `emplace_iter`, `SchemaBatch::new`. | ~110 | yes: these are liveness/exclusivity claims about *future* calls that the kernel author cannot see |
+| **FFI ceremony.** `#[unsafe(no_mangle)] extern "C"` on `#[extern_fn]` targets, `call_externN_unchecked` where the target is already `SafeExternFn`, `FatSlice::as_slice`. | ~60 | mostly no: the macro's thunk already holds the one unsafe call |
+| **Byte offset + cast.** Record/table/svec/arrow-downcast reach fields by `ptr_offset(base, bytes)` + `ptr_cast`. | ~40 | yes: this is also where alignment stops being guaranteed |
+| **Inherent.** JIT entry transmutes, the `extern_fn` thunk, `slice_from_raw_parts`, allocators, `Send`/`Sync` for executable memory. | ~60 | yes, and it stays |
+
+## 2. The guarantees we want, and where they stand
+
+| # | guarantee | today |
+|---|---|---|
+| G1 | A staged value's Rust type is its staged type (`Var<SRef<T>>` really holds a valid `&T`). | Enforced only by `unsafe trait Staged`. Any impl may claim any `Out`. **Broken by `zeroed::<SRef<T>>()`** (H1). |
+| G2 | Slices are always `(ptr, len)`, never a bare pointer. | Holds for `Slice<T>`, `FfiSlice`, `FatSlice`. **Broken by** the byte-view buffer table (`*const ByteBuffer`, no length), `TableHead.chunks`/`dir`, the `str_index_find` `*mut u64` "pair", and `SPtr<ByteBuffer>` in group_count. |
+| G3 | A typed pointer is always aligned for its pointee. | All `read/write_unaligned` go through `SPtr<u8>` (good). **Broken by** the safe `ptr_cast`, which can produce `SPtr<u64>` from any `SPtr<u8>`, and by byte offset + cast in record/table/svec. `const_ptr` does not check its baked address. |
+| G4 | Safe staged code cannot read out of bounds. | Holds for `get_or`/`set`/`get_range`/iterators. **Broken by** `Rev`/indexed `Zip` re-evaluating the source (H6). |
+| G5 | Memory a kernel reads outlives the call; memory it writes is exclusive. | Holds for kernel parameters (`RuntimeParam::Arg<'call>`). **Broken by** lifetime-free `Copy` descriptors and baked addresses (H7, H8, H9). |
+| G6 | Generated code has no UB on any backend. | Cranelift traps on division by zero and masks shift amounts. **The LLVM/MLIR backend emits `arith.divsi`/`divui`/`shli`/`shrsi`/`shrui` directly**, so division by zero and over-wide shifts are UB from the safe `Div`/`Rem`/`Shl`/`Shr` (H2). |
+| G7 | Resources opened by staged code are released exactly once. | **Broken by** `Close: Clone` plus a public `open`/`next`/`close` (H5). |
+
+Already enforced by types, so no `unsafe` is needed:
+
+- trusted vs raw slices (`TrustedSliceType`/`RawSliceType`, sealed);
+- mutability of slices (`MutSliceType`);
+- staged-time lifetime brands on labels (`Label<'_>`, `Again<'_>`);
+- field tokens (`Field`, `DisjointField`) generated only by the derive;
+- `SafeExternFn` vs `ExternFn`;
+- `#[derive(StagedType)]`'s `LAYOUT_VALID` checks.
+
+The derive is the right home for the layout `unsafe`: user input writes none of it.
+
+## 3. Soundness holes: safe APIs that can cause UB today
+
+Each of these needs a regression test (a `compile_fail` doctest or a Miri/ASan-style
+runtime test) before it is fixed. Every one has been checked against the code.
+
+| id | hole | misuse, with no `unsafe` | fix (milestone) |
+|---|---|---|---|
+| H1 | `label::zeroed::<T>()` is safe for every `T` (label.rs:112). | `fun0(\|_\| zeroed::<SRef<Opaque<i64>>>())` returns a null `&i64` to the host. With the derive's public field tokens, a zeroed `RawVec` can then be fed to the safe `pub fn svec_grow` → `realloc` of a wild pointer. | Bound `zeroed` on a sealed `ZeroValid` (ints, floats, bool, raw pointers, derived structs of those). Make `svec_grow` crate-private (M0) |
+| H2 | LLVM backend: `Div`/`Rem` by zero, `INT_MIN / -1`, and shifts ≥ bit width are UB (llvm/backend.rs:467–558). | `a / b` with `b = 0` at run time. | Match Cranelift's semantics in the LLVM lowering: mask the shift amount; branch to `llvm.trap` on a zero divisor and on `MIN/-1` (M0) |
+| H3 | `FatSlice`'s fields are `pub` while `pub extern "C" fn utf8_len(FatSlice<u8>)` is safe (ffi.rs:55, byte_view.rs:679). | `utf8_len(FatSlice { ptr: 8 as _, len: 1 << 30 })`. | Make the fields private (construction via `From<&[T]>`). Delete the redundant `from_raw_parts` (M0) |
+| H4 | `#[extern_fn]` marks fns taking explicit `'static` references as `SafeExternFn` (derive lib.rs:807–838). | `fn stash(x: &'static i64)` stores a per-call `&i64` that dangles after `call`. | Reject any named lifetime in an `#[extern_fn]` signature (M0) |
+| H5 | `Close: Clone` and the pull protocol (`open`/`next`/`close`) are public. `DropHandle`, `SlotVars` and `ChunkedClose` free on every `close` (traits.rs:185, opaque.rs:244, 809; chunked.rs ~470). | `let (x, cl) = c.next(ctx, done); cl.clone().close(ctx); cl.close(ctx);` is a double free. A close inside the loop is a use after free. `ReusedOpaqueIterFns::iter*` needs no `unsafe` to reach this. | Seal the pull protocol (crate-private `open`/`Cursor`/`Close`; consumers only), drop `Clone` from `Close`, and make the generated drops idempotent (set `finished = 1` / null the slot) (M0) |
+| H6 | `Rev` and indexed `Zip` bind `count()` once but re-evaluate the source expression on every `get_at` (rev.rs:45/73, zip.rs:186). | `let s = ctx.var(long); s.staged_iter().rev().for_each(ctx, \|ctx,_\| ctx.store(s, short));` reads `short` past its end. | `bind_lt` the source once in `open` (as `SliceIter::open` already does). `get_at` takes a bound handle (M0) |
+| H7 | Arrow descriptors (`FfiPrimArray`, `FfiBoolArray`, `FfiBitmap`, `FfiBatch`, `FfiArray`) are safe to build, `Copy` and lifetime-free, but the staged reads trust them (array.rs:157, validity.rs:84). | `let d = FfiPrimArray::new(&Int32Array::from(vec![1,2,3])); k.call(&d);`: the array has already been dropped. | Descriptors borrow their data (`Described<'a, T>`), are non-`Copy`, and have no by-value `RuntimeParam`/`RuntimeResult` (M4) |
+| H8 | `ByteView<K>` crosses the kernel boundary as a lifetime-free `RawByteView`, and can be baked as a `Const` (byte_view.rs:266–276). | Return a row's `Str` from kernel A, drop the batch, pass it to kernel B's safe `bytes_eq`. | `RawByteView<'call>` for `Arg`/`Output`. `Const` only for `'static` / executable-owned literals (M4) |
+| H9 | `RecordLayout` is `Copy` and keeps growing after `stack_record` sized a slot. `DynamicRecord` keeps only the layout id (record.rs:78/152/252). | `let r = l.stack_record(ctx); let c = l.field::<u128>(); …; r.set(ctx, c, v)` writes past the slot. | Freeze layouts (`LayoutBuilder::finish() -> Layout`, non-`Copy`). Records carry their size. The brand becomes `u64` (M0) |
+| H10 | Record fields accept reference types (`SRef<T>`, `SRef<Slice<T>>`, `BorrowedSlice`), but stack records and table entries start zeroed. A host-owned table can also keep a per-call reference. | `l.field::<SRef<i64>>()` then `load_ref(r.get(ctx, f))` on a fresh record dereferences null. | Record fields bounded on a plain-data trait (`ZeroValid` from H1) (M0) |
+| H11 | `StagedTable::for_each` loads `chunks` once, but a nested `find_or_insert` can reallocate the chunk `Vec` (table.rs:558, 273). Needs one `unsafe StagedTable::new`, but the contract does not forbid it. | Insert ≥ 256 keys from inside `for_each`. | Chunk directory that never moves (`Vec<Box<[u128]>>` behind a fixed-capacity directory), or reload per iteration (M0); `&mut` exclusivity in M4 |
+
+Further latent issues (not UB on their own, but fix them while you're there):
+
+- `ptr_offset_const` silently truncates an `i64` byte offset to `i32` in the LLVM backend (`offset_ptr_const(ptr, bytes as i32)`).
+- `LAYOUT_SEQ` is a `u32` and can wrap.
+- `SchemaBatch::new`'s contract can't distinguish a checked `PreparedFfiBatch` from an unchecked one.
+
+## 4. Design rules
+
+These rules are what every milestone implements. They are written so that a reviewer can
+check a diff against them.
+
+### R1. `Staged` is a safe trait; values are typed
+
+```rust
+pub trait Staged {                       // no longer `unsafe`
+    type Out: StagedType;
+    fn codegen(&self, ctx: &mut CompilationContext) -> Value<Self::Out>;
+}
+```
+
+- `Value<T>` wraps today's `Value` (scalar or leaves) with a `PhantomData<T>`. Code
+  outside rust-lms cannot build a `Value<T>` from a raw `ValueId`.
+- The context exposes **safe** typed constructors only where every bit pattern is valid:
+  - `iconst::<T: Int>`, `fconst`, arithmetic, `icmp`, `select`, the scalar casts;
+  - plus "pass-through" (a child's `Value<T>` is reused as is).
+- These become `unsafe fn` on the context (or `pub(crate)`):
+  - `load*`, `store*`, `copy_nonoverlapping`, `addr_to_ptr`, `null_ptr`, `stack_addr`;
+  - `call_indirect`, `func_addr`;
+  - `Value::<T>::from_raw(ValueId)`.
+- `impl Deref<Target = dyn Backend> for CompilationContext` is removed.
+- Result: a combinator that only composes children is a **safe impl**. The `unsafe`
+  lives in the ~15 primitives that load, store, call, or mint a pointer, and each of
+  those carries one `// SAFETY:` argument.
+- `StagedType`, `CopyType`, `RuntimeParam`, `RuntimeResult`, `ConstantType` stay `unsafe`
+  traits, because they really are layout claims.
+  - Outside rust-lms they are implemented **only by the derive**.
+  - The derive gains `#[staged(transparent = Inner)]` (for `ByteView<K>`,
+    `FfiByteViewArray<K>`) and `repr(C, u8)` enum support (for `FfiArray`), so that
+    nothing outside the core hand-writes them.
+  - `ConstantType` and `UncheckedExternArg` become sealed.
+
+### R2. Slices are `(ptr, len)`, everywhere
+
+- Any buffer a kernel indexes is an `SRef<Slice<T>>`/`SRefMut<Slice<T>>`, or an
+  `FfiSlice<T>` field promoted through **one** audited function:
+  `fn trusted<T>(d: SRef<FfiSlice<T>>) -> SRef<Slice<T>>`.
+- The byte-view buffer table becomes a slice. Its length fits in `RawByteView`'s
+  existing padding, so the size stays at 32 bytes. `long_data` checks `buf_idx < len` and
+  `offset + len <= buffer.len` (2 compares, long strings only).
+- `TableHead.chunks`/`dir`, `str_index_find`'s `*mut u64` pair, and group_count's
+  `SPtr<ByteBuffer>` become slices or typed structs.
+
+### R3. Pointers are aligned by construction
+
+- `ptr_cast::<T, U>` is safe only when `align_of::<T>() <= align_of::<U>()`. That is a
+  `const` assertion, so an over-aligning cast does not compile. The over-aligning form
+  is an `unsafe fn ptr_cast_aligned` whose contract is "the address is aligned for `T`".
+- `const_ptr`/`const_mut_ptr` `assert!` that the baked address is aligned. It is known
+  at stage 0, so this costs nothing at run time.
+- Fields and elements are reached only by **typed projection**:
+  - `field_addr(base, Field)` for a field;
+  - element indexing on a slice for an element;
+  - a per-variant `Field` token for an enum payload (`FfiArray::downcast`).
+  - Never `ptr_offset(bytes)` + `ptr_cast`. Dynamic records (`RecordLayout`) carry the
+    offset in a `FieldId<T>` whose constructor aligns it.
+- `ptr_offset`/`ptr_offset_mut` become **safe**. They lower to wrapping arithmetic (a
+  Cranelift `iadd`; a non-`inbounds` GEP in LLVM), exactly like
+  `<*const T>::wrapping_add`. Only the dereference (`load`, `store`, `ptr_as_ref`) is
+  unsafe. Element stride is `size_of::<T>()`, so an aligned base stays aligned.
+- Unaligned access exists only as `read_unaligned`/`write_unaligned` through `SPtr<u8>`,
+  as today.
+
+### R4. No public unchecked indexing; iterators and branded indices instead
+
+- Public access to a slice is one of these:
+  - iterators: `staged_iter`, `zip`, `enumerate`, `rev`, and a new **`iter_mut`**, which
+    writes back through a `Var<SRefMut<T>>` per element, and replaces `map_in_place`/`fill`
+    loops and `out.set_unchecked(i, …)`;
+  - checked `get_or`/`set`/`get_range`;
+  - a **branded index**:
+    ```rust
+    slice.with_indices(ctx, |ctx, s: Branded<'s, _>, idx: Indices<'s>| { … })
+    // `Idx<'s>` values come only from `idx` (a range over s.len()), `s.split_at`, or a
+    // checked `s.check(i) -> StagedOpt<Idx<'s>>`; `s.get(i: Idx<'s>)` emits no check.
+    ```
+    The `'s` brand is invariant and fresh per closure, like `Label<'_>`. Because staged
+    slices are lifetime-free, the brand is the only way to link an index to "its" slice.
+- `get_unchecked`, `set_unchecked`, `swap_unchecked`, `subslice_unchecked`,
+  `get_ref_unchecked`, `get_ptr_unchecked`, `Cursor::next_at` and
+  `IndexedSource::get_at` become `pub(crate)`. The iterator combinators that use them
+  live in the crate.
+- Arrow arrays expose `rows()`, `valid_rows()` (built on `Bitmap::set_in`) and
+  `get(i) -> StagedOpt`. `value_unchecked`/`is_valid`/`bit` become private.
+- Host-side Rust follows the same rule: no `get_unchecked` loops; use slice iterators.
+
+### R5. Host state is a typed per-call parameter
+
+- Anything the host owns and a kernel touches is passed **as an argument to `call`**:
+  - `SRef<Opaque<T>>` / `SRefMut<Opaque<T>>` for opaque state;
+  - a borrowed derive struct (`Column<'a, T>`) for descriptors.
+- `RuntimeParam::Arg<'call>` then makes the borrow checker prove liveness (`&'call`) and
+  exclusivity (`&'call mut`) for every call:
+  - `SVec`, `StagedTable`/`StagedRun`, `StagedPool`/`StagedPoolReader`: their staged handle
+    is built from a `Var<SRefMut<Opaque<…>>>` parameter, so `new` is safe. Their extern
+    calls (`svec_grow`, `chained_table_insert`, `new_block`) become checked `call_externN`,
+    because the argument is now an `SRefMut`.
+  - A **stage-1 layout check** at kernel entry (layout id / stride equals the baked
+    layout; one compare) replaces the "built from this layout" contract.
+- Arrow descriptors borrow from their arrays and are not `Copy`. Owners only hand out `&T`.
+  - `SchemaBatch` checks the column count and each `FfiArray` tag byte once per call
+    (O(columns)), so `SchemaBatch::new` and `column::<A>` are safe.
+- Byte literals live in storage owned by the `Compiled` executable
+  (`ctx.byte_literal::<Utf8>(&str)`), so a literal cannot outlive its kernel.
+- Opaque iterators: the producer extern returns a typed owning `OwnedIter<'a, K>`
+  (built only by `box_dyn_iter`), so `OpaqueIterFns::iter` is safe and `into_raw`
+  disappears.
+  - Producer slots are lifetime-branded (`SlotInit<'a, T>`, `ChunkStart<'a, R>`) and
+    share `'a` with the extern's borrowed arguments, so `emplace_iter`/`start_borrowed`
+    are safe.
+  - The iterator kinds are sealed to `DynIter`/`DynExactIter`.
+
+### R6. FFI: the macro holds the only `unsafe`
+
+- `#[extern_fn]` accepts a plain Rust `fn`. `extern "C"` and `#[unsafe(no_mangle)]` are
+  neither required nor recommended, because the JIT calls the generated thunk through
+  `FN_PTR`.
+- `&[T]`/`&mut [T]` parameters are read in the thunk as `FatSlice` and rebuilt, instead of
+  `cast::<&[T]>().read()`, which relies on the unspecified fat-pointer layout. Slice-taking
+  fns become `SafeExternFn`.
+- `call_externN_unchecked` remains only for genuinely `unsafe fn` targets.
+
+### R7. Every remaining `unsafe` is visible and argued
+
+- Every crate sets `#![deny(unsafe_op_in_unsafe_fn)]` and
+  `#![warn(clippy::undocumented_unsafe_blocks)]`.
+- Test crates and benches that need no `unsafe` after the milestones set
+  `#![forbid(unsafe_code)]`.
+- A CI step counts `unsafe` per crate and fails if a crate goes over its budget (§6).
+
+## 5. Milestones
+
+Each milestone is one branch/PR. It ends with both backends green
+(`cargo test` with and without `--features llvm`), `cargo clippy` clean, the hole
+regression tests added in M0 still passing, and the `unsafe` count recorded in §6.
+
+### M0: Close the holes (no API redesign)
+
+Goal: nothing safe can cause UB. Small, local fixes; public signatures change only where
+the hole is.
+
+1. H1/H10: add a sealed `ZeroValid`; bound `zeroed`, `RecordLayout::field`, and stack
+   records on it. Make `svec_grow` `pub(crate)`.
+2. H2: LLVM lowering of `udiv`/`sdiv`/`urem`/`srem` traps on a zero divisor (and `MIN/-1`).
+   `ishl`/`sshr`/`ushr` mask the amount with `width - 1`. Add a cross-backend test that
+   shifts by 64/65 and divides by zero under `catch`-style process isolation (or asserts
+   the trap).
+3. H3: make `FatSlice`/`FatSliceMut` fields private; delete `from_raw_parts`.
+4. H4: the derive rejects named lifetimes in `#[extern_fn]` signatures (trybuild test).
+5. H5: make `open`/`Cursor`/`Close` `pub(crate)` (consumers stay public); `Close` loses
+   `Clone`; drops in `DropHandle`, `SlotVars` and `ChunkedClose` set their "finished"
+   state.
+6. H6: `Rev::open`/`Zip` `bind_lt` the source once.
+7. H9: `RecordLayout` becomes a builder plus a frozen, non-`Copy` `Layout`; records carry
+   their size; `LAYOUT_SEQ: AtomicU64`.
+8. H11: `ChainedTable` chunks in a directory that never moves.
+9. Fix the `ptr_offset_const` i32 truncation (assert or use the dynamic path).
+
+Exit: one regression test per hole; no new `unsafe`.
+
+### M1: Pointers aligned by construction (R3)
+
+1. `const` alignment assertion in `ptr_cast`/`ptr_cast_mut`; add `unsafe fn
+   ptr_cast_aligned` for the over-aligning case and migrate its callers.
+2. `const_ptr`/`const_mut_ptr` assert that the baked address is aligned.
+3. Make `ptr_offset`/`ptr_offset_mut` safe (wrapping); check that both backends lower
+   them without `inbounds`/provenance assumptions; document this on the functions.
+4. Typed field projection replaces byte offset + cast:
+   - `record.rs` (`record`, `field_ptr`, `RecordRef::get`);
+   - `table.rs` (`entry_at`, `insert` field writes; host side via `FieldId<T>`
+     accessors);
+   - `svec.rs` (`data()`, ptr/len loads);
+   - arrow `downcast_ptr` (per-variant `Field` at `PAYLOAD`; compute `PAYLOAD` from
+     alignments, not `offset_from`).
+5. `ByteView` byte reads collapse into one private helper over a trusted `SRef<Slice<u8>>`.
+
+Exit: `rg 'ptr_cast(_mut)?::<' ` finds only alignment-safe casts; zero byte offset + cast
+sites outside the typed-projection primitives.
+
+### M2: Typed `Value<T>`; safe `Staged` (R1)
+
+This is the largest mechanical change, and it removes the most `unsafe` text.
+
+1. Introduce `Value<T>` (newtype over today's `Value`) and change `Staged::codegen` to
+   return it. Keep an internal `Value::erase()`/`from_raw` for the backends.
+2. Audit the `CompilationContext` surface: typed safe constructors; `unsafe fn` for
+   memory, calls and pointer minting; remove the `Deref` to `dyn Backend`.
+3. Drop `unsafe` from `trait Staged` and from every impl that only composes (num/ops,
+   control, option, staged, label, func_impl, iterator wrappers, svec views). The
+   primitives (`LoadPtr`, `Store`, `ReadUnaligned`, `WriteUnaligned`, `ConstPtr`,
+   `SliceFromRawParts`, `CallExternN`, stack allocation, `LoadField`) keep one `unsafe {}`
+   each, around the context call, with a `// SAFETY:` comment.
+4. Derive: `#[staged(transparent = …)]` and `repr(C, u8)` enums; replace the hand-written
+   `StagedType`/`CopyType`/`RuntimeParam`/`RuntimeResult` impls in arrow-lms (`FfiArray`,
+   `FfiByteViewArray`), `ByteView<K>`, `Record`. Seal `ConstantType` and
+   `UncheckedExternArg`.
+5. The `compile_fail` doctest on `Staged` changes from "an impl without `unsafe`" to "a
+   safe impl cannot mint an `SRef` from an integer" (`Value::<SRef<_>>::from_raw` is
+   `unsafe` / private).
+
+Exit: `rg 'unsafe impl.*Staged for'` returns only the primitives (target ≤ 15); no
+`unsafe impl StagedType` outside rust-lms core and the derive.
+
+### M3: Iterators and branded indices (R4)
+
+1. Add `iter_mut` (element write-back) and `zip` into an output slice; reimplement
+   `map_in_place`, `fill`, `partition_point` (with branded indices for the binary search)
+   and `copy_bytes` on top of them.
+2. Add `Branded<'s, S>` / `Idx<'s>` / `with_indices`, and checked `check(i) ->
+   StagedOpt<Idx<'s>>`.
+3. Make the unchecked accessors and `next_at`/`get_at` `pub(crate)`. `range_iter`'s
+   `next_at`/`get_at` need no `unsafe` at all (split the trait, or use `Idx`).
+4. Delete `SVec::get`/`set` (callers use `as_slice().get_or`, `set`, iterators).
+5. Arrow: `rows()`, `valid_rows()`, `get(i) -> StagedOpt`; `Bitmap` uses `get_or` and
+   word-normalised descriptors (no `subslice_unchecked`).
+6. `kmerge_rows`: rows are ptr+len slices (no end pointers); capacity is checked in
+   `Heap::push`; `values.len == keys.len` is checked; rows are borrowed. Then the fn is
+   safe. `kmerge`'s `heads[j]` becomes a fixed-size staged array with a stage-0-checked
+   constant index.
+7. Rewrite tests and benches: euler, p99, test_slices, slice_characterization,
+   test_structs (CSR rows via `get_range`), test_kmerge, graph_iter, group_count,
+   svec/table tests, and the arrow tests.
+
+Exit: no `*_unchecked` call outside `rust-lms/src`; no `while_loop(lt(i, n))` + index
+pattern in tests or benches.
+
+### M4: Host state as typed per-call parameters (R5, R2)
+
+1. `SVec`: the handle is built from `Var<SRefMut<Opaque<RawVec>>>`; `new` is safe; the
+   `grow` call is a checked `call_extern1`. Field loads use `field_mut`.
+2. `StagedTable`/`StagedRun`: built from an `SRefMut<Opaque<ChainedTable>>` / borrowed run
+   parameter, plus an entry-time layout check. `insert` is a checked call.
+3. `StagedPool`/`StagedPoolReader`: built from an `SRefMut`/`SRef<Opaque<BytesPool>>`
+   parameter; `head` is an `SRefMut<PoolHead>`; the spare-capacity copy goes through a
+   trusted `SRefMut<Slice<u8>>`. Host side: zero-filled blocks, so no `set_len` and no
+   `copy_from_nonoverlapping`; `value(&self, v) -> Option<RawByteView<'_>>`, checked.
+4. Byte views: buffer table as ptr+len; `long_data` checked; `RawByteView<'a>`;
+   `ByteBuffer::as_slice` removed; `ByteView` `Arg`/`Output` carry `'call` (H8).
+   `ByteLiterals` storage moves into the executable.
+5. Arrow: borrowed, non-`Copy` descriptors (H7); one `trusted(SRef<FfiSlice<T>>)`
+   primitive; descriptor methods take `SRef<Self>` (so `ValidityView::new`,
+   `BitmapView::new` and the field loads are safe); `SchemaBatch` checks tags at entry;
+   `column` uses a checked `get_ref`.
+6. Opaque iterators: `OwnedIter<'a, K>`, safe `iter`, sealed kinds; `SlotInit<'a, T>` and
+   `ChunkStart<'a, R>` make `emplace_iter`/`start_borrowed` safe and
+   `ReusedOpaqueIterKind` a safe trait.
+
+Exit: no `unsafe fn new` in rust-lms-std or arrow-lms; no lifetime-free `Copy` descriptor
+with a by-value `RuntimeParam`.
+
+### M5: FFI ergonomics (R6)
+
+1. `#[extern_fn]` accepts a plain `fn`; delete `#[unsafe(no_mangle)]`/`extern "C"` from
+   every `#[extern_fn]` target in src and tests (keep them only where a symbol is really
+   exported).
+2. `&[T]`/`&mut [T]` params via `FatSlice` in the thunk; such fns are `SafeExternFn`.
+3. Replace `static mut` counters in test_extern_fn with atomics.
+
+Exit: `call_externN_unchecked` is used only with `unsafe fn` targets.
+
+### M6: Lock it in (R7)
+
+1. `deny(unsafe_op_in_unsafe_fn)` and `clippy::undocumented_unsafe_blocks` in every crate;
+   `forbid(unsafe_code)` in the test/bench targets that no longer need it.
+2. A `tools/unsafe-budget` script (rg-based, like §1) run in CI with the budgets in §6.
+3. Update `rust-lms/docs/deep_dive.md` and CLAUDE.md: the safe `Staged`, the
+   primitives list, and the iterator/brand rule.
+
+## 6. Budget
+
+These are targets, recorded after each milestone. The library numbers count `unsafe`
+tokens in code (not comments).
+
+| | today | after M0 | M1 | M2 | M3 | M4 | M5 | target |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| rust-lms src | 513 | | | | | | | ≤ 90 |
+| rust-lms-derive (templates) | 21 | | | | | | | ≤ 20 |
+| rust-lms-std src | 82 | | | | | | | ≤ 15 |
+| arrow-lms src | 61 | | | | | | | ≤ 10 |
+| all tests + benches | 360 | | | | | | | ≤ 20 |
+
+What legitimately remains:
+
+- **rust-lms:**
+  - the memory/pointer primitives (load, store, unaligned read/write, `ptr_as_ref`,
+    `ptr_cast_aligned`, `slice_from_raw_parts`, `assume_shared/unique`, `trusted`);
+  - the context's raw IR methods;
+  - the JIT entry transmutes and `MaybeUninit` reads in `func.rs`;
+  - `Send`/`Sync` for the frozen executable;
+  - the `unsafe` traits `StagedType`/`CopyType`/`RuntimeParam`/`RuntimeResult`/`ExternFn`/`Field`;
+  - the opaque-iterator and chunked-iterator internals (thunks, `Box::from_raw`);
+  - `call_externN_unchecked`.
+- **The derive:** layout impls and the extern thunk.
+- **rust-lms-std:** allocation in `HostVec`/`svec_grow`; the push store past `len`.
+- **arrow-lms:** the `trusted` promotion; `Send`/`Sync`.
+- **Tests:** counting `GlobalAlloc`s, and the tests whose point is calling an `unsafe fn`
+  extern.
+
+## 7. Order and dependencies
+
+```
+M0 ──► M1 ──► M2 ──► M3
+              │
+              └────► M4 ──► M5 ──► M6
+```
+
+- M0 comes first and stands alone: it is the soundness work.
+- M1 before M2, so that when `Staged` becomes safe the pointer primitives already have
+  their final shape.
+- M3 and M4 can run in parallel after M2. M4 relies on M1's typed projections.
+- M6 last.
