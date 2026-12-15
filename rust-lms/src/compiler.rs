@@ -827,6 +827,9 @@ impl Compiler {
                             loop_exit_stack: Vec::new(),
                             labels: HashMap::new(),
                             load_kind: LoadKind::Plain,
+                            declared: Vec::new(),
+                            scope_depth: 0,
+                            hoist_depth: None,
                         };
                         func::emit_function_body(
                             &mut ctx,
@@ -916,6 +919,9 @@ impl Compiler {
                         loop_exit_stack: Vec::new(),
                         labels: HashMap::new(),
                         load_kind: LoadKind::Plain,
+                        declared: Vec::new(),
+                        scope_depth: 0,
+                        hoist_depth: None,
                     };
                     func::emit_function_body(
                         &mut ctx,

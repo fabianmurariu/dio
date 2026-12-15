@@ -35,6 +35,10 @@ use std::{
 #[derive(Clone)]
 pub struct Ctx(Rc<RefCell<CtxInner>>);
 
+/// A scope, marked while staging; see [`Ctx::scope_mark`].
+#[derive(Clone)]
+pub(crate) struct ScopeMark(std::rc::Rc<std::cell::Cell<usize>>);
+
 pub(crate) type CodegenAction = Box<dyn FnOnce(&mut CompilationContext) + 'static>;
 
 // =============================================================================
@@ -384,6 +388,36 @@ impl Ctx {
         out
     }
 
+    /// The scope being staged now, for [`hoisting`](Self::hoisting) from inside a nested
+    /// one. Its depth is known only once the code is emitted.
+    pub(crate) fn scope_mark(&self) -> ScopeMark {
+        let mark = ScopeMark(std::rc::Rc::new(std::cell::Cell::new(0)));
+        let at = mark.clone();
+        self.push(Box::new(move |ctx| at.0.set(ctx.scope_depth)));
+        mark
+    }
+
+    /// Stage `body` in place, with the variables it first defines belonging to the scope
+    /// of `mark` (see [`CompilationContext::hoisted`]): how a cursor opens state in a
+    /// branch that later steps, and its close, read.
+    ///
+    /// # Safety
+    ///
+    /// Every use of those variables outside `body` runs only after `body` ran.
+    pub(crate) unsafe fn hoisting<R>(&self, mark: &ScopeMark, body: impl FnOnce(&Ctx) -> R) -> R {
+        let (actions, out) = self.child(body);
+        let mark = mark.clone();
+        self.push(Box::new(move |ctx| {
+            // SAFETY: forwarded from the caller.
+            unsafe {
+                ctx.hoisted(mark.0.get(), |ctx| {
+                    actions.into_iter().for_each(|action| action(ctx))
+                })
+            }
+        }));
+        out
+    }
+
     /// A forward label with no value: `'out: { body }`.
     ///
     /// [`exit`](Self::exit)`(out)` anywhere inside `body` — however deeply
@@ -398,9 +432,7 @@ impl Ctx {
         self.push(Box::new(move |ctx| {
             let out = ctx.create_block();
             ctx.labels.insert(id, out);
-            for action in body_actions {
-                action(ctx);
-            }
+            ctx.scoped(|ctx| body_actions.into_iter().for_each(|action| action(ctx)));
             ctx.labels.remove(&id);
             ctx.jump(out, &[]);
             ctx.switch_to_block(out);
@@ -436,10 +468,10 @@ impl Ctx {
             let out = ctx.create_block();
             ctx.append_value_block_params::<T>(out);
             ctx.labels.insert(id, out);
-            for action in body_actions {
-                action(ctx);
-            }
-            let value = fall_through.codegen(ctx);
+            let value = ctx.scoped(|ctx| {
+                body_actions.into_iter().for_each(|action| action(ctx));
+                fall_through.codegen(ctx)
+            });
             ctx.labels.remove(&id);
             ctx.jump_value(out, Value::into_raw(value));
             ctx.switch_to_block(out);
@@ -602,9 +634,7 @@ impl Ctx {
 
             ctx.switch_to_block(then_block);
             ctx.seal_block(then_block);
-            for action in then_actions {
-                action(ctx);
-            }
+            ctx.scoped(|ctx| then_actions.into_iter().for_each(|action| action(ctx)));
             ctx.jump(merge_block, &[]);
 
             ctx.switch_to_block(merge_block);
@@ -631,9 +661,7 @@ impl Ctx {
             for (block, actions) in blocks.into_iter().zip(arms) {
                 ctx.switch_to_block(block);
                 ctx.seal_block(block);
-                for action in actions {
-                    action(ctx);
-                }
+                ctx.scoped(|ctx| actions.into_iter().for_each(|action| action(ctx)));
                 ctx.jump(merge_block, &[]);
             }
 
@@ -666,16 +694,12 @@ impl Ctx {
 
             ctx.switch_to_block(then_block);
             ctx.seal_block(then_block);
-            for action in then_actions {
-                action(ctx);
-            }
+            ctx.scoped(|ctx| then_actions.into_iter().for_each(|action| action(ctx)));
             ctx.jump(merge_block, &[]);
 
             ctx.switch_to_block(else_block);
             ctx.seal_block(else_block);
-            for action in else_actions {
-                action(ctx);
-            }
+            ctx.scoped(|ctx| else_actions.into_iter().for_each(|action| action(ctx)));
             ctx.jump(merge_block, &[]);
 
             ctx.switch_to_block(merge_block);
@@ -720,9 +744,7 @@ fn emit_loop<C: Staged<Out = bool>>(
     if let Some(id) = label {
         ctx.labels.insert(id, exit);
     }
-    for action in body_actions {
-        action(ctx);
-    }
+    ctx.scoped(|ctx| body_actions.into_iter().for_each(|action| action(ctx)));
     if let Some(id) = label {
         ctx.labels.remove(&id);
     }

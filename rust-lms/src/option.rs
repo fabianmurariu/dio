@@ -699,9 +699,11 @@ where
 
         let payload_ptr = ctx.ptr_offset_const(opt_ptr.leaf(), payload_offset);
         let bound_val = ctx.load_value::<T>(payload_ptr);
-        ctx.assign_var::<T>(self.bound_var_id, bound_val, false);
+        let some_result = ctx.scoped(|ctx| {
+            ctx.assign_var::<T>(self.bound_var_id, bound_val, false);
 
-        let some_result = self.some_body.codegen(ctx);
+            self.some_body.codegen(ctx)
+        });
         ctx.jump_value(merge_block, Value::into_raw(some_result));
 
         // None block: execute none_body
@@ -805,9 +807,11 @@ where
         ctx.switch_to_block(some_block);
         ctx.seal_block(some_block);
 
-        ctx.assign_var::<SRef<T>>(self.bound_var_id, Value::into_raw(ptr), false);
+        let some_result = ctx.scoped(|ctx| {
+            ctx.assign_var::<SRef<T>>(self.bound_var_id, Value::into_raw(ptr), false);
 
-        let some_result = self.some_body.codegen(ctx);
+            self.some_body.codegen(ctx)
+        });
         ctx.jump_value(merge_block, Value::into_raw(some_result));
 
         // None block
@@ -889,9 +893,11 @@ where
         ctx.switch_to_block(some_block);
         ctx.seal_block(some_block);
 
-        ctx.assign_var::<SRefMut<T>>(self.bound_var_id, Value::into_raw(ptr), false);
+        let some_result = ctx.scoped(|ctx| {
+            ctx.assign_var::<SRefMut<T>>(self.bound_var_id, Value::into_raw(ptr), false);
 
-        let some_result = self.some_body.codegen(ctx);
+            self.some_body.codegen(ctx)
+        });
         ctx.jump_value(merge_block, Value::into_raw(some_result));
 
         ctx.switch_to_block(none_block);

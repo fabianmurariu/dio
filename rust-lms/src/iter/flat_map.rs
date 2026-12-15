@@ -11,6 +11,7 @@
 use crate::{
     control::not,
     ctx::Ctx,
+    ctx::ScopeMark,
     label::{Label, placeholder},
     staged::Var,
 };
@@ -52,6 +53,7 @@ where
             outer: self.outer.open(ctx),
             f: self.f,
             active,
+            opened_at: ctx.scope_mark(),
             _inner: std::marker::PhantomData,
         }
     }
@@ -118,6 +120,8 @@ pub struct FlatMapCursor<C, F, J> {
     f: F,
     /// Whether an inner iterator is open (and not yet exhausted).
     active: Var<bool>,
+    /// Where the traversal opened: the inner cursors' state belongs to that scope.
+    opened_at: ScopeMark,
     _inner: std::marker::PhantomData<fn() -> J>,
 }
 
@@ -147,7 +151,7 @@ where
     /// Each step — outer, inner, and the inner open — is staged once; the inner
     /// cursor's state is defined in the `!active` branch and loop-carried after.
     fn next(self, ctx: &Ctx, done: Label<'_>) -> (Var<Self::Item>, Self::Close) {
-        let (outer, f, active) = (self.outer, self.f, self.active);
+        let (outer, f, active, opened_at) = (self.outer, self.f, self.active, self.opened_at);
         let (mut outer_close, mut inner_close) = (None, None);
         let item = ctx.join(|ctx, got| {
             ctx.repeat(|ctx, again| {
@@ -155,7 +159,12 @@ where
                 ctx.if_then(not(active), |ctx| {
                     let (o, c) = outer.next(ctx, done);
                     outer_close = Some(c);
-                    inner = Some(f(ctx, o).staged_iter().open(ctx));
+                    // SAFETY: the inner cursor's state is read by the steps after this
+                    // branch and by `CloseIfActive` only while `active`, which is set
+                    // just below, after it is opened.
+                    inner = Some(unsafe {
+                        ctx.hoisting(&opened_at, |ctx| f(ctx, o).staged_iter().open(ctx))
+                    });
                     ctx.store(active, true);
                 });
                 let inner = inner.expect("the inner open is staged exactly once");

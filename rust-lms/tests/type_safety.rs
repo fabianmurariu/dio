@@ -218,3 +218,67 @@ fn an_aligned_baked_pointer_is_accepted() {
     let _ = const_ptr::<u64>(words.as_ptr().wrapping_add(1));
     let _ = const_ptr::<u64>(std::ptr::null());
 }
+
+// A `Var` is defined only in the scope that binds it. Read after a branch that did not
+// run, its backend variable would be zero, so an escaped `Var<SRef<_>>` would be a null
+// reference. Using one outside its scope panics while compiling instead.
+
+fn compile_escape(stage: impl Fn(&Ctx, Var<bool>, Var<SRef<i64>>) -> Var<SRef<i64>>) {
+    for_each_backend(|mut compiler| {
+        let f = compiler.fun2("escape", |ctx, flag: Var<bool>, r: Var<SRef<i64>>| {
+            load_ref(stage(ctx, flag, r))
+        });
+        let _ = compiler.compile(f);
+    });
+}
+
+#[test]
+#[should_panic(expected = "is used outside the scope that defines it")]
+fn a_var_escaping_a_branch_panics() {
+    compile_escape(|ctx, flag, r| {
+        let mut stash = None;
+        ctx.if_then(flag, |ctx| stash = Some(ctx.bind(r)));
+        stash.unwrap()
+    });
+}
+
+#[test]
+#[should_panic(expected = "is used outside the scope that defines it")]
+fn a_var_escaping_a_loop_body_panics() {
+    compile_escape(|ctx, flag, r| {
+        let mut stash = None;
+        ctx.while_loop(flag, |ctx| {
+            stash = Some(ctx.bind(r));
+            ctx.break_loop();
+        });
+        stash.unwrap()
+    });
+}
+
+#[test]
+#[should_panic(expected = "is used outside the scope that defines it")]
+fn a_var_escaping_a_block_panics() {
+    compile_escape(|ctx, flag, r| {
+        let mut stash = None;
+        ctx.block(|ctx, out| {
+            ctx.exit_if(flag, out);
+            stash = Some(ctx.bind(r));
+        });
+        stash.unwrap()
+    });
+}
+
+#[test]
+fn a_var_bound_before_a_branch_is_read_after_it() {
+    for_each_backend(|mut compiler| {
+        let f = compiler.fun2("in_scope", |ctx, flag: Var<bool>, r: Var<SRef<i64>>| {
+            let bound = ctx.bind(r);
+            let out = ctx.var(0i64);
+            ctx.if_then(flag, |ctx| ctx.store(out, 1i64));
+            out + load_ref(bound)
+        });
+        let compiled = compiler.compile(f).expect("compile failed");
+        assert_eq!(compiled.call(true, &7), 8);
+        assert_eq!(compiled.call(false, &7), 7);
+    });
+}

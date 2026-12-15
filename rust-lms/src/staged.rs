@@ -437,6 +437,13 @@ pub struct CompilationContext<'c> {
     /// How the loads emitted now may be optimised: [`LoadKind::Invariant`] inside
     /// [`Ctx::invariant`](crate::ctx::Ctx::invariant).
     pub(crate) load_kind: LoadKind,
+    /// The staged variables in order of first definition, each with the depth of the
+    /// scope it belongs to; [`Self::scoped`] forgets a scope's own when it ends.
+    pub(crate) declared: Vec<(usize, usize)>,
+    /// How many [`Self::scoped`] scopes are being emitted.
+    pub(crate) scope_depth: usize,
+    /// Inside [`Self::hoisted`]: the depth new variables belong to.
+    pub(crate) hoist_depth: Option<usize>,
 }
 
 /// How a load may be optimised.
@@ -1178,10 +1185,12 @@ impl<'c> CompilationContext<'c> {
     /// against `T`, so a type whose [`Shape`] disagrees with its codegen fails at the
     /// variable boundary instead of reaching an unrelated scalar operation.
     pub(crate) fn resolve_var<T: StagedType>(&mut self, id: usize) -> RawValue {
-        let binding = *self
-            .variables
-            .get(&id)
-            .unwrap_or_else(|| panic!("staged variable {id} is not defined"));
+        let binding = *self.variables.get(&id).unwrap_or_else(|| {
+            panic!(
+                "staged variable {id} is used outside the scope that defines it: a `Var` \
+                     bound inside a branch, loop body or block is only defined there"
+            )
+        });
         let held_in_leaves = matches!(Shape::of::<T>(), Shape::Leaves(_));
         match binding {
             VarValue::Scalar(var) if !held_in_leaves => RawValue::scalar(self.use_var(var)),
@@ -1237,7 +1246,52 @@ impl<'c> CompilationContext<'c> {
         for (var, &leaf) in vars.into_iter().zip(leaves) {
             self.def_var(var, leaf);
         }
-        self.variables.insert(id, binding);
+        if self.variables.insert(id, binding).is_none() {
+            let depth = self.hoist_depth.unwrap_or(self.scope_depth);
+            self.declared.push((id, depth));
+        }
+    }
+
+    /// Emit `body` as a scope that need not run to its end on every path out of it (a
+    /// branch, a loop body, a labelled block): the variables it first defines are
+    /// forgotten when it ends. Their backend variables would read as zero on a path that
+    /// skipped the definition, which for a reference is a null pointer; forgotten, a
+    /// use after the scope is a staging panic instead.
+    pub(crate) fn scoped<R>(&mut self, body: impl FnOnce(&mut Self) -> R) -> R {
+        let hoist = self.hoist_depth.take();
+        self.scope_depth += 1;
+        let result = body(self);
+        self.scope_depth -= 1;
+        self.hoist_depth = hoist;
+        let depth = self.scope_depth;
+        let variables = &mut *self.variables;
+        self.declared.retain(|&(id, d)| {
+            let keep = d <= depth;
+            if !keep {
+                variables.remove(&id);
+            }
+            keep
+        });
+        result
+    }
+
+    /// Emit `body` with the variables it first defines belonging to the enclosing scope
+    /// at `depth` (from [`Ctx::scope_mark`](crate::ctx::Ctx::scope_mark)) instead of the
+    /// current one, so they stay defined after the current scope ends.
+    ///
+    /// # Safety
+    ///
+    /// Every use of such a variable outside `body` must run only after `body` ran: their
+    /// backend variables read as zero on a path that skipped it.
+    pub(crate) unsafe fn hoisted<R>(
+        &mut self,
+        depth: usize,
+        body: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let outer = self.hoist_depth.replace(depth.min(self.scope_depth));
+        let result = body(self);
+        self.hoist_depth = outer;
+        result
     }
 
     pub(crate) fn assign_var<T: StagedType>(&mut self, id: usize, value: RawValue, reuse: bool) {
