@@ -371,6 +371,37 @@ impl<'c> MlirBackend<'c> {
         )
     }
 
+    /// Abort the run unless `ok` (an `i1`) holds: `cf.assert`, which `convert-cf-to-llvm`
+    /// lowers to a branch to a call to `abort`.
+    fn assert(&mut self, ok: ValueId, message: &str) {
+        let ok = self.get(ok);
+        self.blocks[self.current].append_operation(cf::assert(
+            self.context,
+            ok,
+            message,
+            self.location,
+        ));
+    }
+
+    fn assert_nonzero(&mut self, v: ValueId, message: &str) {
+        let ok = self.icmp_imm(IntCmp::Ne, v, 0);
+        self.assert(ok, message);
+    }
+
+    /// The most negative value of the integer type `ty`: `1 << (width - 1)`.
+    fn signed_min(&mut self, ty: ScalarType) -> ValueId {
+        let one = self.iconst(ty, 1);
+        let top = self.iconst(ty, i64::from(ty.bit_width()) - 1);
+        let (one, top) = (self.get(one), self.get(top));
+        self.emit_value(arith::shli(one, top, self.location), ty)
+    }
+
+    /// A shift amount taken modulo `ty`'s bit width (a power of two).
+    fn mask_shift(&mut self, ty: ScalarType, amount: ValueId) -> ValueId {
+        let mask = self.iconst(amount.scalar_type(), i64::from(ty.bit_width()) - 1);
+        self.band(amount, mask)
+    }
+
     /// Reduce a branch condition to `i1`. Cranelift's `brif` treats any nonzero integer as
     /// true, so the neutral AST is allowed to branch on a wider integer (e.g. a `u64`
     /// `COption` discriminant); MLIR's `cf.cond_br` strictly requires `i1`. Already-`i1`
@@ -464,23 +495,43 @@ impl<'c> Backend for MlirBackend<'c> {
         let (a, b) = (self.get(a), self.get(b));
         self.emit_value(arith::muli(a, b, self.location), ty)
     }
+    // Division matches Cranelift's semantics, which are defined for every input: a zero
+    // divisor traps (here `cf.assert`, lowered to a call to `abort`), and so does a signed
+    // `MIN / -1`; `MIN % -1` is 0. MLIR's `arith` division would make each of these
+    // undefined behaviour, reachable from the safe `Div`/`Rem`.
     fn sdiv(&mut self, a: ValueId, b: ValueId) -> ValueId {
         let ty = a.scalar_type();
+        self.assert_nonzero(b, "division by zero");
+        let not_min = {
+            let min = self.signed_min(ty);
+            self.icmp(IntCmp::Ne, a, min)
+        };
+        let not_neg_one = self.icmp_imm(IntCmp::Ne, b, -1);
+        let ok = self.bor(not_min, not_neg_one);
+        self.assert(ok, "integer overflow in division");
         let (a, b) = (self.get(a), self.get(b));
         self.emit_value(arith::divsi(a, b, self.location), ty)
     }
     fn udiv(&mut self, a: ValueId, b: ValueId) -> ValueId {
         let ty = a.scalar_type();
+        self.assert_nonzero(b, "division by zero");
         let (a, b) = (self.get(a), self.get(b));
         self.emit_value(arith::divui(a, b, self.location), ty)
     }
     fn srem(&mut self, a: ValueId, b: ValueId) -> ValueId {
         let ty = a.scalar_type();
+        self.assert_nonzero(b, "division by zero");
+        // `x % -1` and `x % 1` are both 0, so a `-1` divisor becomes 1: the result is the
+        // same, and `MIN % -1` never reaches `remsi`.
+        let is_neg_one = self.icmp_imm(IntCmp::Eq, b, -1);
+        let one = self.iconst(ty, 1);
+        let b = self.select(is_neg_one, one, b);
         let (a, b) = (self.get(a), self.get(b));
         self.emit_value(arith::remsi(a, b, self.location), ty)
     }
     fn urem(&mut self, a: ValueId, b: ValueId) -> ValueId {
         let ty = a.scalar_type();
+        self.assert_nonzero(b, "division by zero");
         let (a, b) = (self.get(a), self.get(b));
         self.emit_value(arith::remui(a, b, self.location), ty)
     }
@@ -541,18 +592,23 @@ impl<'c> Backend for MlirBackend<'c> {
         let (a, b) = (self.get(a), self.get(b));
         self.emit_value(arith::xori(a, b, self.location), ty)
     }
+    // Shift amounts are taken modulo the bit width, as Cranelift does; an MLIR shift by
+    // the width or more is poison.
     fn ishl(&mut self, a: ValueId, b: ValueId) -> ValueId {
         let ty = a.scalar_type();
+        let b = self.mask_shift(ty, b);
         let (a, b) = (self.get(a), self.get(b));
         self.emit_value(arith::shli(a, b, self.location), ty)
     }
     fn sshr(&mut self, a: ValueId, b: ValueId) -> ValueId {
         let ty = a.scalar_type();
+        let b = self.mask_shift(ty, b);
         let (a, b) = (self.get(a), self.get(b));
         self.emit_value(arith::shrsi(a, b, self.location), ty)
     }
     fn ushr(&mut self, a: ValueId, b: ValueId) -> ValueId {
         let ty = a.scalar_type();
+        let b = self.mask_shift(ty, b);
         let (a, b) = (self.get(a), self.get(b));
         self.emit_value(arith::shrui(a, b, self.location), ty)
     }
