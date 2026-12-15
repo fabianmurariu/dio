@@ -402,3 +402,49 @@ fn hash_word_is_the_folded_multiply() {
         }
     });
 }
+
+/// Inserting from inside `for_each` adds chunks, and adding a chunk can move the table's
+/// chunk directory: `for_each` reads it again for every entry, so it still visits every
+/// entry that was there when it began (and no new one), from the directory as it is now.
+#[test]
+fn for_each_visits_the_starting_entries_while_its_body_inserts() {
+    for_each_backend(|mut compiler| {
+        let insert = compiler.extern_fn::<ChainedTableInsertExtern>();
+        let Counts { layout, key, count } = Counts::new();
+        let kernel = compiler.fun2(
+            "insert_while_iterating",
+            move |ctx, keys: Var<SRef<Slice<u64>>>, table: Var<SRef<TableRef>>| {
+                // SAFETY: the test's table, built from `layout`, used by this call only.
+                let table = unsafe { StagedTable::new(ctx, &layout, table, insert) };
+                let table = &table;
+                let upsert = |ctx: &Ctx, k: Var<u64>| {
+                    table.find_or_insert(
+                        ctx,
+                        hash_word(ctx, k, SEED),
+                        |ctx, e| ctx.bind(eq(e.get(ctx, key), k)),
+                        |ctx, e| {
+                            e.set(ctx, key, k);
+                            e.set(ctx, count, ctx.var(1u64));
+                        },
+                    );
+                };
+                keys.staged_iter().for_each(ctx, |ctx, k| upsert(ctx, k));
+                let visited = ctx.var(0u64);
+                table.for_each(ctx, |ctx, e| {
+                    let k = ctx.bind(e.get(ctx, key));
+                    ctx.store(visited, add(visited, k));
+                    upsert(ctx, ctx.bind(add(k, 1u64 << 40)));
+                });
+                visited
+            },
+        );
+        let compiled = compiler.compile(kernel).expect("compile");
+        // 2000 entries fill 8 chunks; inserting 2000 more adds 8, past the directory's
+        // first allocation.
+        let keys: Vec<u64> = (1..=2000).collect();
+        let mut table = ChainedTable::new(&layout);
+        let visited = compiled.as_fn().call(&keys[..], &table.table_ref());
+        assert_eq!(visited, keys.iter().sum::<u64>());
+        assert_eq!(table.len(), 4000);
+    });
+}

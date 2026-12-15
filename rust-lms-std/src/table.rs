@@ -554,10 +554,17 @@ impl<'l> StagedTable<'l> {
         self.entry_at(entry)
     }
 
-    /// Calls `f` with every entry, in the order they were inserted.
+    /// Calls `f` with every entry that was in the table when the loop began, in the order
+    /// they were inserted.
+    ///
+    /// The chunk directory is read again for every entry: `f` may insert into this
+    /// table, and an insert that adds a chunk can move the directory. The chunks
+    /// themselves never move or shrink, so every entry below the starting length stays
+    /// readable (zeroed, if a spill emptied the table meanwhile).
     pub fn for_each(&self, ctx: &Ctx, f: impl FnOnce(&Ctx, DynamicRecord)) {
-        let (len, chunks) = (self.len(ctx), self.chunks(ctx));
+        let len = self.len(ctx);
         range(0u64, len).for_each(ctx, move |ctx, k| {
+            let chunks = self.chunks(ctx);
             f(ctx, self.entry_at(self.entry(ctx, chunks, k)))
         });
     }
