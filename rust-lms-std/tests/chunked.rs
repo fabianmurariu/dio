@@ -337,3 +337,31 @@ fn traversal_does_not_allocate() {
         assert_eq!(allocs, 0, "chunked traversal allocated {allocs} times");
     });
 }
+
+/// A close is idempotent: emitted twice, or inside the loop, it drops the iterator
+/// once, and the cursor then yields nothing more (no refill from a dropped iterator,
+/// no items left over from the chunk).
+#[test]
+fn a_close_drops_once_and_ends_the_iteration() {
+    for_each_backend(|mut compiler| {
+        let tracked = ChunkedIterFns::<TrackedK>::register(&mut compiler);
+        let f = compiler.fun2("close_in_loop", move |ctx, g: Var<G>, n: Var<u64>| {
+            let acc = ctx.var(0u64);
+            let cursor = tracked.iter2(g, n).open(ctx);
+            ctx.iterate(move |ctx, done| {
+                let (x, close) = cursor.next(ctx, done);
+                ctx.store(acc, add(acc, x));
+                close.clone().close(ctx);
+                close.close(ctx);
+            });
+            acc
+        });
+        let compiled = compiler.compile(f).expect("compile");
+        let f = compiled.as_fn();
+
+        let g = Graph::new(vec![(10..10 + 2 * CHUNK as u64 + 3).collect()]);
+        assert_eq!(f.call(&g, 0), 10, "only the first item, then the close ends it");
+        assert_eq!(g.live.get(), 0, "dropped exactly once");
+        assert_eq!(g.polls_after_end.get(), 0);
+    });
+}

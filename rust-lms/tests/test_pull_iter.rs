@@ -825,3 +825,82 @@ fn triangle_count_by_intersecting_adjacency_lists() {
         assert_eq!(g.live.get(), 0, "every adjacency list released");
     });
 }
+
+// =============================================================================
+// A close is idempotent
+// =============================================================================
+//
+// `open`, `next` and `close` are public so that iterators can be written outside the
+// crate, so nothing stops a caller emitting a close twice, or inside the loop. Either
+// must free the iterator once and leave a cursor that yields nothing more, never a
+// double free or a `next` on a freed iterator.
+
+#[test]
+fn an_opaque_close_frees_once_and_ends_the_iteration() {
+    for_each_backend(|mut compiler| {
+        let nodes = compiler.extern_fn::<PullGraphNodesExtern>();
+        let it = compiler.opaque_iter_fns::<DynIter<u64>>();
+        let f = compiler.fun1("close_in_loop", move |ctx, g: Var<G>| {
+            let acc = ctx.var(0u64);
+            // SAFETY: a fresh `DynIter<u64>` handle from the producer.
+            let cursor = unsafe { it.iter(call_extern1(nodes, g)) }.open(ctx);
+            ctx.iterate(move |ctx, done| {
+                let (x, close) = cursor.next(ctx, done);
+                ctx.store(acc, acc * 10u64 + x);
+                close.clone().close(ctx);
+                close.close(ctx);
+            });
+            acc
+        });
+        let compiled = compiler.compile(f).expect("compile");
+        let f = compiled.as_fn();
+
+        let g = graph(&[1, 2, 3], &[]);
+        assert_eq!(f.call(&g), 1);
+        assert_all_dropped(&g, 1);
+    });
+}
+
+/// A node iterator for a reused slot that reports its drop back to the graph.
+#[extern_fn]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn emplace_graph_nodes(g: &Graph, slot: *mut ()) {
+    g.opened.set(g.opened.get() + 1);
+    g.live.set(g.live.get() + 1);
+    let it = Counted {
+        inner: g.nodes.iter().copied(),
+        live: &g.live,
+    };
+    // SAFETY: `slot` is the traversal's reserved slot; `g` outlives the kernel call.
+    unsafe { emplace_iter(slot as *mut OpaqueIterSlot<u64>, it) }
+}
+
+struct GraphNodesK;
+unsafe impl ReusedOpaqueIterKind for GraphNodesK {
+    type Item = u64;
+    type Init = EmplaceGraphNodesExtern;
+}
+
+#[test]
+fn a_reused_slot_close_frees_once_and_ends_the_iteration() {
+    for_each_backend(|mut compiler| {
+        let nodes = compiler.reused_opaque_iter_fns::<GraphNodesK>();
+        let f = compiler.fun1("slot_close_in_loop", move |ctx, g: Var<G>| {
+            let acc = ctx.var(0u64);
+            let cursor = nodes.iter1(g).open(ctx);
+            ctx.iterate(move |ctx, done| {
+                let (x, close) = cursor.next(ctx, done);
+                ctx.store(acc, acc * 10u64 + x);
+                close.clone().close(ctx);
+                close.close(ctx);
+            });
+            acc
+        });
+        let compiled = compiler.compile(f).expect("compile");
+        let f = compiled.as_fn();
+
+        let g = graph(&[1, 2, 3], &[]);
+        assert_eq!(f.call(&g), 1);
+        assert_all_dropped(&g, 1);
+    });
+}

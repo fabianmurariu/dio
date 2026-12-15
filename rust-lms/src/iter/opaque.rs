@@ -21,12 +21,13 @@
 use std::marker::PhantomData;
 
 use crate::{
+    control::not,
     ctx::Ctx,
     ffi::{ExternFn, ExternRef, call_extern1_unchecked},
-    label::Label,
+    label::{Label, zeroed},
     num::{add, ge},
     option::{COption, COptionType, is_none, payload_unchecked},
-    refer::{SMutPtr, load_mut, ptr_cast_mut},
+    refer::{SMutPtr, load_mut, ptr_cast_mut, ptr_is_null},
     staged::{SigSpec, Staged, Value, ValueId, Var},
     types::{CopyType, ScalarType, StagedType},
 };
@@ -221,8 +222,10 @@ impl<K: OpaqueIterKind> Cursor for OpaqueCursor<K> {
     /// elem = opt.payload
     /// ```
     fn next(self, ctx: &Ctx, done: Label<'_>) -> (Var<K::Item>, Self::Close) {
-        // SAFETY: `handle` is the live handle this kind's producer returned; it
-        // stays live until `DropHandle::close`, emitted after the loop.
+        // A closed handle is null (see `DropHandle::close`): it has no more items.
+        ctx.exit_if(ptr_is_null(self.handle), done);
+        // SAFETY: `handle` is non-null, so it is the live handle this kind's producer
+        // returned: `DropHandle::close` nulls it when it frees it.
         let mut opt = ctx.bind(unsafe {
             call_extern1_unchecked::<K::Next, _, OpaqueHandle>(self.next, self.handle)
         });
@@ -257,9 +260,15 @@ impl<D> Close for DropHandle<D>
 where
     D: ExternFn<Args = (OpaqueHandle,), Ret = ()> + 'static,
 {
+    /// Idempotent: frees a live handle and nulls it, so a second close (a copy of this
+    /// one, or a close reached twice) does nothing, and a later `next` sees no items.
     fn close(self, ctx: &Ctx) {
-        // SAFETY: the matching drop for the live handle, after its final use.
-        ctx.emit(unsafe { call_extern1_unchecked::<D, _, OpaqueHandle>(self.drop, self.handle) });
+        let (handle, drop) = (self.handle, self.drop);
+        ctx.if_then(not(ptr_is_null(handle)), move |ctx| {
+            // SAFETY: non-null, so the live handle; nulled right after.
+            ctx.emit(unsafe { call_extern1_unchecked::<D, _, OpaqueHandle>(drop, handle) });
+            ctx.store(handle, zeroed::<OpaqueHandle>());
+        });
     }
 }
 
@@ -336,6 +345,8 @@ impl<K: ExactSizeOpaqueIterKind> Cursor for ExactSizeOpaqueCursor<K> {
     fn next(self, ctx: &Ctx, done: Label<'_>) -> (Var<K::Item>, Self::Close) {
         let pos = self.pos;
         ctx.exit_if(ge(pos, self.len), done);
+        // A closed handle is null (see `DropHandle::close`).
+        ctx.exit_if(ptr_is_null(self.handle), done);
         // SAFETY: `pos < len`, so `next_value` is never called past the end.
         let elem = ctx.bind(unsafe {
             call_extern1_unchecked::<K::NextValue, _, OpaqueHandle>(self.next_value, self.handle)
@@ -858,9 +869,14 @@ impl SlotVars {
 }
 
 impl Close for SlotVars {
-    /// Drop the iterator in place (and free it, if it was heap-boxed).
+    /// Drop the iterator in place (and free it, if it was heap-boxed), then null the
+    /// slot: idempotent, so a second close does nothing and a later `next` sees no items.
     fn close(self, ctx: &Ctx) {
-        ctx.emit_raw(move |cctx| self.call_indirect(cctx, self.layout.drop));
+        let slot = self.slot;
+        ctx.if_then(not(ptr_is_null(slot)), move |ctx| {
+            ctx.emit_raw(move |cctx| self.call_indirect(cctx, self.layout.drop));
+            ctx.store(slot, zeroed::<OpaqueHandle>());
+        });
     }
 }
 
@@ -883,6 +899,8 @@ impl<K: ReusedOpaqueIterKind> Cursor for ReusedOpaqueCursor<K> {
 
     fn next(self, ctx: &Ctx, done: Label<'_>) -> (Var<K::Item>, SlotVars) {
         let slot = self.slot;
+        // A closed slot is null (see `SlotVars::close`).
+        ctx.exit_if(ptr_is_null(slot.slot), done);
         ctx.emit_raw(move |cctx| slot.call_indirect(cctx, slot.layout.next));
         // The COption the call wrote, read as a staged value.
         let opt = ptr_cast_mut::<COptionType<K::Item>, (), _>(slot.option);

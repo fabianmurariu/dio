@@ -460,6 +460,8 @@ where
             ChunkedClose {
                 slot,
                 finished,
+                n,
+                i,
                 drop: fns.drop,
             },
         )
@@ -471,6 +473,8 @@ where
 pub struct ChunkedClose<K: ChunkedIterKind> {
     slot: SlotView<K::Item>,
     finished: Var<u64>,
+    n: Var<u64>,
+    i: Var<u64>,
     drop: ExternRef<ChunkDropExtern<Rt<K::Item>>>,
 }
 
@@ -485,6 +489,9 @@ impl<K: ChunkedIterKind> Close for ChunkedClose<K>
 where
     Rt<K::Item>: Copy,
 {
+    /// Idempotent: drops a live iterator and marks the traversal finished with an empty
+    /// chunk, so a second close does nothing and a later `next` yields no items (nor
+    /// refills from the dropped iterator).
     fn close(self, ctx: &Ctx) {
         let (slot, drop) = (self.slot, self.drop);
         ctx.if_then(eq(self.finished, 0u64), move |ctx| {
@@ -492,5 +499,8 @@ where
             // iterator is still live.
             ctx.emit(unsafe { call_extern1_unchecked(drop, slot.slot_arg()) });
         });
+        ctx.store(self.finished, 1u64);
+        ctx.store(self.n, 0u64);
+        ctx.store(self.i, 0u64);
     }
 }
