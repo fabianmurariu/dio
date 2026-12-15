@@ -33,7 +33,7 @@ use std::{hash::BuildHasher, hint::black_box, time::Duration};
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use hashbrown::{DefaultHashBuilder, HashTable};
-use rand::{Rng, SeedableRng, rngs::StdRng};
+use rand::{RngExt, SeedableRng, rngs::StdRng};
 use rust_lms::{byte_view::MAX_INLINE_LEN, prelude::*};
 use rust_lms_std::{
     ChainedTable, ChainedTableInsertExtern, EntryLayout, StagedTable, TableRef,

@@ -15,7 +15,7 @@
 //!     cargo bench --bench backends --features llvm      # + LLVM/MLIR
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
-use rand::{Rng, SeedableRng, rngs::StdRng};
+use rand::{RngExt, SeedableRng, rngs::StdRng};
 use std::{hint::black_box, time::Duration};
 
 use rust_lms::{compiler::JitBackend, prelude::*};

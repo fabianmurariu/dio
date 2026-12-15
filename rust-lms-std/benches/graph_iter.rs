@@ -45,7 +45,7 @@
 use std::{hint::black_box, ops::Range, time::Duration};
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
-use rand::{Rng, SeedableRng, rngs::StdRng};
+use rand::{RngExt, SeedableRng, rngs::StdRng};
 use rust_lms::prelude::*;
 use rust_lms_std::{ChunkStart, ChunkedIterFns, ChunkedIterKind};
 
