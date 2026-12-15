@@ -237,6 +237,19 @@ pub struct SVecSliceMut<'a, T> {
     _borrow: PhantomData<&'a mut T>,
 }
 
+/// The buffer of the control block `block`, typed to `T`: reloaded, so it reflects the
+/// latest growth. The one place the type-erased buffer pointer is re-typed.
+fn raw_vec_data<T: StagedType + 'static>(
+    block: impl Staged<Out = SMutPtr<RawVec>> + Copy + 'static,
+) -> impl Staged<Out = SMutPtr<T>> + Copy {
+    // SAFETY: every view/handle constructor guarantees `block` addresses a live control
+    // block of a `HostVec<T::RuntimeValue>`, and `ptr` is its declared staged field.
+    let ptr = unsafe { load_field_unchecked(block, RawVecType::ptr()) };
+    // SAFETY: aligned for `T`: that `HostVec` allocates its buffer with
+    // `elem_align = align_of::<T::RuntimeValue>()`, and an empty one holds null.
+    unsafe { ptr_cast_aligned_mut::<T, u8, _>(ptr) }
+}
+
 /// The staged `(ptr, len)` of an `SVec`'s storage, **reloaded** from the control
 /// block. A raw descriptor: it says nothing about validity, which is what the
 /// promotions in [`SVecSliceExpr`]/[`SVecSliceExprMut`] assert.
@@ -244,9 +257,9 @@ fn raw_svec_slice<T: StagedType + 'static>(
     ctrl: *mut RawVec,
 ) -> impl Staged<Out = RawSliceMut<T>> + Copy {
     let block = const_mut_ptr::<RawVec>(ctrl);
+    let data = raw_vec_data::<T>(block);
     // SAFETY: every view/handle constructor guarantees `ctrl` addresses a live
-    // control block, and `ptr`/`len` are its declared staged fields.
-    let data = ptr_cast_mut::<T, u8, _>(unsafe { load_field_unchecked(block, RawVecType::ptr()) });
+    // control block, and `len` is its declared staged field.
     let len = unsafe { load_field_unchecked(block, RawVecType::len()) };
     // SAFETY: `ptr`/`len` are exactly the descriptor the host maintains.
     unsafe { slice_from_raw_parts_mut::<T, _, _>(data, len) }
@@ -458,9 +471,7 @@ impl<T: StagedType + CopyType + 'static> SVec<T> {
     /// The buffer pointer, typed to `T` — reloaded from the control block so it
     /// reflects the latest growth. `*(ctrl.ptr) as *mut T`.
     fn data(&self) -> impl Staged<Out = SMutPtr<T>> + Copy + use<T> {
-        // SAFETY: guaranteed by `SVec::new`; `ptr` is a field of the live
-        // control block and has the declared staged type.
-        ptr_cast_mut::<T, u8, _>(unsafe { load_field_unchecked(self.ctrl(), RawVecType::ptr()) })
+        raw_vec_data::<T>(self.ctrl())
     }
 
     /// Current element count.

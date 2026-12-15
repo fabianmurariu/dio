@@ -358,8 +358,7 @@ fn sign<T: crate::num::Ordered>(a: Var<T>, b: Var<T>) -> impl Staged<Out = i8> +
 
 /// `ptr + i` bytes.
 fn byte_at(ptr: Var<SPtr<u8>>, i: Var<u64>) -> impl Staged<Out = SPtr<u8>> {
-    // SAFETY: callers only form addresses inside the value they read.
-    unsafe { ptr_offset(ptr, int_cast::<i64, u64, _>(i)) }
+    ptr_offset(ptr, int_cast::<i64, u64, _>(i))
 }
 
 /// The word of 8 bytes at `ptr + i`, big-endian: its first byte most significant, so
@@ -484,8 +483,8 @@ impl<K: ByteKind> Var<ByteView<K>> {
                     store(ptr_offset_mut(slot, Const::new(1i64)), Const::new(0u128))
                 });
                 let bytes = ptr_cast::<u8, u128, _>(ptr_as_const(slot));
-                // SAFETY: the data starts 4 bytes into the 16-byte slot.
-                ctx.goto(out, unsafe { ptr_offset(bytes, Const::new(4i64)) });
+                // The data starts 4 bytes into the 16-byte slot.
+                ctx.goto(out, ptr_offset(bytes, Const::new(4i64)));
             });
             // SAFETY: the value is not inline.
             unsafe { self.long_data(ctx) }
@@ -502,11 +501,11 @@ impl<K: ByteKind> Var<ByteView<K>> {
         let view = ctx.bind(self.view());
         let buf_idx = int_cast::<i64, u32, _>(low_u32(view >> 64u128));
         let offset = int_cast::<i64, u32, _>(low_u32(view >> 96u128));
+        let buffer = ptr_offset(self.buffers(), buf_idx);
         // SAFETY: a long view's `buf_idx` is an entry of its table (`ByteView::from_parts`).
-        let buffer = unsafe { ptr_offset(self.buffers(), buf_idx) };
         let base = unsafe { load_field_unchecked(buffer, ByteBufferType::ptr()) };
-        // SAFETY: and its `offset` lies inside that entry's bytes.
-        ctx.bind(unsafe { ptr_offset(base, offset) })
+        // Its `offset` lies inside that entry's bytes (`ByteView::from_parts`).
+        ctx.bind(ptr_offset(base, offset))
     }
 
     /// Its bytes, for an extern that reads them during the call. An inline value's

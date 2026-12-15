@@ -600,13 +600,14 @@ where
     }
 }
 
-/// Create an in-allocation element offset for an immutable raw pointer.
+/// `ptr` moved by `index` elements of `T`: the address `ptr + index * size_of::<T>()`.
 ///
-/// # Safety
-///
-/// At execution, both the base and resulting pointer must remain within, or one
-/// byte past, the same allocated object as required by pointer offset semantics.
-pub unsafe fn ptr_offset<P, I, T>(ptr: P, index: I) -> PtrOffset<P, I>
+/// Safe, like [`<*const T>::wrapping_offset`](pointer::wrapping_offset): the arithmetic
+/// wraps and makes no claim about the allocation (both backends lower it to a plain add:
+/// a Cranelift `iadd`, an LLVM `getelementptr` without `inbounds`). Only touching the
+/// result (`load`, `ptr_as_ref`, ...) needs `unsafe`. The stride is the element size, so
+/// an aligned pointer stays aligned.
+pub fn ptr_offset<P, I, T>(ptr: P, index: I) -> PtrOffset<P, I>
 where
     P: Staged<Out = SPtr<T>>,
     I: Staged<Out = i64>,
@@ -642,13 +643,8 @@ where
     }
 }
 
-/// Create an in-allocation element offset for a mutable raw pointer.
-///
-/// # Safety
-///
-/// At execution, both the base and resulting pointer must remain within, or one
-/// byte past, the same allocated object as required by pointer offset semantics.
-pub unsafe fn ptr_offset_mut<P, I, T>(ptr: P, index: I) -> PtrOffsetMut<P, I>
+/// [`ptr_offset`] for `*mut` pointers: safe, wrapping, alignment-preserving.
+pub fn ptr_offset_mut<P, I, T>(ptr: P, index: I) -> PtrOffsetMut<P, I>
 where
     P: Staged<Out = SMutPtr<T>>,
     I: Staged<Out = i64>,
@@ -739,18 +735,7 @@ unsafe impl<S: StagedType> Staged for ConstPtr<S> {
 }
 
 impl<S> ConstPtr<S> {
-    /// Bake an exposed host address as an arbitrary staged pointer/reference type.
-    ///
-    /// Prefer [`const_ptr`] or [`const_mut_ptr`], which preserve the host pointer's
-    /// pointee type and do not manufacture a Rust reference.
-    ///
-    /// # Safety
-    ///
-    /// If `S::RuntimeValue` is a Rust reference, the address must satisfy that
-    /// reference's validity, lifetime, alignment, and aliasing requirements for
-    /// every generated-code use. For raw-pointer `S`, dereferencing remains a
-    /// separate unsafe operation.
-    pub unsafe fn from_addr_unchecked(addr: usize) -> Self {
+    fn from_addr(addr: usize) -> Self {
         ConstPtr {
             addr,
             _s: PhantomData,
@@ -759,17 +744,33 @@ impl<S> ConstPtr<S> {
 }
 
 /// Bake a host `*const T::RuntimeValue` as a staged `SPtr<T>` (`*const T`).
+///
+/// # Panics
+///
+/// While staging, if `p` is not aligned for `T::RuntimeValue`: a staged pointer is always
+/// aligned for its pointee. The address is a stage-0 value, so the check costs nothing
+/// when the kernel runs.
+#[track_caller]
 pub fn const_ptr<T: StagedType>(p: *const T::RuntimeValue) -> ConstPtr<SPtr<T>> {
-    // SAFETY: the staged result is a raw pointer with the same pointee type;
-    // constructing it does not claim that the pointer is dereferenceable.
-    unsafe { ConstPtr::from_addr_unchecked(p as usize) }
+    assert!(
+        p.is_aligned(),
+        "const_ptr: {p:p} is not aligned for its pointee"
+    );
+    ConstPtr::from_addr(p as usize)
 }
 
 /// Bake a host `*mut T::RuntimeValue` as a staged `SMutPtr<T>` (`*mut T`).
+///
+/// # Panics
+///
+/// As [`const_ptr`]: if `p` is not aligned for `T::RuntimeValue`.
+#[track_caller]
 pub fn const_mut_ptr<T: StagedType>(p: *mut T::RuntimeValue) -> ConstPtr<SMutPtr<T>> {
-    // SAFETY: the staged result is a raw pointer with the same pointee type;
-    // constructing it does not claim that the pointer is dereferenceable.
-    unsafe { ConstPtr::from_addr_unchecked(p as usize) }
+    assert!(
+        p.is_aligned(),
+        "const_mut_ptr: {p:p} is not aligned for its pointee"
+    );
+    ConstPtr::from_addr(p as usize)
 }
 
 /// Reinterpret a staged pointer as pointing to a different element type — same
@@ -813,8 +814,68 @@ unsafe impl<P: Staged, S: StagedType> Staged for PtrCast<P, S> {
     }
 }
 
+/// `T` needs no stricter alignment than `U`, so an address aligned for `U` is aligned
+/// for `T`. A compile-time check: an over-aligning cast does not build.
+const fn assert_not_over_aligning<T: StagedType, U: StagedType>() {
+    assert!(
+        std::mem::align_of::<T::RuntimeValue>() <= std::mem::align_of::<U::RuntimeValue>(),
+        "ptr_cast to a more strictly aligned pointee: use ptr_cast_aligned and argue \
+         the alignment"
+    );
+}
+
 /// Reinterpret `*const U` as `*const T` at the same address (no code emitted).
+///
+/// `T` must be no more strictly aligned than `U`, so the result is aligned whenever the
+/// input is: checked at compile time. To go the other way, from bytes to a wider type,
+/// use [`ptr_cast_aligned`].
+///
+/// ```compile_fail
+/// use rust_lms::prelude::*;
+/// fn main() {
+///     let mut compiler = Compiler::new();
+///     let _ = compiler.fun1("widen", |ctx, p: Var<SPtr<u8>>| {
+///         let _ = ctx.bind(ptr_cast::<u64, u8, _>(p)); // u8 → u64 could be misaligned
+///         Const::<i64>::new(0)
+///     });
+/// }
+/// ```
 pub fn ptr_cast<T, U, P>(ptr: P) -> PtrCast<P, SPtr<T>>
+where
+    T: StagedType + 'static,
+    U: StagedType + 'static,
+    P: Staged<Out = SPtr<U>>,
+{
+    const { assert_not_over_aligning::<T, U>() };
+    PtrCast {
+        ptr,
+        _s: PhantomData,
+    }
+}
+
+/// Reinterpret `*mut U` as `*mut T` at the same address (no code emitted). As
+/// [`ptr_cast`]: `T` is no more strictly aligned than `U`.
+pub fn ptr_cast_mut<T, U, P>(ptr: P) -> PtrCast<P, SMutPtr<T>>
+where
+    T: StagedType + 'static,
+    U: StagedType + 'static,
+    P: Staged<Out = SMutPtr<U>>,
+{
+    const { assert_not_over_aligning::<T, U>() };
+    PtrCast {
+        ptr,
+        _s: PhantomData,
+    }
+}
+
+/// Reinterpret `*const U` as `*const T`, where `T` may be more strictly aligned than
+/// `U` (no code emitted).
+///
+/// # Safety
+///
+/// Every address the result takes at run time is aligned for `T`. A staged pointer is
+/// aligned for its pointee, always; this is where an author claims it for a wider one.
+pub unsafe fn ptr_cast_aligned<T, U, P>(ptr: P) -> PtrCast<P, SPtr<T>>
 where
     T: StagedType + 'static,
     U: StagedType + 'static,
@@ -826,8 +887,12 @@ where
     }
 }
 
-/// Reinterpret `*mut U` as `*mut T` at the same address (no code emitted).
-pub fn ptr_cast_mut<T, U, P>(ptr: P) -> PtrCast<P, SMutPtr<T>>
+/// [`ptr_cast_aligned`] for `*mut` pointers.
+///
+/// # Safety
+///
+/// As [`ptr_cast_aligned`]: every address the result takes is aligned for `T`.
+pub unsafe fn ptr_cast_aligned_mut<T, U, P>(ptr: P) -> PtrCast<P, SMutPtr<T>>
 where
     T: StagedType + 'static,
     U: StagedType + 'static,

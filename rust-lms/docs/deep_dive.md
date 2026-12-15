@@ -507,7 +507,7 @@ e.g. a bare `&[T]` param) does **not** implement `SafeExternFn` and must go thro
 the `call_externN_unchecked` constructors — themselves `unsafe fn`s — where you take
 on the target's contract.
 
-**Host scratch & pools.** Two host-memory helpers round this out: `stack_alloc(n)`
+**Host scratch & pools.** Two host-memory helpers round this out: `stack_array::<T>(n)`
 gives the kernel a runtime-writable scratch slot on its own frame (typed writes,
 freed with the frame), and `BytesPool` is a host-owned, append-only byte arena the
 kernel grows through the `pool_append` extern — the pattern for interned strings /
@@ -587,7 +587,7 @@ accumulates; `compile` JIT'd it; `as_fn` returned an owner-borrowing
 | `src/iter/` | push-based staged iterators: sources, combinators, terminals (`traits.rs`) |
 | `src/staged_opt.rs` | `StagedOpt`, `When`/`then_some`, `s_some`/`s_none` |
 | `src/option.rs` | `COption<T>`, `OptRefType`/`OptMutRefType`, match/unwrap ops |
-| `src/ffi.rs` | `FatSlice`/`FatSliceMut`, `ExternFn`/`SafeExternFn`, `ExternRef`, `call_externN`(`_unchecked`), `stack_alloc` |
+| `src/ffi.rs` | `FatSlice`/`FatSliceMut`, `ExternFn`/`SafeExternFn`, `ExternRef`, `call_externN`(`_unchecked`), `stack_array` |
 | `src/pool.rs` | `BytesPool` + the `pool_append` extern (host-owned append-only arena) |
 | `rust-lms-derive/` | `#[derive(StagedType)]`, `#[extern_fn]` proc macros |
 | `rust-lms-std/` | typed staged data structures — growable `SVec` (handle indirection) and packed query records (`RecordLayout`/`DynamicRecord`/`FieldId`) |
@@ -665,4 +665,4 @@ gone after staging — only the emitted instructions remain.
 | | `Compiled::as_fn()` | — | a `CompiledFn` (`.call(args)`); `as_fn_unchecked` → raw by-ptr entry |
 | **FFI / host** | `#[extern_fn]` + `call_externN` | fn's `Ret` | imported symbol + `call` (safe iff `SafeExternFn`) |
 | | `FatSlice<T>` | `&[T]` by value | `(ptr,len)` two `I64` by value |
-| | `stack_alloc(n)` · `BytesPool`/`pool_append` | `SMutPtr<u8>` · — | a `stack_slot` addr · host arena grown via an extern |
+| | `stack_array::<T>(n)` · `BytesPool`/`pool_append` | `SMutPtr<T>` · — | a `stack_slot` addr · host arena grown via an extern |

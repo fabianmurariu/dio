@@ -96,11 +96,11 @@ pub mod prelude {
         control::{IfThen, IfThenElse, Not, While, if_then, if_then_else, not, while_loop},
         ffi::{
             ExternArgs, ExternFn, ExternRef, FatSlice, FatSliceMut, FfiSlice, IntoExternArg,
-            RawSlice, RawSliceMut, SafeExternFn, SliceFromRawParts, StackAlloc, StackBytes,
-            call_extern0, call_extern0_unchecked, call_extern1, call_extern1_unchecked,
-            call_extern2, call_extern2_unchecked, call_extern3, call_extern3_unchecked,
-            call_extern4, call_extern4_unchecked, slice_from_raw_parts, slice_from_raw_parts_mut,
-            stack_alloc, stack_array, stack_bytes,
+            RawSlice, RawSliceMut, SafeExternFn, SliceFromRawParts, StackBytes, call_extern0,
+            call_extern0_unchecked, call_extern1, call_extern1_unchecked, call_extern2,
+            call_extern2_unchecked, call_extern3, call_extern3_unchecked, call_extern4,
+            call_extern4_unchecked, slice_from_raw_parts, slice_from_raw_parts_mut, stack_array,
+            stack_bytes,
         },
         func::{
             Compiled, CompiledFn, FunRef0, FunRef1, FunRef2, FunRef3, FunType0, FunType1, FunType2,
@@ -141,8 +141,9 @@ pub mod prelude {
             PtrEq, PtrIsNull, PtrOffset, PtrOffsetMut, ReadUnaligned, SMutPtr, SPtr, SRef, SRefMut,
             Store, StoreRef, WriteUnaligned, array_index, const_mut_ptr, const_ptr, copy_bytes,
             load, load_mut, load_ref, load_ref_mut, ptr_as_const, ptr_as_ref, ptr_cast,
-            ptr_cast_mut, ptr_eq, ptr_is_null, ptr_offset, ptr_offset_mut, read_unaligned,
-            ref_as_const, ref_as_ptr, ref_mut_as_ptr, store, store_ref, write_unaligned,
+            ptr_cast_aligned, ptr_cast_aligned_mut, ptr_cast_mut, ptr_eq, ptr_is_null, ptr_offset,
+            ptr_offset_mut, read_unaligned, ref_as_const, ref_as_ptr, ref_mut_as_ptr, store,
+            store_ref, write_unaligned,
         },
         slice::{
             AsRawSlice, AsSlice, BorrowedSlice, BorrowedSliceMut, MutSliceType, RawSliceOps,

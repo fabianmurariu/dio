@@ -164,7 +164,7 @@ assert_eq!(compiler.compile(quad).expect("compile").as_fn().call(2), 16);
   `find_map`, and opaque external iterators driven from staged code.
 - **Optionals** — staging-time `StagedOpt` (never materializes; becomes control
   flow) and FFI-safe `COption<T>`.
-- **Host memory** — a runtime-writable `stack_alloc` scratch slot and a host-owned
+- **Host memory** — a runtime-writable, typed `stack_array` scratch slot and a host-owned
   append-only `BytesPool` a kernel can grow via an extern.
 - **FFI** — call ordinary Rust `extern "C"` functions from JIT code via
   `#[extern_fn]` and `FatSlice`, with a checked calling API plus `_unchecked`

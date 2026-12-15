@@ -131,11 +131,11 @@ impl RecordLayout {
     {
         let stride = self.stride() as i64;
         let byte_off = ctx.bind(mul(int_cast::<i64, u64, _>(index), stride));
+        let ptr = ctx.bind(ptr_cast_mut::<Record, u8, _>(ptr_offset_mut(
+            ptr_cast_mut::<u8, Record, _>(base),
+            byte_off,
+        )));
         // SAFETY: required by this method's contract.
-        let ptr = ctx.bind(ptr_cast_mut::<Record, u8, _>(unsafe {
-            ptr_offset_mut(ptr_cast_mut::<u8, Record, _>(base), byte_off)
-        }));
-        // SAFETY: the computed pointer inherits the contract above.
         unsafe { self.wrap(ptr) }
     }
 
@@ -168,17 +168,17 @@ impl RecordLayout {
             "a stack record is aligned to {WORD} bytes"
         );
         let words = self.stride().div_ceil(WORD).max(1);
-        let ptr = ctx.bind(ptr_cast_mut::<Record, u128, _>(stack_array::<u128>(words)));
-        let at = ptr_cast_mut::<u128, Record, _>(ptr);
+        let slot = ctx.bind(stack_array::<u128>(words));
         for i in 0..words {
             // SAFETY: word `i` is within the slot just allocated, aligned for a u128.
             ctx.emit(unsafe {
                 store(
-                    ptr_offset_mut(at, Const::<i64>::new(i as i64)),
+                    ptr_offset_mut(slot, Const::<i64>::new(i as i64)),
                     Const::<u128>::new(0),
                 )
             });
         }
+        let ptr = ctx.bind(ptr_cast_mut::<Record, u128, _>(slot));
         DynamicRecord {
             layout_id: self.id,
             size: self.size,
@@ -278,13 +278,13 @@ impl DynamicRecord {
         &self,
         offset: usize,
     ) -> impl Staged<Out = SMutPtr<T>> + use<T> {
-        // SAFETY: all `FieldId` offsets lie within the branded record layout.
-        ptr_cast_mut::<T, u8, _>(unsafe {
-            ptr_offset_mut(
-                ptr_cast_mut::<u8, Record, _>(self.ptr),
-                Const::<i64>::new(offset as i64),
-            )
-        })
+        let at = ptr_offset_mut(
+            ptr_cast_mut::<u8, Record, _>(self.ptr),
+            Const::<i64>::new(offset as i64),
+        );
+        // SAFETY: aligned for `T`: a record is aligned for its layout (the contract of
+        // every constructor), and `RecordLayout::field` aligns each field's offset.
+        unsafe { ptr_cast_aligned_mut::<T, u8, _>(at) }
     }
 }
 
@@ -319,14 +319,13 @@ impl RecordRef {
     /// Load field `field` (its type is inferred from the token).
     pub fn get<T: StagedType + CopyType + 'static>(&self, ctx: &Ctx, field: FieldId<T>) -> Var<T> {
         check_field(self.layout_id, self.size, &field);
-        // SAFETY: `RecordRef`'s construction contract keeps the record live, while the
-        // branded field token proves the offset (within the record) and the type.
-        let at = unsafe {
-            ptr_offset(
-                ptr_cast::<u8, Record, _>(self.ptr),
-                Const::<i64>::new(field.offset as i64),
-            )
-        };
-        ctx.bind(unsafe { load(ptr_cast::<T, u8, _>(at)) })
+        let at = ptr_offset(
+            ptr_cast::<u8, Record, _>(self.ptr),
+            Const::<i64>::new(field.offset as i64),
+        );
+        // SAFETY: aligned for `T`, as in `DynamicRecord::field_ptr`; `RecordRef`'s
+        // construction contract keeps the record live, and the branded field token
+        // proves the offset (within the record) and the type.
+        ctx.bind(unsafe { load(ptr_cast_aligned::<T, u8, _>(at)) })
     }
 }

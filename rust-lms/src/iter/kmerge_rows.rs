@@ -105,8 +105,8 @@ where
         end: Var<SPtr<T>>,
     ) -> impl Staged<Out = SPtr<T>> + 'static {
         let back = sub(Const::new(0i64), int_cast::<i64, u64, _>(self.left));
-        // SAFETY: `left` is at most the row's length.
-        unsafe { ptr_offset(end, back) }
+        // `left` is at most the row's length, so this stays inside the row.
+        ptr_offset(end, back)
     }
 
     fn bind(&self, ctx: &Ctx) -> Self {
@@ -151,9 +151,9 @@ where
             let row = Row {
                 // SAFETY: the row is non-empty, so its first key is in it.
                 key: ctx.bind(unsafe { load(key_ptr) }),
-                // SAFETY: one past the last element of each slice.
-                key_end: ctx.bind(unsafe { ptr_offset(key_ptr, len) }),
-                value_end: ctx.bind(unsafe { ptr_offset(values.into_ptr(), len) }),
+                // One past the last element of each slice.
+                key_end: ctx.bind(ptr_offset(key_ptr, len)),
+                value_end: ctx.bind(ptr_offset(values.into_ptr(), len)),
                 left: n,
             };
             self.sift_up(ctx, &row);
@@ -333,9 +333,9 @@ where
         field: u64,
     ) -> impl Staged<Out = SMutPtr<T>> + 'static {
         let word = int_cast::<i64, u64, _>(add(shl(i, 2u64), field));
-        // SAFETY: `i` is below the capacity (see the type); every field fits a word,
-        // whose alignment is 8.
-        ptr_cast_mut::<T, u64, _>(unsafe { ptr_offset_mut(self.base, word) })
+        // `i` is below the capacity (see the type). Every field fits a word, and the
+        // cast checks at compile time that `T` needs no more than a word's alignment.
+        ptr_cast_mut::<T, u64, _>(ptr_offset_mut(self.base, word))
     }
 
     fn key(&self, ctx: &Ctx, i: Var<u64>) -> Var<K> {

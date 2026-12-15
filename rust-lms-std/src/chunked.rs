@@ -293,7 +293,7 @@ where
 /// through here, so each can state the protocol step that makes it valid.
 #[derive(Clone, Copy)]
 struct SlotView<T: StagedType> {
-    base: Var<SMutPtr<u8>>,
+    base: Var<SMutPtr<Opaque<ChunkedSlot<Rt<T>>>>>,
     _item: PhantomData<T>,
 }
 
@@ -303,26 +303,20 @@ where
     Rt<T>: Copy,
 {
     fn reserve(ctx: &Ctx) -> Self {
-        const {
-            assert!(
-                std::mem::align_of::<ChunkedSlot<Rt<T>>>() <= 8,
-                "chunked iterator slots are 8-byte aligned stack scratch"
-            )
-        };
         SlotView {
-            base: ctx.bind(stack_alloc(std::mem::size_of::<ChunkedSlot<Rt<T>>>())),
+            base: ctx.bind(stack_array::<Opaque<ChunkedSlot<Rt<T>>>>(1)),
             _item: PhantomData,
         }
     }
 
     fn head(self) -> impl Staged<Out = SMutPtr<ChunkHead>> + Copy {
-        ptr_cast_mut::<ChunkHead, u8, _>(self.base)
+        ptr_cast_mut::<ChunkHead, Opaque<ChunkedSlot<Rt<T>>>, _>(self.base)
     }
 
     /// Mark the slot empty-and-done before the producer runs, so a producer that
     /// starts nothing reads as an empty iteration.
     fn reset(self, ctx: &Ctx) {
-        // SAFETY: `head` is at offset 0 of this live, 8-aligned stack slot.
+        // SAFETY: `head` is at offset 0 (`#[repr(C)]`) of this live stack slot.
         unsafe {
             ctx.emit(store(
                 field_addr(self.head(), ChunkHeadType::len()),
@@ -349,15 +343,15 @@ where
 
     /// The slot typed for the producer: `&mut ChunkStart<R>` (uninitialized).
     fn start_arg(self) -> impl Staged<Out = StartPtr<T>> + Copy + 'static {
-        ptr_cast_mut::<Opaque<ChunkStart<Rt<T>>>, u8, _>(self.base)
+        ptr_cast_mut::<Opaque<ChunkStart<Rt<T>>>, Opaque<ChunkedSlot<Rt<T>>>, _>(self.base)
     }
 
     /// The slot typed for `fill`/`drop`: `&mut ChunkedSlot<R>`.
     ///
     /// Valid only while `done == 0`: that state is written only by a `start`,
     /// which initialized the whole slot.
-    fn slot_arg(self) -> impl Staged<Out = SMutPtr<Opaque<ChunkedSlot<Rt<T>>>>> + Copy {
-        ptr_cast_mut::<Opaque<ChunkedSlot<Rt<T>>>, u8, _>(self.base)
+    fn slot_arg(self) -> Var<SMutPtr<Opaque<ChunkedSlot<Rt<T>>>>> {
+        self.base
     }
 
     /// Item `i` of the current chunk.
@@ -367,10 +361,11 @@ where
     /// `i < len` for the current head: the last start/fill wrote items `0..len`.
     unsafe fn item(self, ctx: &Ctx, i: Var<u64>) -> Var<T> {
         let buf = std::mem::offset_of!(ChunkedSlot<Rt<T>>, buf) as i64;
-        // SAFETY: `buf` is within the slot; `ChunkedSlot`'s layout aligns it for `T`.
-        let data = ptr_cast::<T, u8, _>(ptr_as_const(unsafe {
-            ptr_offset_mut(self.base, Const::<i64>::new(buf))
-        }));
+        let bytes = ptr_cast_mut::<u8, Opaque<ChunkedSlot<Rt<T>>>, _>(self.base);
+        let at = ptr_as_const(ptr_offset_mut(bytes, Const::<i64>::new(buf)));
+        // SAFETY: `buf` is a field of the slot, which `ChunkedSlot`'s layout aligns for
+        // its items, of `T`'s runtime type.
+        let data = unsafe { ptr_cast_aligned::<T, u8, _>(at) };
         let idx = ctx.bind(int_cast::<i64, u64, _>(i));
         // SAFETY: forwarded from the caller: item `i` was written by the last fill.
         ctx.bind(unsafe { load(ptr_offset(data, idx)) })

@@ -273,3 +273,20 @@ fn null_pointer_branch_is_typed_on_every_backend() {
 //     // This should fail: can't add i64 and f64
 //     let _bad = add(i64_val, f64_val);
 // }
+
+/// A baked host pointer must be aligned for its pointee: a staged pointer always is. The
+/// address is known at stage 0, so a misaligned one is refused while staging.
+#[test]
+#[should_panic(expected = "is not aligned for its pointee")]
+fn a_misaligned_baked_pointer_panics_while_staging() {
+    let words = [0u64; 2];
+    let odd = words.as_ptr().cast::<u8>().wrapping_add(1).cast::<u64>();
+    let _ = const_ptr::<u64>(odd);
+}
+
+#[test]
+fn an_aligned_baked_pointer_is_accepted() {
+    let words = [0u64; 2];
+    let _ = const_ptr::<u64>(words.as_ptr().wrapping_add(1));
+    let _ = const_ptr::<u64>(std::ptr::null());
+}

@@ -511,40 +511,16 @@ pub fn stack_bytes(bytes: &[u8]) -> StackBytes {
 }
 
 // =============================================================================
-// StackAlloc: reserve a mutable kernel-frame stack slot for runtime scratch
+// StackArray: reserve a typed kernel-frame stack slot for runtime scratch
 // =============================================================================
 
-/// A fresh, **uninitialised**, 8-byte-aligned stack slot of `size` bytes, as a
-/// `SMutPtr<u8>` the kernel writes into — the runtime counterpart of [`StackBytes`]
-/// (which stores *constant* bytes). Scratch space for building a value at runtime:
-/// packing a composite GROUP BY key, a temporary buffer for an extern, etc.
-///
-/// The slot lives in the function frame and is allocated **once**, so evaluating this
-/// inside a loop reuses the same slot every iteration (bind it once and reuse the
-/// pointer). Its contents are undefined until the kernel writes them.
-pub struct StackAlloc {
-    size: usize,
-}
-
-unsafe impl Staged for StackAlloc {
-    type Out = SMutPtr<u8>;
-
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
-        // Round up to a whole number of 8-byte words (min one word).
-        let slot_len = ((self.size + 7) & !7).max(8);
-        // align_shift = 3 → 8-byte aligned
-        let slot = ctx.alloc_stack_slot(slot_len as u32, 3);
-        Value::scalar(ctx.stack_addr(slot, 0))
-    }
-}
-
-/// Reserve `size` bytes of uninitialised, 8-byte-aligned stack scratch. See [`StackAlloc`].
-pub fn stack_alloc(size: usize) -> StackAlloc {
-    StackAlloc { size }
-}
-
 /// A fresh, **uninitialised** stack slot for `len` values of `T`, aligned for `T`, as a
-/// `SMutPtr<T>` to the first. Allocated once in the frame, like [`StackAlloc`].
+/// `SMutPtr<T>` to the first. Allocated once in the frame,
+/// so evaluating this inside a loop reuses the same slot every iteration (bind it once
+/// and reuse the pointer). Its contents are undefined until the kernel writes them.
+///
+/// Typed, so the slot is aligned for what it holds: there is no untyped byte scratch
+/// to re-type with an over-aligning cast.
 pub struct StackArray<T> {
     len: usize,
     _t: PhantomData<fn() -> T>,
@@ -554,8 +530,10 @@ unsafe impl<T: StagedType> Staged for StackArray<T> {
     type Out = SMutPtr<T>;
 
     fn codegen(&self, ctx: &mut CompilationContext) -> Value {
-        let size = (T::size_of() * self.len).max(1);
-        let align_shift = T::align_of().max(1).trailing_zeros() as u8;
+        // Host memory, so the Rust layout of the runtime value: for an `Opaque<T>` that
+        // is `T`'s, not a pointer's.
+        let size = (std::mem::size_of::<T::RuntimeValue>() * self.len).max(1);
+        let align_shift = std::mem::align_of::<T::RuntimeValue>().trailing_zeros() as u8;
         let slot = ctx.alloc_stack_slot(size as u32, align_shift);
         Value::scalar(ctx.stack_addr(slot, 0))
     }

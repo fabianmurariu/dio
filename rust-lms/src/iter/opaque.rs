@@ -23,7 +23,7 @@ use std::marker::PhantomData;
 use crate::{
     control::not,
     ctx::Ctx,
-    ffi::{ExternFn, ExternRef, call_extern1_unchecked},
+    ffi::{ExternFn, ExternRef, call_extern1_unchecked, stack_array},
     label::{Label, zeroed},
     num::{add, ge},
     option::{COption, COptionType, is_none, payload_unchecked},
@@ -797,21 +797,15 @@ impl<K: ReusedOpaqueIterKind> StagedIterator for ReusedOpaqueIter<K> {
             let s = cctx.alloc_stack_slot(8, 3);
             Value::scalar(cctx.stack_addr(s, 0))
         });
-        let option = ctx.bind_raw::<OpaqueHandle>(|cctx| {
-            let s = cctx.alloc_stack_slot(
-                COptionType::<K::Item>::size_of() as u32,
-                COptionType::<K::Item>::align_of().trailing_zeros() as u8,
-            );
-            Value::scalar(cctx.stack_addr(s, 0))
-        });
+        let option = ctx.bind(stack_array::<COptionType<K::Item>>(1));
         ReusedOpaqueCursor {
             slot: SlotVars {
                 slot,
                 scratch,
-                option,
+                option: ctx.bind(ptr_cast_mut::<(), COptionType<K::Item>, _>(option)),
                 layout,
             },
-            _kind: PhantomData,
+            option,
         }
     }
 }
@@ -890,7 +884,9 @@ impl Close for SlotVars {
 /// ```
 pub struct ReusedOpaqueCursor<K: ReusedOpaqueIterKind> {
     slot: SlotVars,
-    _kind: PhantomData<K>,
+    /// The `COption<Item>` each `next` call writes; `slot.option` is its address,
+    /// type-erased for the indirect call.
+    option: Var<SMutPtr<COptionType<K::Item>>>,
 }
 
 impl<K: ReusedOpaqueIterKind> Cursor for ReusedOpaqueCursor<K> {
@@ -903,9 +899,8 @@ impl<K: ReusedOpaqueIterKind> Cursor for ReusedOpaqueCursor<K> {
         ctx.exit_if(ptr_is_null(slot.slot), done);
         ctx.emit_raw(move |cctx| slot.call_indirect(cctx, slot.layout.next));
         // The COption the call wrote, read as a staged value.
-        let opt = ptr_cast_mut::<COptionType<K::Item>, (), _>(slot.option);
         // SAFETY: `option` is this traversal's COption scratch, just written.
-        let mut opt = ctx.bind(unsafe { load_mut(opt) });
+        let mut opt = ctx.bind(unsafe { load_mut(self.option) });
         ctx.exit_if(is_none(opt.reborrow()), done);
         // SAFETY: the exit above leaves only the `Some` path.
         let elem = ctx.bind(unsafe { payload_unchecked(opt) });
