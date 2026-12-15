@@ -28,7 +28,7 @@ use crate::{
     num::{add, ge},
     option::{COption, COptionType, is_none, payload_unchecked},
     refer::{SMutPtr, load_mut, ptr_cast_mut, ptr_is_null},
-    staged::{SigSpec, Staged, Value, ValueId, Var},
+    staged::{RawValue, SigSpec, Staged, Value, ValueId, Var},
     types::{CopyType, ScalarType, StagedType},
 };
 
@@ -719,7 +719,7 @@ impl<K: ReusedOpaqueIterKind> ReusedOpaqueIterFns<K> {
             args: Box::new(move |c| {
                 let value = a.codegen(c);
                 let mut args = Vec::with_capacity(1);
-                let value = c.materialize_value::<AType>(value);
+                let value = c.materialize_value::<AType>(Value::into_raw(value));
                 crate::ffi::push_extern_value::<AType>(c, &mut args, value);
                 args
             }),
@@ -741,8 +741,8 @@ impl<K: ReusedOpaqueIterKind> ReusedOpaqueIterFns<K> {
                 let a = a.codegen(c);
                 let b = b.codegen(c);
                 let mut args = Vec::with_capacity(2);
-                let a = c.materialize_value::<AType>(a);
-                let b = c.materialize_value::<BType>(b);
+                let a = c.materialize_value::<AType>(Value::into_raw(a));
+                let b = c.materialize_value::<BType>(Value::into_raw(b));
                 crate::ffi::push_extern_value::<AType>(c, &mut args, a);
                 crate::ffi::push_extern_value::<BType>(c, &mut args, b);
                 args
@@ -764,7 +764,7 @@ impl Compiler {
 /// reserves one slot, so nested traversals allocate `O(depth)` (or zero, when
 /// the iterators fit the inline budget) rather than once per inner set.
 /// Codegens a producer's args (everything before the slot ptr) at compile time.
-type ArgsCodegen = Box<dyn Fn(&mut CompilationContext) -> Vec<ValueId>>;
+type ArgsCodegen = Box<dyn FnOnce(&mut CompilationContext) -> Vec<ValueId>>;
 
 pub struct ReusedOpaqueIter<K: ReusedOpaqueIterKind> {
     init: ExternRef<K::Init>,
@@ -789,13 +789,13 @@ impl<K: ReusedOpaqueIterKind> StagedIterator for ReusedOpaqueIter<K> {
             crate::ffi::push_extern_value::<OpaqueHandle>(cctx, &mut a, slot_ptr);
             let init_ref = cctx.declare_extern_func(init_id);
             crate::ffi::emit_extern_call::<()>(cctx, init_ref, a);
-            Value::scalar(slot_ptr)
+            RawValue::scalar(slot_ptr)
         });
         // Scratch for the storage-pointer ABI of the indirect calls: the data
         // pointer argument, and the `COption<Item>` result.
         let scratch = ctx.bind_raw::<OpaqueHandle>(|cctx| {
             let s = cctx.alloc_stack_slot(8, 3);
-            Value::scalar(cctx.stack_addr(s, 0))
+            RawValue::scalar(cctx.stack_addr(s, 0))
         });
         let option = ctx.bind(stack_array::<COptionType<K::Item>>(1));
         ReusedOpaqueCursor {

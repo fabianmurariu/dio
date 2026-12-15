@@ -14,13 +14,13 @@ struct CountedSharedSlice<S> {
     inner: S,
 }
 
-unsafe impl<S> Staged for CountedSharedSlice<S>
+impl<S> Staged for CountedSharedSlice<S>
 where
     S: Staged<Out = SRef<Slice<i64>>>,
 {
     type Out = SRef<Slice<i64>>;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> rust_lms::staged::Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         CHECKED_GET_SLICE_CODEGENS.fetch_add(1, Ordering::SeqCst);
         self.inner.codegen(ctx)
     }
@@ -30,13 +30,13 @@ struct CountedMutSlice<S> {
     inner: S,
 }
 
-unsafe impl<S> Staged for CountedMutSlice<S>
+impl<S> Staged for CountedMutSlice<S>
 where
     S: Staged<Out = SRefMut<Slice<i64>>>,
 {
     type Out = SRefMut<Slice<i64>>;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> rust_lms::staged::Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         CHECKED_SET_SLICE_CODEGENS.fetch_add(1, Ordering::SeqCst);
         self.inner.codegen(ctx)
     }

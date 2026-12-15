@@ -8,7 +8,7 @@ use crate::{
         FunRef2, FunRef3, FunRef4, FunRef5, FunRef6, FunRef7, FunRef8, TypeInfo,
     },
     prelude::{CompilationContext, ScalarType, Staged, StagedType, ValueId, Var},
-    staged::LoadKind,
+    staged::{LoadKind, Value},
 };
 use cranelift_codegen::{
     ir::{AbiParam, InstBuilder, types},
@@ -624,7 +624,7 @@ impl Compiler {
             self.functions,
             &self.extern_functions,
             &return_info,
-            move |ctx| expr.codegen(ctx),
+            move |ctx| Value::into_raw(expr.codegen(ctx)),
         )?;
         Ok(Compiled::new(
             Arc::new(FrozenExecutable::new(Executable::Mlir(executable))),
@@ -922,7 +922,7 @@ impl Compiler {
                         &params,
                         &[],
                         &[],
-                        |ctx| expr.codegen(ctx),
+                        |ctx| Value::into_raw(expr.codegen(ctx)),
                         &return_info,
                     );
                 }

@@ -40,7 +40,7 @@ use crate::{
     ffi::{RawSlice, RawSliceMut},
     num::{add, lt},
     refer::{SMutPtr, SPtr, SRef, SRefMut},
-    staged::{CompilationContext, IntoStaged, Staged, Value, ValueId, Var, VarUse},
+    staged::{CompilationContext, DynStaged, IntoStaged, Staged, Value, ValueId, Var, VarUse},
     staged_opt::StagedOpt,
     types::{CopyType, DirectValue, IntCmp, RuntimeParam, RuntimeResult, ScalarType, StagedType},
 };
@@ -139,7 +139,7 @@ impl<P: Clone, T> Clone for AsRawSlice<P, T> {
 
 impl<P: Copy, T> Copy for AsRawSlice<P, T> {}
 
-unsafe impl<P, R, T> Staged for AsRawSlice<P, T>
+impl<P, R, T> Staged for AsRawSlice<P, T>
 where
     P: Staged<Out = SPtr<R>>,
     R: SliceRepr<T>,
@@ -147,10 +147,10 @@ where
 {
     type Out = RawSlice<T>;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         // Reinterpret the pointed-to {ptr,len} descriptor as a slice: load it into a fat value.
         let base = self.repr.codegen(ctx).leaf();
-        ctx.load_fat(base)
+        Value::from_raw(ctx.load_fat(base))
     }
 }
 
@@ -195,7 +195,7 @@ impl<P: Clone, T> Clone for AsSlice<P, T> {
 
 impl<P: Copy, T> Copy for AsSlice<P, T> {}
 
-unsafe impl<P, R, T> Staged for AsSlice<P, T>
+impl<P, R, T> Staged for AsSlice<P, T>
 where
     P: Staged<Out = SRef<R>>,
     R: SliceRepr<T>,
@@ -206,10 +206,10 @@ where
     /// claim belongs to [`RawSliceOps::assume_shared`].
     type Out = RawSlice<T>;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         // Reinterpret the pointed-to {ptr,len} descriptor as a slice: load it into a fat value.
         let base = self.repr.codegen(ctx).leaf();
-        ctx.load_fat(base)
+        Value::from_raw(ctx.load_fat(base))
     }
 }
 
@@ -599,7 +599,7 @@ impl<'a, T: StagedType + 'static> crate::staged::LifetimeErased for Var<Borrowed
     type Out = BorrowedSlice<'a, T>;
     type ErasedOut = BorrowedSlice<'static, T>;
 
-    fn erase_lifetime(self) -> Box<dyn Staged<Out = Self::ErasedOut>> {
+    fn erase_lifetime(self) -> Box<dyn DynStaged<Self::ErasedOut>> {
         Box::new(Var::<BorrowedSlice<'static, T>>::new(self.id))
     }
 }
@@ -614,7 +614,7 @@ where
     type Out = u64;
     type ErasedOut = u64;
 
-    fn erase_lifetime(self) -> Box<dyn Staged<Out = u64>> {
+    fn erase_lifetime(self) -> Box<dyn DynStaged<u64>> {
         Box::new(SliceLen {
             slice: self.slice.erase_lifetime(),
         })
@@ -626,7 +626,7 @@ impl<'a, T: StagedType + 'static> crate::staged::LifetimeErased for VarUse<Borro
     type Out = BorrowedSlice<'a, T>;
     type ErasedOut = BorrowedSlice<'static, T>;
 
-    fn erase_lifetime(self) -> Box<dyn Staged<Out = Self::ErasedOut>> {
+    fn erase_lifetime(self) -> Box<dyn DynStaged<Self::ErasedOut>> {
         Box::new(Var::<BorrowedSlice<'static, T>>::new(self.id))
     }
 }
@@ -635,7 +635,7 @@ impl<'a, T: StagedType + 'static> crate::staged::LifetimeErased for Var<Borrowed
     type Out = BorrowedSliceMut<'a, T>;
     type ErasedOut = BorrowedSliceMut<'static, T>;
 
-    fn erase_lifetime(self) -> Box<dyn Staged<Out = Self::ErasedOut>> {
+    fn erase_lifetime(self) -> Box<dyn DynStaged<Self::ErasedOut>> {
         Box::new(Var::<BorrowedSliceMut<'static, T>>::new(self.id))
     }
 }
@@ -646,7 +646,7 @@ impl<'a, T: StagedType + 'static> crate::staged::LifetimeErased
     type Out = BorrowedSliceMut<'a, T>;
     type ErasedOut = BorrowedSliceMut<'static, T>;
 
-    fn erase_lifetime(self) -> Box<dyn Staged<Out = Self::ErasedOut>> {
+    fn erase_lifetime(self) -> Box<dyn DynStaged<Self::ErasedOut>> {
         Box::new(Var::<BorrowedSliceMut<'static, T>>::new(self.id))
     }
 }
@@ -662,7 +662,7 @@ where
     type Out = ();
     type ErasedOut = ();
 
-    fn erase_lifetime(self) -> Box<dyn Staged<Out = ()>> {
+    fn erase_lifetime(self) -> Box<dyn DynStaged<()>> {
         Box::new(SliceSetUnchecked {
             slice: self.slice.erase_lifetime(),
             index: self.index,
@@ -679,7 +679,7 @@ impl<T: StagedType + 'static> crate::staged::LifetimeErased for Var<SRef<Slice<T
     type Out = SRef<Slice<T>>;
     type ErasedOut = SRef<Slice<T>>;
 
-    fn erase_lifetime(self) -> Box<dyn Staged<Out = Self::ErasedOut>> {
+    fn erase_lifetime(self) -> Box<dyn DynStaged<Self::ErasedOut>> {
         Box::new(self)
     }
 }
@@ -688,7 +688,7 @@ impl<T: StagedType + 'static> crate::staged::LifetimeErased for Var<SRefMut<Slic
     type Out = SRefMut<Slice<T>>;
     type ErasedOut = SRefMut<Slice<T>>;
 
-    fn erase_lifetime(self) -> Box<dyn Staged<Out = Self::ErasedOut>> {
+    fn erase_lifetime(self) -> Box<dyn DynStaged<Self::ErasedOut>> {
         Box::new(self)
     }
 }
@@ -697,7 +697,7 @@ impl<T: StagedType + 'static> crate::staged::LifetimeErased for VarUse<SRefMut<S
     type Out = SRefMut<Slice<T>>;
     type ErasedOut = SRefMut<Slice<T>>;
 
-    fn erase_lifetime(self) -> Box<dyn Staged<Out = Self::ErasedOut>> {
+    fn erase_lifetime(self) -> Box<dyn DynStaged<Self::ErasedOut>> {
         Box::new(self)
     }
 }
@@ -713,7 +713,7 @@ where
     type Out = OUT;
     type ErasedOut = OUT;
 
-    fn erase_lifetime(self) -> Box<dyn Staged<Out = OUT>> {
+    fn erase_lifetime(self) -> Box<dyn DynStaged<OUT>> {
         Box::new(self)
     }
 }
@@ -722,7 +722,7 @@ impl<T: StagedType + 'static> crate::staged::LifetimeErased for VarUse<SRef<Slic
     type Out = SRef<Slice<T>>;
     type ErasedOut = SRef<Slice<T>>;
 
-    fn erase_lifetime(self) -> Box<dyn Staged<Out = Self::ErasedOut>> {
+    fn erase_lifetime(self) -> Box<dyn DynStaged<Self::ErasedOut>> {
         Box::new(self)
     }
 }
@@ -741,7 +741,7 @@ where
     type Out = <S::Out as SliceType>::Elem;
     type ErasedOut = <S::Out as SliceType>::Elem;
 
-    fn erase_lifetime(self) -> Box<dyn Staged<Out = Self::ErasedOut>> {
+    fn erase_lifetime(self) -> Box<dyn DynStaged<Self::ErasedOut>> {
         Box::new(SliceGetUnchecked {
             slice: self.slice.erase_lifetime(),
             index: self.index,
@@ -762,7 +762,7 @@ where
     type Out = S::Out;
     type ErasedOut = S::ErasedOut;
 
-    fn erase_lifetime(self) -> Box<dyn Staged<Out = Self::ErasedOut>> {
+    fn erase_lifetime(self) -> Box<dyn DynStaged<Self::ErasedOut>> {
         Box::new(SliceSliceUnchecked {
             slice: self.slice.erase_lifetime(),
             start: self.start,
@@ -826,15 +826,15 @@ pub struct SliceLen<S> {
     slice: S,
 }
 
-unsafe impl<S> Staged for SliceLen<S>
+impl<S> Staged for SliceLen<S>
 where
     S: Staged,
     S::Out: SliceType,
 {
     type Out = u64;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
-        Value::scalar(ctx.slice_len(&self.slice))
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
+        Value::scalar(ctx.slice_len(self.slice))
     }
 }
 
@@ -849,15 +849,15 @@ pub struct SliceAsPtr<S> {
     slice: S,
 }
 
-unsafe impl<S> Staged for SliceAsPtr<S>
+impl<S> Staged for SliceAsPtr<S>
 where
     S: Staged,
     S::Out: SliceType,
 {
     type Out = <S::Out as SliceType>::DataPtr;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
-        Value::scalar(ctx.slice_data_ptr(&self.slice))
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
+        Value::scalar(ctx.slice_data_ptr(self.slice))
     }
 }
 
@@ -873,7 +873,7 @@ pub struct SliceGetRefUnchecked<S, I> {
     index: I,
 }
 
-unsafe impl<S, I> Staged for SliceGetRefUnchecked<S, I>
+impl<S, I> Staged for SliceGetRefUnchecked<S, I>
 where
     S: Staged,
     // A *reference* to an element requires trusted provenance; a raw descriptor
@@ -883,9 +883,9 @@ where
 {
     type Out = <S::Out as TrustedSliceType>::ElemRef;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         let index = self.index.codegen(ctx);
-        let data_ptr = ctx.slice_data_ptr(&self.slice);
+        let data_ptr = ctx.slice_data_ptr(self.slice);
         Value::scalar(element_addr::<S>(ctx, data_ptr, index.leaf()))
     }
 }
@@ -897,7 +897,7 @@ pub struct SliceGetPtrUnchecked<S, I> {
     index: I,
 }
 
-unsafe impl<S, I> Staged for SliceGetPtrUnchecked<S, I>
+impl<S, I> Staged for SliceGetPtrUnchecked<S, I>
 where
     S: Staged,
     S::Out: SliceType,
@@ -905,9 +905,9 @@ where
 {
     type Out = SPtr<ElemOf<S>>;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         let index = self.index.codegen(ctx);
-        let data_ptr = ctx.slice_data_ptr(&self.slice);
+        let data_ptr = ctx.slice_data_ptr(self.slice);
         Value::scalar(element_addr::<S>(ctx, data_ptr, index.leaf()))
     }
 }
@@ -934,7 +934,7 @@ pub struct SliceGetOr<S, I, D> {
     default: D,
 }
 
-unsafe impl<S, I, D> Staged for SliceGetOr<S, I, D>
+impl<S, I, D> Staged for SliceGetOr<S, I, D>
 where
     S: Staged,
     S::Out: SliceType,
@@ -944,9 +944,9 @@ where
 {
     type Out = ElemOf<S>;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         let index = self.index.codegen(ctx);
-        let (data_ptr, len) = ctx.slice_parts(&self.slice);
+        let (data_ptr, len) = ctx.slice_parts(self.slice);
         let in_bounds = ctx.icmp(IntCmp::Ult, index.leaf(), len);
 
         let get_block = ctx.create_block();
@@ -979,7 +979,7 @@ pub struct SliceSet<S, I, V> {
     value: V,
 }
 
-unsafe impl<S, I, V> Staged for SliceSet<S, I, V>
+impl<S, I, V> Staged for SliceSet<S, I, V>
 where
     S: Staged,
     S::Out: MutSliceType,
@@ -989,9 +989,9 @@ where
 {
     type Out = bool;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         let index = self.index.codegen(ctx);
-        let (data_ptr, len) = ctx.slice_parts(&self.slice);
+        let (data_ptr, len) = ctx.slice_parts(self.slice);
         let in_bounds = ctx.icmp(IntCmp::Ult, index.leaf(), len);
 
         let set_block = ctx.create_block();
@@ -1019,7 +1019,7 @@ where
     }
 }
 
-unsafe impl<S, I> Staged for SliceGetUnchecked<S, I>
+impl<S, I> Staged for SliceGetUnchecked<S, I>
 where
     S: Staged,
     S::Out: SliceType,
@@ -1028,11 +1028,11 @@ where
 {
     type Out = ElemOf<S>;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         let index = self.index.codegen(ctx);
-        let data_ptr = ctx.slice_data_ptr(&self.slice);
+        let data_ptr = ctx.slice_data_ptr(self.slice);
         let element_ptr = element_addr::<S>(ctx, data_ptr, index.leaf());
-        ctx.load_value::<ElemOf<S>>(element_ptr)
+        Value::from_raw(ctx.load_value::<ElemOf<S>>(element_ptr))
     }
 }
 
@@ -1049,7 +1049,7 @@ pub struct SliceSetUnchecked<S, I, V> {
     value: V,
 }
 
-unsafe impl<S, I, V> Staged for SliceSetUnchecked<S, I, V>
+impl<S, I, V> Staged for SliceSetUnchecked<S, I, V>
 where
     S: Staged,
     S::Out: MutSliceType,
@@ -1058,12 +1058,12 @@ where
 {
     type Out = ();
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         let index = self.index.codegen(ctx);
         let value = self.value.codegen(ctx);
-        let data_ptr = ctx.slice_data_ptr(&self.slice);
+        let data_ptr = ctx.slice_data_ptr(self.slice);
         let element_ptr = element_addr::<S>(ctx, data_ptr, index.leaf());
-        ctx.store_value::<ElemOf<S>>(element_ptr, value);
+        ctx.store_value::<ElemOf<S>>(element_ptr, Value::into_raw(value));
         Value::scalar(ctx.get_unit_value())
     }
 }
@@ -1081,7 +1081,7 @@ pub struct SliceSwapUnchecked<S, I, J> {
     j: J,
 }
 
-unsafe impl<S, I, J> Staged for SliceSwapUnchecked<S, I, J>
+impl<S, I, J> Staged for SliceSwapUnchecked<S, I, J>
 where
     S: Staged,
     S::Out: MutSliceType,
@@ -1091,10 +1091,10 @@ where
 {
     type Out = ();
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         let i = self.i.codegen(ctx);
         let j = self.j.codegen(ctx);
-        let data_ptr = ctx.slice_data_ptr(&self.slice);
+        let data_ptr = ctx.slice_data_ptr(self.slice);
         let addr_i = element_addr::<S>(ctx, data_ptr, i.leaf());
         let addr_j = element_addr::<S>(ctx, data_ptr, j.leaf());
 
@@ -1122,7 +1122,7 @@ pub struct SliceSliceUnchecked<S, START, END> {
     end: END,
 }
 
-unsafe impl<S, START, END> Staged for SliceSliceUnchecked<S, START, END>
+impl<S, START, END> Staged for SliceSliceUnchecked<S, START, END>
 where
     S: Staged,
     S::Out: SliceType,
@@ -1131,10 +1131,10 @@ where
 {
     type Out = S::Out;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         let start = self.start.codegen(ctx);
         let end = self.end.codegen(ctx);
-        let data_ptr = ctx.slice_data_ptr(&self.slice);
+        let data_ptr = ctx.slice_data_ptr(self.slice);
 
         // New base pointer: data_ptr + start * sizeof(Elem); new len: end - start.
         // The sub-slice is a fat value (two SSA leaves) — no stack slot, unlike the old
@@ -1611,7 +1611,7 @@ impl<S: Clone, OUT> Clone for AssumeTrusted<S, OUT> {
 
 impl<S: Copy, OUT> Copy for AssumeTrusted<S, OUT> {}
 
-unsafe impl<S, OUT> Staged for AssumeTrusted<S, OUT>
+impl<S, OUT> Staged for AssumeTrusted<S, OUT>
 where
     S: Staged,
     S::Out: RawSliceType,
@@ -1619,8 +1619,9 @@ where
 {
     type Out = OUT;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
-        self.raw.codegen(ctx)
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
+        // A raw slice and a trusted one of one element type are the same `(ptr, len)`.
+        self.raw.codegen(ctx).retype()
     }
 }
 
@@ -1689,6 +1690,37 @@ where
     /// through this view is *exclusive* — no other staged or host reference to
     /// the storage is used while it is live.
     unsafe fn assume_unique(self) -> AssumeTrusted<Self, SRefMut<Slice<ElemOf<Self>>>>
+    where
+        Self::Out: SliceType<DataPtr = SMutPtr<ElemOf<Self>>>,
+    {
+        AssumeTrusted {
+            raw: self,
+            _out: PhantomData,
+        }
+    }
+
+    /// [`assume_shared`](Self::assume_shared), to a [`BorrowedSlice`] whose lifetime
+    /// `'a` stands for the owner's borrow.
+    ///
+    /// # Safety
+    ///
+    /// As [`assume_shared`](Self::assume_shared), for as long as `'a`.
+    unsafe fn assume_borrowed<'a>(self) -> AssumeTrusted<Self, BorrowedSlice<'a, ElemOf<Self>>> {
+        AssumeTrusted {
+            raw: self,
+            _out: PhantomData,
+        }
+    }
+
+    /// [`assume_unique`](Self::assume_unique), to a [`BorrowedSliceMut`] whose lifetime
+    /// `'a` stands for the owner's exclusive borrow.
+    ///
+    /// # Safety
+    ///
+    /// As [`assume_unique`](Self::assume_unique), for as long as `'a`.
+    unsafe fn assume_borrowed_mut<'a>(
+        self,
+    ) -> AssumeTrusted<Self, BorrowedSliceMut<'a, ElemOf<Self>>>
     where
         Self::Out: SliceType<DataPtr = SMutPtr<ElemOf<Self>>>,
     {

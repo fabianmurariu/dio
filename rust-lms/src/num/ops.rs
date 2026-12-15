@@ -3,7 +3,7 @@
 use std::marker::PhantomData;
 
 use crate::{
-    staged::{CompilationContext, Const, IntoStaged, Staged, Value, Var},
+    staged::{CompilationContext, Const, IntoStaged, RawValue, Staged, Value, Var},
     types::StagedType,
 };
 
@@ -20,7 +20,7 @@ pub struct Add<L, R> {
     right: R,
 }
 
-unsafe impl<L, R, T> Staged for Add<L, R>
+impl<L, R, T> Staged for Add<L, R>
 where
     L: Staged<Out = T>,
     R: Staged<Out = T>,
@@ -28,10 +28,14 @@ where
 {
     type Out = T;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         let lv = self.left.codegen(ctx);
         let rv = self.right.codegen(ctx);
-        T::codegen_add(lv, rv, ctx)
+        Value::from_raw(T::codegen_add(
+            Value::into_raw(lv),
+            Value::into_raw(rv),
+            ctx,
+        ))
     }
 }
 
@@ -42,7 +46,7 @@ pub struct Sub<L, R> {
     right: R,
 }
 
-unsafe impl<L, R, T> Staged for Sub<L, R>
+impl<L, R, T> Staged for Sub<L, R>
 where
     L: Staged<Out = T>,
     R: Staged<Out = T>,
@@ -50,10 +54,14 @@ where
 {
     type Out = T;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         let lv = self.left.codegen(ctx);
         let rv = self.right.codegen(ctx);
-        T::codegen_sub(lv, rv, ctx)
+        Value::from_raw(T::codegen_sub(
+            Value::into_raw(lv),
+            Value::into_raw(rv),
+            ctx,
+        ))
     }
 }
 
@@ -64,7 +72,7 @@ pub struct Mul<L, R> {
     right: R,
 }
 
-unsafe impl<L, R, T> Staged for Mul<L, R>
+impl<L, R, T> Staged for Mul<L, R>
 where
     L: Staged<Out = T>,
     R: Staged<Out = T>,
@@ -72,10 +80,14 @@ where
 {
     type Out = T;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         let lv = self.left.codegen(ctx);
         let rv = self.right.codegen(ctx);
-        T::codegen_mul(lv, rv, ctx)
+        Value::from_raw(T::codegen_mul(
+            Value::into_raw(lv),
+            Value::into_raw(rv),
+            ctx,
+        ))
     }
 }
 
@@ -87,7 +99,7 @@ pub struct MulHigh<L, R> {
     right: R,
 }
 
-unsafe impl<L, R, T> Staged for MulHigh<L, R>
+impl<L, R, T> Staged for MulHigh<L, R>
 where
     L: Staged<Out = T>,
     R: Staged<Out = T>,
@@ -95,7 +107,7 @@ where
 {
     type Out = T;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         let lv = self.left.codegen(ctx).leaf();
         let rv = self.right.codegen(ctx).leaf();
         Value::scalar(if T::SIGNED {
@@ -113,7 +125,7 @@ pub struct Div<L, R> {
     right: R,
 }
 
-unsafe impl<L, R, T> Staged for Div<L, R>
+impl<L, R, T> Staged for Div<L, R>
 where
     L: Staged<Out = T>,
     R: Staged<Out = T>,
@@ -121,10 +133,14 @@ where
 {
     type Out = T;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         let lv = self.left.codegen(ctx);
         let rv = self.right.codegen(ctx);
-        T::codegen_div(lv, rv, ctx)
+        Value::from_raw(T::codegen_div(
+            Value::into_raw(lv),
+            Value::into_raw(rv),
+            ctx,
+        ))
     }
 }
 
@@ -135,7 +151,7 @@ pub struct Rem<L, R> {
     right: R,
 }
 
-unsafe impl<L, R, T> Staged for Rem<L, R>
+impl<L, R, T> Staged for Rem<L, R>
 where
     L: Staged<Out = T>,
     R: Staged<Out = T>,
@@ -143,10 +159,14 @@ where
 {
     type Out = T;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         let lv = self.left.codegen(ctx);
         let rv = self.right.codegen(ctx);
-        T::codegen_rem(lv, rv, ctx)
+        Value::from_raw(T::codegen_rem(
+            Value::into_raw(lv),
+            Value::into_raw(rv),
+            ctx,
+        ))
     }
 }
 
@@ -161,7 +181,7 @@ pub struct BitAnd<L, R> {
     right: R,
 }
 
-unsafe impl<L, R, T> Staged for BitAnd<L, R>
+impl<L, R, T> Staged for BitAnd<L, R>
 where
     L: Staged<Out = T>,
     R: Staged<Out = T>,
@@ -169,7 +189,7 @@ where
 {
     type Out = T;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         let lv = self.left.codegen(ctx);
         let rv = self.right.codegen(ctx);
         Value::scalar(ctx.band(lv.leaf(), rv.leaf()))
@@ -183,7 +203,7 @@ pub struct BitOr<L, R> {
     right: R,
 }
 
-unsafe impl<L, R, T> Staged for BitOr<L, R>
+impl<L, R, T> Staged for BitOr<L, R>
 where
     L: Staged<Out = T>,
     R: Staged<Out = T>,
@@ -191,7 +211,7 @@ where
 {
     type Out = T;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         let lv = self.left.codegen(ctx);
         let rv = self.right.codegen(ctx);
         Value::scalar(ctx.bor(lv.leaf(), rv.leaf()))
@@ -205,7 +225,7 @@ pub struct BitXor<L, R> {
     right: R,
 }
 
-unsafe impl<L, R, T> Staged for BitXor<L, R>
+impl<L, R, T> Staged for BitXor<L, R>
 where
     L: Staged<Out = T>,
     R: Staged<Out = T>,
@@ -213,7 +233,7 @@ where
 {
     type Out = T;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         let lv = self.left.codegen(ctx);
         let rv = self.right.codegen(ctx);
         Value::scalar(ctx.bxor(lv.leaf(), rv.leaf()))
@@ -227,7 +247,7 @@ pub struct Shl<L, R> {
     right: R,
 }
 
-unsafe impl<L, R, T> Staged for Shl<L, R>
+impl<L, R, T> Staged for Shl<L, R>
 where
     L: Staged<Out = T>,
     R: Staged<Out = T>,
@@ -235,10 +255,14 @@ where
 {
     type Out = T;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         let lv = self.left.codegen(ctx);
         let rv = self.right.codegen(ctx);
-        T::codegen_shl(lv, rv, ctx)
+        Value::from_raw(T::codegen_shl(
+            Value::into_raw(lv),
+            Value::into_raw(rv),
+            ctx,
+        ))
     }
 }
 
@@ -249,7 +273,7 @@ pub struct Shr<L, R> {
     right: R,
 }
 
-unsafe impl<L, R, T> Staged for Shr<L, R>
+impl<L, R, T> Staged for Shr<L, R>
 where
     L: Staged<Out = T>,
     R: Staged<Out = T>,
@@ -257,10 +281,14 @@ where
 {
     type Out = T;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         let lv = self.left.codegen(ctx);
         let rv = self.right.codegen(ctx);
-        T::codegen_shr(lv, rv, ctx)
+        Value::from_raw(T::codegen_shr(
+            Value::into_raw(lv),
+            Value::into_raw(rv),
+            ctx,
+        ))
     }
 }
 
@@ -284,14 +312,14 @@ pub struct BitOp<E> {
     kind: BitOpKind,
 }
 
-unsafe impl<E, T> Staged for BitOp<E>
+impl<E, T> Staged for BitOp<E>
 where
     E: Staged<Out = T>,
     T: Int,
 {
     type Out = T;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         let value = self.expr.codegen(ctx).leaf();
         Value::scalar(match self.kind {
             BitOpKind::TrailingZeros => ctx.ctz(value),
@@ -338,14 +366,14 @@ pub struct PackI128<H, L> {
     lo: L,
 }
 
-unsafe impl<H, L> Staged for PackI128<H, L>
+impl<H, L> Staged for PackI128<H, L>
 where
     H: Staged<Out = i64>,
     L: Staged<Out = u64>,
 {
     type Out = i128;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         let hi = self.hi.codegen(ctx).leaf();
         let lo = self.lo.codegen(ctx).leaf();
         Value::scalar(ctx.iconcat(lo, hi))
@@ -372,10 +400,10 @@ pub struct UnpackI128<E, T> {
     _half: PhantomData<T>,
 }
 
-unsafe impl<E: Staged<Out = i128>> Staged for UnpackI128<E, i64> {
+impl<E: Staged<Out = i128>> Staged for UnpackI128<E, i64> {
     type Out = i64;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         let packed = self.packed.codegen(ctx).leaf();
         let shift = ctx.iconst(crate::types::ScalarType::I128, 64);
         let hi = ctx.sshr(packed, shift);
@@ -383,10 +411,10 @@ unsafe impl<E: Staged<Out = i128>> Staged for UnpackI128<E, i64> {
     }
 }
 
-unsafe impl<E: Staged<Out = i128>> Staged for UnpackI128<E, u64> {
+impl<E: Staged<Out = i128>> Staged for UnpackI128<E, u64> {
     type Out = u64;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         let packed = self.packed.codegen(ctx).leaf();
         Value::scalar(ctx.ireduce(crate::types::ScalarType::I64, packed))
     }
@@ -426,7 +454,7 @@ impl<E: Clone, TO> Clone for IntCast<E, TO> {
 
 impl<E: Copy, TO> Copy for IntCast<E, TO> {}
 
-unsafe impl<E, FROM, TO> Staged for IntCast<E, TO>
+impl<E, FROM, TO> Staged for IntCast<E, TO>
 where
     E: Staged<Out = FROM>,
     FROM: Int,
@@ -434,14 +462,15 @@ where
 {
     type Out = TO;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         let value = self.expr.codegen(ctx);
         let from_bits = FROM::size_of() * 8;
         let to_bits = TO::size_of() * 8;
         let to_ty = TO::scalar_type();
 
         match from_bits.cmp(&to_bits) {
-            std::cmp::Ordering::Equal => value,
+            // Same width: the bits are the value at either type.
+            std::cmp::Ordering::Equal => value.retype(),
             std::cmp::Ordering::Less if FROM::SIGNED => {
                 Value::scalar(ctx.sextend(to_ty, value.leaf()))
             }
@@ -468,7 +497,7 @@ impl<E: Clone, TO> Clone for IntToFloat<E, TO> {
 
 impl<E: Copy, TO> Copy for IntToFloat<E, TO> {}
 
-unsafe impl<E, FROM, TO> Staged for IntToFloat<E, TO>
+impl<E, FROM, TO> Staged for IntToFloat<E, TO>
 where
     E: Staged<Out = FROM>,
     FROM: IntNum,
@@ -476,7 +505,7 @@ where
 {
     type Out = TO;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         let value = self.expr.codegen(ctx);
         let to_ty = TO::scalar_type();
         if FROM::SIGNED {
@@ -498,7 +527,7 @@ pub struct Lt<L, R> {
     right: R,
 }
 
-unsafe impl<L, R, T> Staged for Lt<L, R>
+impl<L, R, T> Staged for Lt<L, R>
 where
     L: Staged<Out = T>,
     R: Staged<Out = T>,
@@ -506,10 +535,10 @@ where
 {
     type Out = bool;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         let lv = self.left.codegen(ctx);
         let rv = self.right.codegen(ctx);
-        T::codegen_lt(lv, rv, ctx)
+        Value::from_raw(T::codegen_lt(Value::into_raw(lv), Value::into_raw(rv), ctx))
     }
 }
 
@@ -520,7 +549,7 @@ pub struct Gt<L, R> {
     right: R,
 }
 
-unsafe impl<L, R, T> Staged for Gt<L, R>
+impl<L, R, T> Staged for Gt<L, R>
 where
     L: Staged<Out = T>,
     R: Staged<Out = T>,
@@ -528,10 +557,10 @@ where
 {
     type Out = bool;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         let lv = self.left.codegen(ctx);
         let rv = self.right.codegen(ctx);
-        T::codegen_gt(lv, rv, ctx)
+        Value::from_raw(T::codegen_gt(Value::into_raw(lv), Value::into_raw(rv), ctx))
     }
 }
 
@@ -542,7 +571,7 @@ pub struct Eq<L, R> {
     right: R,
 }
 
-unsafe impl<L, R, T> Staged for Eq<L, R>
+impl<L, R, T> Staged for Eq<L, R>
 where
     L: Staged<Out = T>,
     R: Staged<Out = T>,
@@ -550,10 +579,10 @@ where
 {
     type Out = bool;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         let lv = self.left.codegen(ctx);
         let rv = self.right.codegen(ctx);
-        T::codegen_eq(lv, rv, ctx)
+        Value::from_raw(T::codegen_eq(Value::into_raw(lv), Value::into_raw(rv), ctx))
     }
 }
 
@@ -567,7 +596,7 @@ pub struct Ne<L, R> {
     right: R,
 }
 
-unsafe impl<L, R, T> Staged for Ne<L, R>
+impl<L, R, T> Staged for Ne<L, R>
 where
     L: Staged<Out = T>,
     R: Staged<Out = T>,
@@ -575,10 +604,10 @@ where
 {
     type Out = bool;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         let lv = self.left.codegen(ctx);
         let rv = self.right.codegen(ctx);
-        T::codegen_ne(lv, rv, ctx)
+        Value::from_raw(T::codegen_ne(Value::into_raw(lv), Value::into_raw(rv), ctx))
     }
 }
 
@@ -589,7 +618,7 @@ pub struct Le<L, R> {
     right: R,
 }
 
-unsafe impl<L, R, T> Staged for Le<L, R>
+impl<L, R, T> Staged for Le<L, R>
 where
     L: Staged<Out = T>,
     R: Staged<Out = T>,
@@ -597,10 +626,10 @@ where
 {
     type Out = bool;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         let lv = self.left.codegen(ctx);
         let rv = self.right.codegen(ctx);
-        T::codegen_le(lv, rv, ctx)
+        Value::from_raw(T::codegen_le(Value::into_raw(lv), Value::into_raw(rv), ctx))
     }
 }
 
@@ -611,7 +640,7 @@ pub struct Ge<L, R> {
     right: R,
 }
 
-unsafe impl<L, R, T> Staged for Ge<L, R>
+impl<L, R, T> Staged for Ge<L, R>
 where
     L: Staged<Out = T>,
     R: Staged<Out = T>,
@@ -619,10 +648,10 @@ where
 {
     type Out = bool;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         let lv = self.left.codegen(ctx);
         let rv = self.right.codegen(ctx);
-        T::codegen_ge(lv, rv, ctx)
+        Value::from_raw(T::codegen_ge(Value::into_raw(lv), Value::into_raw(rv), ctx))
     }
 }
 
@@ -796,7 +825,7 @@ pub struct Bitcast<E, TO> {
     _to: PhantomData<TO>,
 }
 
-unsafe impl<E, FROM, TO> Staged for Bitcast<E, TO>
+impl<E, FROM, TO> Staged for Bitcast<E, TO>
 where
     E: Staged<Out = FROM>,
     FROM: StagedType,
@@ -804,7 +833,7 @@ where
 {
     type Out = TO;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         assert_eq!(
             FROM::size_of(),
             TO::size_of(),
@@ -812,7 +841,8 @@ where
         );
         let value = self.expr.codegen(ctx);
         if FROM::scalar_type() == TO::scalar_type() {
-            value
+            // A bitcast between same-sized types of one scalar type: the same bits.
+            value.retype()
         } else {
             Value::scalar(ctx.bitcast(TO::scalar_type(), value.leaf()))
         }
@@ -849,7 +879,7 @@ impl<E: Clone, TO> Clone for FloatPromote<E, TO> {
 
 impl<E: Copy, TO> Copy for FloatPromote<E, TO> {}
 
-unsafe impl<E, FROM, TO> Staged for FloatPromote<E, TO>
+impl<E, FROM, TO> Staged for FloatPromote<E, TO>
 where
     E: Staged<Out = FROM>,
     FROM: FloatNum,
@@ -857,7 +887,7 @@ where
 {
     type Out = TO;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         let value = self.expr.codegen(ctx);
         Value::scalar(ctx.fpromote(TO::scalar_type(), value.leaf()))
     }
@@ -988,7 +1018,7 @@ pub struct Select<C, T, F> {
     if_false: F,
 }
 
-unsafe impl<C, T, F, Out> Staged for Select<C, T, F>
+impl<C, T, F, Out> Staged for Select<C, T, F>
 where
     C: Staged<Out = bool>,
     T: Staged<Out = Out>,
@@ -997,12 +1027,12 @@ where
 {
     type Out = Out;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         let cond = self.condition.codegen(ctx).leaf();
         let true_val = self.if_true.codegen(ctx);
         let false_val = self.if_false.codegen(ctx);
-        match (true_val, false_val) {
-            (Value::Scalar(a), Value::Scalar(b)) => Value::scalar(ctx.select(cond, a, b)),
+        match (true_val.into_raw(), false_val.into_raw()) {
+            (RawValue::Scalar(a), RawValue::Scalar(b)) => Value::scalar(ctx.select(cond, a, b)),
             (a, b) => {
                 let leaves: Vec<_> = a
                     .all_leaves()

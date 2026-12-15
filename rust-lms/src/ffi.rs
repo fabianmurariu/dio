@@ -26,7 +26,9 @@ use std::{marker::PhantomData, slice};
 use crate::{
     refer::{SMutPtr, SPtr, SRef, SRefMut},
     slice::Slice,
-    staged::{CompilationContext, FuncRefId, IntoStaged, Staged, Value, ValueId, Var, VarUse},
+    staged::{
+        CompilationContext, FuncRefId, IntoStaged, RawValue, Staged, Value, ValueId, Var, VarUse,
+    },
     types::{CopyType, RuntimeParam, RuntimeResult, ScalarType, Shape, StagedType},
 };
 use rust_lms_derive::StagedType;
@@ -392,7 +394,7 @@ impl<P: Clone, L: Clone, R> Clone for SliceFromRawParts<P, L, R> {
 
 impl<P: Copy, L: Copy, R> Copy for SliceFromRawParts<P, L, R> {}
 
-unsafe impl<P, L, R> Staged for SliceFromRawParts<P, L, R>
+impl<P, L, R> Staged for SliceFromRawParts<P, L, R>
 where
     R: crate::slice::RawSliceType,
     P: Staged<Out = R::DataPtr>,
@@ -400,7 +402,7 @@ where
 {
     type Out = R;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         // A slice built from raw parts is a fat value directly — no stack slot.
         let ptr = self.ptr.codegen(ctx);
         let len = self.len.codegen(ctx);
@@ -476,10 +478,10 @@ pub struct StackBytes {
     bytes: Vec<u8>,
 }
 
-unsafe impl Staged for StackBytes {
+impl Staged for StackBytes {
     type Out = SPtr<u8>;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         let n = self.bytes.len();
         // Round the slot up to a whole number of 8-byte words (min one word, so a
         // zero-length literal still has a valid, non-empty slot to address).
@@ -526,10 +528,10 @@ pub struct StackArray<T> {
     _t: PhantomData<fn() -> T>,
 }
 
-unsafe impl<T: StagedType> Staged for StackArray<T> {
+impl<T: StagedType> Staged for StackArray<T> {
     type Out = SMutPtr<T>;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         // Host memory, so the Rust layout of the runtime value: for an `Opaque<T>` that
         // is `T`'s, not a pointer's.
         let size = (std::mem::size_of::<T::RuntimeValue>() * self.len).max(1);
@@ -693,15 +695,16 @@ pub struct ExternArgCast<A, T> {
     _expected: PhantomData<T>,
 }
 
-unsafe impl<A, T> Staged for ExternArgCast<A, T>
+impl<A, T> Staged for ExternArgCast<A, T>
 where
     A: Staged,
     T: StagedType,
 {
     type Out = T;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
-        self.arg.codegen(ctx)
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
+        // The conversion that built this cast established the two markers' common ABI.
+        self.arg.codegen(ctx).retype()
     }
 }
 
@@ -814,15 +817,15 @@ pub struct CallExtern0<S: ExternFn> {
     func: ExternRef<S>,
 }
 
-unsafe impl<S> Staged for CallExtern0<S>
+impl<S> Staged for CallExtern0<S>
 where
     S: ExternFn<Args = ()>,
 {
     type Out = S::Ret;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         let func_ref = ctx.declare_extern_func(self.func.extern_id);
-        emit_extern_call::<S::Ret>(ctx, func_ref, Vec::new())
+        Value::from_raw(emit_extern_call::<S::Ret>(ctx, func_ref, Vec::new()))
     }
 }
 
@@ -847,7 +850,7 @@ pub struct CallExtern1<S: ExternFn, A> {
     arg: A,
 }
 
-unsafe impl<S, A, AType> Staged for CallExtern1<S, A>
+impl<S, A, AType> Staged for CallExtern1<S, A>
 where
     S: ExternFn<Args = (AType,)>,
     A: Staged,
@@ -856,13 +859,13 @@ where
 {
     type Out = S::Ret;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         let func_ref = ctx.declare_extern_func(self.func.extern_id);
 
         let mut args = Vec::new();
-        push_extern_arg::<_, AType>(ctx, &mut args, &self.arg);
+        push_extern_arg::<_, AType>(ctx, &mut args, self.arg);
 
-        emit_extern_call::<S::Ret>(ctx, func_ref, args)
+        Value::from_raw(emit_extern_call::<S::Ret>(ctx, func_ref, args))
     }
 }
 
@@ -983,7 +986,7 @@ pub struct CallExtern2<S: ExternFn, A, B> {
     arg1: B,
 }
 
-unsafe impl<S, A, B, AType, BType> Staged for CallExtern2<S, A, B>
+impl<S, A, B, AType, BType> Staged for CallExtern2<S, A, B>
 where
     S: ExternFn<Args = (AType, BType)>,
     A: Staged,
@@ -995,14 +998,14 @@ where
 {
     type Out = S::Ret;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         let func_ref = ctx.declare_extern_func(self.func.extern_id);
 
         let mut args = Vec::new();
-        push_extern_arg::<_, AType>(ctx, &mut args, &self.arg0);
-        push_extern_arg::<_, BType>(ctx, &mut args, &self.arg1);
+        push_extern_arg::<_, AType>(ctx, &mut args, self.arg0);
+        push_extern_arg::<_, BType>(ctx, &mut args, self.arg1);
 
-        emit_extern_call::<S::Ret>(ctx, func_ref, args)
+        Value::from_raw(emit_extern_call::<S::Ret>(ctx, func_ref, args))
     }
 }
 
@@ -1071,7 +1074,7 @@ where
 }
 
 /// Append a pointer to `arg`'s canonical ABI storage to `args`.
-fn push_extern_arg<A, AType>(ctx: &mut CompilationContext, args: &mut Vec<ValueId>, arg: &A)
+fn push_extern_arg<A, AType>(ctx: &mut CompilationContext, args: &mut Vec<ValueId>, arg: A)
 where
     A: Staged,
     A::Out: UncheckedExternArg<AType>,
@@ -1080,7 +1083,7 @@ where
     let arg_value = arg.codegen(ctx);
     // Materialize to the arg's ABI leaf: a scalar passes through; a fat (slice) value becomes
     // a pointer to a `{ptr,len}` stack slot — exactly the storage a slice extern arg expects.
-    let arg_leaf = ctx.materialize_value::<AType>(arg_value);
+    let arg_leaf = ctx.materialize_value::<AType>(Value::into_raw(arg_value));
     push_extern_value::<AType>(ctx, args, arg_leaf);
 }
 
@@ -1109,7 +1112,7 @@ pub(crate) fn emit_extern_call<Ret: StagedType>(
     ctx: &mut CompilationContext,
     func_ref: FuncRefId,
     mut args: Vec<ValueId>,
-) -> Value {
+) -> RawValue {
     let stack_slot = ctx.alloc_stack_slot(
         (Ret::size_of() as u32).max(1),
         Ret::align_of().trailing_zeros() as u8,
@@ -1129,7 +1132,7 @@ pub struct CallExtern3<S: ExternFn, A, B, C> {
     arg2: C,
 }
 
-unsafe impl<S, A, B, C, AType, BType, CType> Staged for CallExtern3<S, A, B, C>
+impl<S, A, B, C, AType, BType, CType> Staged for CallExtern3<S, A, B, C>
 where
     S: ExternFn<Args = (AType, BType, CType)>,
     A: Staged,
@@ -1144,15 +1147,15 @@ where
 {
     type Out = S::Ret;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         let func_ref = ctx.declare_extern_func(self.func.extern_id);
 
         let mut args = Vec::new();
-        push_extern_arg::<_, AType>(ctx, &mut args, &self.arg0);
-        push_extern_arg::<_, BType>(ctx, &mut args, &self.arg1);
-        push_extern_arg::<_, CType>(ctx, &mut args, &self.arg2);
+        push_extern_arg::<_, AType>(ctx, &mut args, self.arg0);
+        push_extern_arg::<_, BType>(ctx, &mut args, self.arg1);
+        push_extern_arg::<_, CType>(ctx, &mut args, self.arg2);
 
-        emit_extern_call::<S::Ret>(ctx, func_ref, args)
+        Value::from_raw(emit_extern_call::<S::Ret>(ctx, func_ref, args))
     }
 }
 
@@ -1223,7 +1226,7 @@ pub struct CallExtern4<S: ExternFn, A, B, C, D> {
     arg3: D,
 }
 
-unsafe impl<S, A, B, C, D, AType, BType, CType, DType> Staged for CallExtern4<S, A, B, C, D>
+impl<S, A, B, C, D, AType, BType, CType, DType> Staged for CallExtern4<S, A, B, C, D>
 where
     S: ExternFn<Args = (AType, BType, CType, DType)>,
     A: Staged,
@@ -1241,16 +1244,16 @@ where
 {
     type Out = S::Ret;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         let func_ref = ctx.declare_extern_func(self.func.extern_id);
 
         let mut args = Vec::new();
-        push_extern_arg::<_, AType>(ctx, &mut args, &self.arg0);
-        push_extern_arg::<_, BType>(ctx, &mut args, &self.arg1);
-        push_extern_arg::<_, CType>(ctx, &mut args, &self.arg2);
-        push_extern_arg::<_, DType>(ctx, &mut args, &self.arg3);
+        push_extern_arg::<_, AType>(ctx, &mut args, self.arg0);
+        push_extern_arg::<_, BType>(ctx, &mut args, self.arg1);
+        push_extern_arg::<_, CType>(ctx, &mut args, self.arg2);
+        push_extern_arg::<_, DType>(ctx, &mut args, self.arg3);
 
-        emit_extern_call::<S::Ret>(ctx, func_ref, args)
+        Value::from_raw(emit_extern_call::<S::Ret>(ctx, func_ref, args))
     }
 }
 

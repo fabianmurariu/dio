@@ -138,11 +138,11 @@ fn test_multiple_types_f64() {
 #[test]
 fn test_boxing() {
     let c = Const::<i64>::new(42);
-    let _boxed: Box<dyn Staged<Out = i64>> = c.boxed();
+    let _boxed: Box<dyn DynStaged<i64>> = c.boxed();
 
     // Can box operations too
     let expr = add(c, Const::new(5));
-    let _boxed_expr: Box<dyn Staged<Out = i64>> = expr.boxed();
+    let _boxed_expr: Box<dyn DynStaged<i64>> = expr.boxed();
 }
 
 #[test]
@@ -160,78 +160,6 @@ fn test_function_reuse() {
 
         let compiled = compiler.compile(expr).expect("compilation failed");
         assert_eq!(compiled.run(), 14);
-    });
-}
-
-#[derive(Clone, Copy)]
-struct MismatchedBackendAdd;
-
-unsafe impl Staged for MismatchedBackendAdd {
-    type Out = i64;
-
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
-        let integer = ctx.iconst(ScalarType::I64, 1);
-        let float = ctx.f64const(2.0);
-        Value::Scalar(ctx.iadd(integer, float))
-    }
-}
-
-#[test]
-fn neutral_ir_rejects_mismatched_operation_leaves() {
-    for_each_backend(|compiler| {
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = compiler.compile(MismatchedBackendAdd);
-        }));
-        assert!(result.is_err(), "ill-typed iadd reached the backend");
-    });
-}
-
-#[derive(Clone, Copy)]
-struct IntegerUsedAsPointer;
-
-unsafe impl Staged for IntegerUsedAsPointer {
-    type Out = i64;
-
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
-        let integer = ctx.iconst(ScalarType::I64, 0);
-        Value::Scalar(ctx.load(ScalarType::I64, integer, 0))
-    }
-}
-
-#[test]
-fn neutral_ir_rejects_integer_used_as_pointer() {
-    for_each_backend(|compiler| {
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = compiler.compile(IntegerUsedAsPointer);
-        }));
-        assert!(
-            result.is_err(),
-            "integer leaf reached a pointer-only operation"
-        );
-    });
-}
-
-#[derive(Clone, Copy)]
-struct WrongDeclaredResult;
-
-unsafe impl Staged for WrongDeclaredResult {
-    type Out = i64;
-
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
-        Value::Scalar(ctx.f64const(1.0))
-    }
-}
-
-#[test]
-fn neutral_ir_rejects_leaf_that_disagrees_with_staged_output() {
-    for_each_backend(|compiler| {
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = compiler.compile(WrongDeclaredResult);
-        }));
-        assert!(
-            result.is_err(),
-            "ill-typed Staged result reached native code"
-        );
     });
 }
 

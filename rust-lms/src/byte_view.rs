@@ -37,7 +37,7 @@ use crate::{
     refer::{
         SPtr, const_ptr, ptr_as_const, ptr_cast, ptr_offset, ptr_offset_mut, read_unaligned, store,
     },
-    staged::{CompilationContext, Const, IntoStaged, Staged, Value, Var},
+    staged::{CompilationContext, Const, IntoStaged, RawValue, Staged, Value, Var},
     r#struct::{Field, load_field_unchecked},
     types::{
         ConstantType, CopyType, Leaves, RuntimeParam, RuntimeResult, ScalarType, Shape, StagedType,
@@ -274,15 +274,15 @@ unsafe impl<K: ByteKind> RuntimeResult for ByteView<K> {
 // SAFETY: the view and the table's address, as `RawByteView` lays them out. A long
 // value's table outlives the kernel: `RawByteView::new`'s contract.
 unsafe impl<K: ByteKind> ConstantType for ByteView<K> {
-    fn codegen_constant(value: &RawByteView, ctx: &mut CompilationContext<'_>) -> Value {
+    fn codegen_constant(value: &RawByteView, ctx: &mut CompilationContext<'_>) -> RawValue {
         let view = u128::codegen_constant(&value.view, ctx);
         let buffers = const_ptr::<ByteBuffer>(value.buffers).codegen(ctx);
-        view_value(ctx, view, buffers)
+        view_value(ctx, view, Value::into_raw(buffers))
     }
 }
 
 /// A `ByteView` from its two fields' values.
-fn view_value(ctx: &mut CompilationContext, view: Value, buffers: Value) -> Value {
+fn view_value(ctx: &mut CompilationContext, view: RawValue, buffers: RawValue) -> RawValue {
     ctx.struct_value::<RawByteView>(&[
         (
             Shape::of::<u128>(),
@@ -305,7 +305,7 @@ pub struct MakeByteView<V, B, K> {
     _k: PhantomData<fn() -> K>,
 }
 
-unsafe impl<V, B, K> Staged for MakeByteView<V, B, K>
+impl<V, B, K> Staged for MakeByteView<V, B, K>
 where
     V: Staged<Out = u128>,
     B: Staged<Out = SPtr<ByteBuffer>>,
@@ -313,10 +313,14 @@ where
 {
     type Out = ByteView<K>;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         let view = self.view.codegen(ctx);
         let buffers = self.buffers.codegen(ctx);
-        view_value(ctx, view, buffers)
+        Value::from_raw(view_value(
+            ctx,
+            Value::into_raw(view),
+            Value::into_raw(buffers),
+        ))
     }
 }
 

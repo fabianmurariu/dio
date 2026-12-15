@@ -7,6 +7,7 @@
 
 use std::{
     collections::HashMap,
+    marker::PhantomData,
     ops::{Deref, DerefMut},
 };
 
@@ -45,7 +46,7 @@ pub struct ValueId {
 /// Backends still speak only in leaves — a `Value` is composed/destructured entirely in the
 /// neutral layer.
 #[derive(Clone, Copy, Debug)]
-pub enum Value {
+pub enum RawValue {
     Scalar(ValueId),
     Leaves(Inline<ValueId>),
 }
@@ -73,15 +74,15 @@ impl<T: Copy> Inline<T> {
     }
 }
 
-impl Value {
+impl RawValue {
     /// Wrap a single backend leaf as a scalar value.
     pub(crate) fn scalar(leaf: ValueId) -> Self {
-        Value::Scalar(leaf)
+        RawValue::Scalar(leaf)
     }
 
     /// A value held in several leaves.
     pub(crate) fn leaves(leaves: &[ValueId]) -> Self {
-        Value::Leaves(Inline::new(leaves, ValueId::PLACEHOLDER))
+        RawValue::Leaves(Inline::new(leaves, ValueId::PLACEHOLDER))
     }
 
     /// A slice's value: data pointer + length, each a backend leaf.
@@ -95,8 +96,8 @@ impl Value {
     /// report a neutral-IR shape violation at the first scalar-only boundary.
     pub(crate) fn leaf(self) -> ValueId {
         match self {
-            Value::Scalar(v) => v,
-            Value::Leaves(_) => panic!("expected a scalar value, found a value held in leaves"),
+            RawValue::Scalar(v) => v,
+            RawValue::Leaves(_) => panic!("expected a scalar value, found a value held in leaves"),
         }
     }
 
@@ -117,15 +118,79 @@ impl Value {
     /// Every backend leaf of the value: one for a scalar.
     pub(crate) fn all_leaves(&self) -> &[ValueId] {
         match self {
-            Value::Scalar(leaf) => std::slice::from_ref(leaf),
-            Value::Leaves(leaves) => leaves.as_slice(),
+            RawValue::Scalar(leaf) => std::slice::from_ref(leaf),
+            RawValue::Leaves(leaves) => leaves.as_slice(),
         }
     }
 }
 
-impl From<ValueId> for Value {
+impl From<ValueId> for RawValue {
     fn from(leaf: ValueId) -> Self {
-        Value::Scalar(leaf)
+        RawValue::Scalar(leaf)
+    }
+}
+
+/// A staged value of type `T`: what [`Staged::codegen`] returns.
+///
+/// Only rust-lms builds one from backend leaves, so a `Value<T>` is always a well-formed
+/// `T`. Neither `Copy` nor `Clone`: one codegen gives one value, used once, so a unique
+/// capability such as an `SRefMut` cannot be duplicated through it.
+#[must_use]
+pub struct Value<T> {
+    raw: RawValue,
+    _t: PhantomData<fn() -> T>,
+}
+
+impl<T> std::fmt::Debug for Value<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.raw.fmt(f)
+    }
+}
+
+impl<T> Value<T> {
+    /// Type an untyped value. Crate-internal: the caller knows `raw` is a `T`.
+    pub(crate) fn from_raw(raw: RawValue) -> Self {
+        Value {
+            raw,
+            _t: PhantomData,
+        }
+    }
+
+    /// The untyped value, for the crate's plumbing (variables, calls, the ABI).
+    pub(crate) fn into_raw(self) -> RawValue {
+        self.raw
+    }
+
+    /// A `T` held in one backend leaf.
+    pub(crate) fn scalar(leaf: ValueId) -> Self {
+        Self::from_raw(RawValue::scalar(leaf))
+    }
+
+    /// A `T` held in several leaves.
+    pub(crate) fn leaves(leaves: &[ValueId]) -> Self {
+        Self::from_raw(RawValue::leaves(leaves))
+    }
+
+    /// A slice `T`: data pointer + length.
+    pub(crate) fn fat(ptr: ValueId, len: ValueId) -> Self {
+        Self::from_raw(RawValue::fat(ptr, len))
+    }
+
+    /// The backend leaf of a scalar value (see [`RawValue::leaf`]). Reading a leaf id
+    /// does not duplicate the value, so this borrows it.
+    pub(crate) fn leaf(&self) -> ValueId {
+        self.raw.leaf()
+    }
+
+    /// The `(data ptr, len)` leaves of a slice value (see [`RawValue::parts`]).
+    pub(crate) fn parts(&self) -> (ValueId, ValueId) {
+        self.raw.parts()
+    }
+
+    /// The same value at another staged type with an identical representation.
+    /// Crate-internal: the caller argues the two types share a representation.
+    pub(crate) fn retype<U>(self) -> Value<U> {
+        Value::from_raw(self.raw)
     }
 }
 
@@ -1028,21 +1093,21 @@ impl<'c> CompilationContext<'c> {
 
     /// Resolve the data pointer (`*T`) of a slice operand.
     ///
-    /// A slice's Staged value is [`Value::Leaves`] — the `(data ptr, len)` pair as two SSA
+    /// A slice's Staged value is [`RawValue::Leaves`] — the `(data ptr, len)` pair as two SSA
     /// leaves. These helpers ([`Self::slice_data_ptr`] / [`Self::slice_len`] /
     /// [`Self::slice_parts`]) are the single place slice ops go through; each just picks a
     /// leaf, so there is no side-channel and no per-op memory access.
-    pub(crate) fn slice_data_ptr(&mut self, slice: &impl Staged) -> ValueId {
+    pub(crate) fn slice_data_ptr(&mut self, slice: impl Staged) -> ValueId {
         slice.codegen(self).parts().0
     }
 
     /// Resolve the length (`usize`) of a slice operand — the second half of its fat value.
-    pub(crate) fn slice_len(&mut self, slice: &impl Staged) -> ValueId {
+    pub(crate) fn slice_len(&mut self, slice: impl Staged) -> ValueId {
         slice.codegen(self).parts().1
     }
 
     /// Resolve both parts of a slice, evaluating the slice expression only once.
-    pub(crate) fn slice_parts(&mut self, slice: &impl Staged) -> (ValueId, ValueId) {
+    pub(crate) fn slice_parts(&mut self, slice: impl Staged) -> (ValueId, ValueId) {
         slice.codegen(self).parts()
     }
 
@@ -1054,12 +1119,12 @@ impl<'c> CompilationContext<'c> {
     }
 
     /// Jump to `target`, passing every SSA leaf in `value` as a block argument.
-    pub(crate) fn jump_value(&mut self, target: BlockHandle, value: Value) {
+    pub(crate) fn jump_value(&mut self, target: BlockHandle, value: RawValue) {
         self.jump(target, value.all_leaves());
     }
 
     /// Reconstruct a staged value from the parameters of a merge block.
-    pub(crate) fn block_value<T: StagedType>(&mut self, block: BlockHandle) -> Value {
+    pub(crate) fn block_value<T: StagedType>(&mut self, block: BlockHandle) -> RawValue {
         let shape = Shape::of::<T>();
         let leaves: Vec<ValueId> = leaf_types(shape)
             .into_iter()
@@ -1072,21 +1137,21 @@ impl<'c> CompilationContext<'c> {
     /// Resolve a variable to its shape-aware neutral [`Value`]. The stored shape is checked
     /// against `T`, so a type whose [`Shape`] disagrees with its codegen fails at the
     /// variable boundary instead of reaching an unrelated scalar operation.
-    pub(crate) fn resolve_var<T: StagedType>(&mut self, id: usize) -> Value {
+    pub(crate) fn resolve_var<T: StagedType>(&mut self, id: usize) -> RawValue {
         let binding = *self
             .variables
             .get(&id)
             .unwrap_or_else(|| panic!("staged variable {id} is not defined"));
         let held_in_leaves = matches!(Shape::of::<T>(), Shape::Leaves(_));
         match binding {
-            VarValue::Scalar(var) if !held_in_leaves => Value::scalar(self.use_var(var)),
+            VarValue::Scalar(var) if !held_in_leaves => RawValue::scalar(self.use_var(var)),
             VarValue::Leaves(vars) if held_in_leaves => {
                 let leaves: Vec<ValueId> = vars
                     .as_slice()
                     .iter()
                     .map(|&var| self.use_var(var))
                     .collect();
-                Value::leaves(&leaves)
+                RawValue::leaves(&leaves)
             }
             _ => panic!(
                 "staged variable {id} does not hold a {} value",
@@ -1100,7 +1165,7 @@ impl<'c> CompilationContext<'c> {
     pub(crate) fn assign_var_layout(
         &mut self,
         id: usize,
-        value: Value,
+        value: RawValue,
         shape: Shape,
         name: &'static str,
         reuse: bool,
@@ -1116,11 +1181,11 @@ impl<'c> CompilationContext<'c> {
             leaves.len()
         );
         let binding = match (existing, value) {
-            (Some(binding @ VarValue::Scalar(_)), Value::Scalar(_))
-            | (Some(binding @ VarValue::Leaves(_)), Value::Leaves(_)) => binding,
+            (Some(binding @ VarValue::Scalar(_)), RawValue::Scalar(_))
+            | (Some(binding @ VarValue::Leaves(_)), RawValue::Leaves(_)) => binding,
             (Some(_), _) => panic!("staged variable {id} changed shape"),
-            (None, Value::Scalar(_)) => VarValue::Scalar(self.declare_var(types[0])),
-            (None, Value::Leaves(_)) => {
+            (None, RawValue::Scalar(_)) => VarValue::Scalar(self.declare_var(types[0])),
+            (None, RawValue::Leaves(_)) => {
                 let vars: Vec<VarHandle> = types.iter().map(|&ty| self.declare_var(ty)).collect();
                 VarValue::leaves(&vars)
             }
@@ -1135,7 +1200,7 @@ impl<'c> CompilationContext<'c> {
         self.variables.insert(id, binding);
     }
 
-    pub(crate) fn assign_var<T: StagedType>(&mut self, id: usize, value: Value, reuse: bool) {
+    pub(crate) fn assign_var<T: StagedType>(&mut self, id: usize, value: RawValue, reuse: bool) {
         self.assign_var_layout(
             id,
             value,
@@ -1148,7 +1213,7 @@ impl<'c> CompilationContext<'c> {
     /// Load a call's result of `shape` from the slot the callee wrote it to: always a
     /// plain load, even inside [`Ctx::invariant`](crate::ctx::Ctx::invariant), since the
     /// call writes the slot and the load must stay after it.
-    pub(crate) fn load_result(&mut self, shape: Shape, base: ValueId) -> Value {
+    pub(crate) fn load_result(&mut self, shape: Shape, base: ValueId) -> RawValue {
         let outer = std::mem::replace(&mut self.load_kind, LoadKind::Plain);
         let result = self.load_shape(shape, base);
         self.load_kind = outer;
@@ -1156,24 +1221,24 @@ impl<'c> CompilationContext<'c> {
     }
 
     /// Load a value of `shape` from its canonical in-memory representation at `base`.
-    pub(crate) fn load_shape(&mut self, shape: Shape, base: ValueId) -> Value {
+    pub(crate) fn load_shape(&mut self, shape: Shape, base: ValueId) -> RawValue {
         expect_type(base, ScalarType::Ptr, "load_value base");
         match shape {
-            Shape::Unit => Value::scalar(self.get_unit_value()),
-            Shape::Scalar(ty) => Value::scalar(self.load(ty, base, 0)),
+            Shape::Unit => RawValue::scalar(self.get_unit_value()),
+            Shape::Scalar(ty) => RawValue::scalar(self.load(ty, base, 0)),
             Shape::Leaves(layout) => {
                 let leaves: Vec<ValueId> = layout
                     .iter()
                     .map(|(ty, offset)| self.load(ty, base, offset as i32))
                     .collect();
-                Value::leaves(&leaves)
+                RawValue::leaves(&leaves)
             }
-            Shape::Memory { .. } => Value::scalar(base),
+            Shape::Memory { .. } => RawValue::scalar(base),
         }
     }
 
     /// Store a value of `shape` in its canonical in-memory representation at `base`.
-    pub(crate) fn store_shape(&mut self, shape: Shape, base: ValueId, value: Value) {
+    pub(crate) fn store_shape(&mut self, shape: Shape, base: ValueId, value: RawValue) {
         expect_type(base, ScalarType::Ptr, "store_value base");
         match shape {
             Shape::Unit => {}
@@ -1197,17 +1262,17 @@ impl<'c> CompilationContext<'c> {
     }
 
     /// Load a slice's `(ptr, len)` from an in-memory descriptor at `base`.
-    pub(crate) fn load_fat(&mut self, base: ValueId) -> Value {
+    pub(crate) fn load_fat(&mut self, base: ValueId) -> RawValue {
         self.load_shape(Shape::Leaves(crate::types::Leaves::fat()), base)
     }
 
     /// Load a staged value from its canonical in-memory representation.
-    pub(crate) fn load_value<T: StagedType>(&mut self, base: ValueId) -> Value {
+    pub(crate) fn load_value<T: StagedType>(&mut self, base: ValueId) -> RawValue {
         self.load_shape(Shape::of::<T>(), base)
     }
 
     /// Store a staged value in its canonical in-memory representation.
-    pub(crate) fn store_value<T: StagedType>(&mut self, base: ValueId, value: Value) {
+    pub(crate) fn store_value<T: StagedType>(&mut self, base: ValueId, value: RawValue) {
         self.store_shape(Shape::of::<T>(), base, value)
     }
 
@@ -1220,10 +1285,10 @@ impl<'c> CompilationContext<'c> {
         shape: Shape,
         size: usize,
         align: usize,
-        value: Value,
+        value: RawValue,
     ) -> ValueId {
         match (shape, value) {
-            (Shape::Leaves(_), Value::Leaves(_)) => {
+            (Shape::Leaves(_), RawValue::Leaves(_)) => {
                 let slot = self.alloc_stack_slot(size.max(1) as u32, align.trailing_zeros() as u8);
                 let slot_ptr = self.stack_addr(slot, 0);
                 self.store_shape(shape, slot_ptr, value);
@@ -1238,15 +1303,15 @@ impl<'c> CompilationContext<'c> {
     /// stored into.
     pub(crate) fn struct_value<T: StagedType>(
         &mut self,
-        fields: &[(Shape, usize, Value)],
-    ) -> Value {
+        fields: &[(Shape, usize, RawValue)],
+    ) -> RawValue {
         if let Shape::Leaves(_) = Shape::of::<T>() {
             let leaves: Vec<ValueId> = fields
                 .iter()
                 .filter(|(shape, _, _)| *shape != Shape::Unit)
                 .flat_map(|(_, _, value)| value.all_leaves().to_vec())
                 .collect();
-            return Value::leaves(&leaves);
+            return RawValue::leaves(&leaves);
         }
         let slot = self.alloc_stack_slot(
             T::size_of().max(1) as u32,
@@ -1257,10 +1322,10 @@ impl<'c> CompilationContext<'c> {
             let field_ptr = self.ptr_offset_const(slot_ptr, offset as i64);
             self.store_shape(shape, field_ptr, value);
         }
-        Value::scalar(slot_ptr)
+        RawValue::scalar(slot_ptr)
     }
 
-    pub(crate) fn materialize_value<T: StagedType>(&mut self, value: Value) -> ValueId {
+    pub(crate) fn materialize_value<T: StagedType>(&mut self, value: RawValue) -> ValueId {
         self.materialize_shape(Shape::of::<T>(), T::size_of(), T::align_of(), value)
     }
 }
@@ -1277,10 +1342,10 @@ pub(crate) fn leaf_types(shape: Shape) -> Vec<ScalarType> {
 }
 
 /// A value of `shape` from its leaves, as [`leaf_types`] lists them.
-pub(crate) fn value_of(shape: Shape, leaves: &[ValueId]) -> Value {
+pub(crate) fn value_of(shape: Shape, leaves: &[ValueId]) -> RawValue {
     match shape {
-        Shape::Leaves(_) => Value::leaves(leaves),
-        _ => Value::scalar(leaves[0]),
+        Shape::Leaves(_) => RawValue::leaves(leaves),
+        _ => RawValue::scalar(leaves[0]),
     }
 }
 
@@ -1288,42 +1353,78 @@ pub(crate) fn value_of(shape: Shape, leaves: &[ValueId]) -> Value {
 // Core Trait: Staged
 // =============================================================================
 
-/// Anything that represents a staged computation.
+/// Anything that represents a staged computation: it generates the code that produces a
+/// value of type `Self::Out` at run time.
 ///
-/// Types implementing this trait can generate Cranelift IR code that produces
-/// a value of type `Self::Out` at runtime.
+/// A safe trait. Its two obligations are carried by types, not by the implementor:
 ///
-/// # Safety
+/// - **The value is a `Self::Out`.** [`codegen`](Self::codegen) returns a [`Value<Out>`],
+///   which only rust-lms builds from backend code. An implementation outside the crate can
+///   only return a child's value, typed by the child's `Out`; the primitives that load,
+///   store, call or mint a pointer are rust-lms's, each behind its own `unsafe` API.
+/// - **A unique capability is not duplicated.** `codegen` consumes the expression, and a
+///   [`Value`] is neither `Copy` nor `Clone`, so one `SRefMut` expression yields one value.
+///   Sharing an expression to emit it twice does not compile:
 ///
-/// [`Self::codegen`] must return a value whose IR type and runtime encoding
-/// exactly match `Self::Out`. Any emitted memory access, call, or control flow
-/// must uphold the contracts of the staged operands it consumes. An implementation
-/// whose `Out` is not [`CopyType`]
-/// must not offer a safe `Copy` or `Clone` implementation that duplicates the
-/// staged value's ownership capability.
+/// ```compile_fail
+/// use std::rc::Rc;
+/// use rust_lms::prelude::*;
+///
+/// #[derive(Clone)]
+/// struct Dup<S>(Rc<S>);
+///
+/// impl<S: Staged> Staged for Dup<S> {
+///     type Out = S::Out;
+///     fn codegen(self, ctx: &mut CompilationContext) -> Value<S::Out> {
+///         self.0.codegen(ctx) // cannot move out of an `Rc`
+///     }
+/// }
+/// # fn main() {}
+/// ```
+///
+/// Nor can an implementation return a value of another type:
 ///
 /// ```compile_fail
 /// use rust_lms::prelude::*;
 ///
-/// struct UntrustedExpression;
+/// struct Forge<S>(S);
 ///
-/// impl Staged for UntrustedExpression {
-///     type Out = i64;
-///
-///     fn codegen(
-///         &self,
-///         _ctx: &mut CompilationContext<'_>,
-///     ) -> ValueId {
-///         unimplemented!()
+/// impl<S: Staged<Out = i64>> Staged for Forge<S> {
+///     type Out = SRef<i64>;
+///     fn codegen(self, ctx: &mut CompilationContext) -> Value<SRef<i64>> {
+///         self.0.codegen(ctx) // a `Value<i64>`, not a `Value<SRef<i64>>`
 ///     }
 /// }
+/// # fn main() {}
 /// ```
-pub unsafe trait Staged {
+pub trait Staged {
     /// The output type this staged computation produces
     type Out: StagedType;
 
-    /// Generate Cranelift IR code for this computation
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value;
+    /// Generate the code for this computation, consuming it.
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out>;
+}
+
+/// A [`Staged`] expression behind a box: `Box<dyn DynStaged<O>>` is a `Staged<Out = O>`
+/// whose concrete type is erased, for combinators that hold an inner expression of any
+/// type. Every `Staged` is one.
+pub trait DynStaged<O> {
+    #[doc(hidden)]
+    fn codegen_boxed(self: Box<Self>, ctx: &mut CompilationContext) -> Value<O>;
+}
+
+impl<S: Staged> DynStaged<S::Out> for S {
+    fn codegen_boxed(self: Box<Self>, ctx: &mut CompilationContext) -> Value<S::Out> {
+        (*self).codegen(ctx)
+    }
+}
+
+impl<O: StagedType> Staged for Box<dyn DynStaged<O>> {
+    type Out = O;
+
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<O> {
+        self.codegen_boxed(ctx)
+    }
 }
 
 /// A staged expression that carries a Rust borrow.
@@ -1332,15 +1433,7 @@ pub unsafe trait Staged {
 /// `ErasedOut` is the same staged type with every lifetime widened to
 /// `'static`, which is what actually enters the `'static` action queue. The two
 /// must have identical layout — they differ only in phantom lifetimes.
-// A boxed staged value is itself staged, so combinators can hold an erased
-// inner expression.
-unsafe impl<O: StagedType> Staged for Box<dyn Staged<Out = O>> {
-    type Out = O;
-
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
-        (**self).codegen(ctx)
-    }
-}
+///
 
 /// Deliberately **not** a `Staged` supertrait: if the borrow-carrying handle
 /// were itself `Staged`, method resolution would prefer its by-value slice ops
@@ -1352,7 +1445,7 @@ pub trait LifetimeErased {
     /// `Self::Out` with its lifetimes replaced by `'static`. Same layout.
     type ErasedOut: StagedType + 'static;
 
-    fn erase_lifetime(self) -> Box<dyn Staged<Out = Self::ErasedOut>>;
+    fn erase_lifetime(self) -> Box<dyn DynStaged<Self::ErasedOut>>;
 }
 
 // =============================================================================
@@ -1444,19 +1537,19 @@ impl<T: StagedType> Var<T> {
     }
 }
 
-unsafe impl<T: StagedType> Staged for Var<T> {
+impl<T: StagedType> Staged for Var<T> {
     type Out = T;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
-        ctx.resolve_var::<T>(self.id)
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
+        Value::from_raw(ctx.resolve_var::<T>(self.id))
     }
 }
 
-unsafe impl<T: StagedType> Staged for VarUse<T> {
+impl<T: StagedType> Staged for VarUse<T> {
     type Out = T;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
-        ctx.resolve_var::<T>(self.id)
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
+        Value::from_raw(ctx.resolve_var::<T>(self.id))
     }
 }
 
@@ -1494,11 +1587,11 @@ impl<T: ConstantType> Const<T> {
 // Conditionally implement Copy when T and T::RuntimeValue are Copy
 impl<T: ConstantType + Copy> Copy for Const<T> where T::RuntimeValue: Copy {}
 
-unsafe impl<T: ConstantType> Staged for Const<T> {
+impl<T: ConstantType> Staged for Const<T> {
     type Out = T;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
-        T::codegen_constant(&self.value, ctx)
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
+        Value::from_raw(T::codegen_constant(&self.value, ctx))
     }
 }
 
@@ -1585,12 +1678,12 @@ impl From<()> for Const<()> {
 /// Extension trait to enable boxing any Staged value for dynamic dispatch.
 pub trait BoxableStaged: Staged {
     /// Box this staged value for dynamic dispatch
-    fn boxed(&self) -> Box<dyn Staged<Out = Self::Out>>
+    fn boxed(self) -> Box<dyn DynStaged<Self::Out>>
     where
-        Self: Clone + 'static,
+        Self: Sized + 'static,
         Self::Out: 'static,
     {
-        Box::new(self.clone())
+        Box::new(self)
     }
 }
 
@@ -1744,19 +1837,19 @@ pub struct Assign<V, EXPR> {
     expr: EXPR,
 }
 
-unsafe impl<T, EXPR> Staged for Assign<Var<T>, EXPR>
+impl<T, EXPR> Staged for Assign<Var<T>, EXPR>
 where
     T: StagedType,
     EXPR: Staged<Out = T>,
 {
     type Out = ();
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         // Generate the value and bind it to the variable (shape-aware: a value held in
         // leaves updates one variable per leaf). `reuse` keeps a stable variable across
         // repeated assignments (e.g. in a loop).
         let value = self.expr.codegen(ctx);
-        ctx.assign_var::<T>(self.var.id, value, true);
+        ctx.assign_var::<T>(self.var.id, Value::into_raw(value), true);
 
         // Return cached unit value
         Value::scalar(ctx.get_unit_value())
@@ -1787,3 +1880,94 @@ pub fn unit() -> Const<()> {
 // =============================================================================
 // InitVar<T, EXPR> - Variable initialization wrapper
 // =============================================================================
+
+#[cfg(test)]
+mod neutral_ir_tests {
+    //! The neutral layer checks every leaf against the operation using it, so an
+    //! ill-typed value fails while compiling rather than reaching native code. Only the
+    //! crate can build such a value: outside it, a `Value<T>` comes from a child's codegen.
+
+    use super::*;
+    use crate::{
+        compiler::{Compiler, JitBackend},
+        types::ScalarType,
+    };
+
+    #[derive(Clone)]
+    struct MismatchedBackendAdd;
+
+    impl Staged for MismatchedBackendAdd {
+        type Out = i64;
+
+        fn codegen(self, ctx: &mut CompilationContext) -> Value<i64> {
+            let integer = ctx.iconst(ScalarType::I64, 1);
+            let float = ctx.f64const(2.0);
+            Value::scalar(ctx.iadd(integer, float))
+        }
+    }
+
+    #[derive(Clone)]
+    struct IntegerUsedAsPointer;
+
+    impl Staged for IntegerUsedAsPointer {
+        type Out = i64;
+
+        fn codegen(self, ctx: &mut CompilationContext) -> Value<i64> {
+            let integer = ctx.iconst(ScalarType::I64, 0);
+            Value::scalar(ctx.load(ScalarType::I64, integer, 0))
+        }
+    }
+
+    #[derive(Clone)]
+    struct WrongDeclaredResult;
+
+    impl Staged for WrongDeclaredResult {
+        type Out = i64;
+
+        fn codegen(self, ctx: &mut CompilationContext) -> Value<i64> {
+            Value::scalar(ctx.f64const(1.0))
+        }
+    }
+
+    #[allow(unused_mut)] // pushed to only with the llvm feature
+    fn backends() -> Vec<JitBackend> {
+        let mut backends = vec![JitBackend::Cranelift];
+        #[cfg(feature = "llvm")]
+        backends.push(JitBackend::Llvm);
+        backends
+    }
+
+    fn rejected(expr: impl Staged + Clone) -> bool {
+        backends().into_iter().all(|backend| {
+            let expr = expr.clone();
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                let _ = Compiler::new().with_backend(backend).compile(expr);
+            }))
+            .is_err()
+        })
+    }
+
+    #[test]
+    fn mismatched_operation_leaves_are_rejected() {
+        assert!(
+            rejected(MismatchedBackendAdd),
+            "ill-typed iadd reached the backend"
+        );
+    }
+
+    #[test]
+    fn an_integer_used_as_a_pointer_is_rejected() {
+        assert!(
+            rejected(IntegerUsedAsPointer),
+            "integer leaf reached a pointer-only operation"
+        );
+    }
+
+    #[test]
+    fn a_leaf_that_disagrees_with_its_staged_output_is_rejected() {
+        assert!(
+            rejected(WrongDeclaredResult),
+            "ill-typed Staged result reached native code"
+        );
+    }
+}

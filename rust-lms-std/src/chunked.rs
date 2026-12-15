@@ -377,7 +377,7 @@ where
 // =============================================================================
 
 type StartPtr<T> = SMutPtr<Opaque<ChunkStart<Rt<T>>>>;
-type InitCall<T> = Box<dyn FnOnce(Var<StartPtr<T>>) -> Box<dyn Staged<Out = ()>>>;
+type InitCall<T> = Box<dyn FnOnce(Var<StartPtr<T>>) -> Box<dyn DynStaged<()>>>;
 
 /// A [`StagedIterator`] over a chunked external iterator. Built by
 /// [`ChunkedIterFns::iter1`]/[`iter2`](ChunkedIterFns::iter2).

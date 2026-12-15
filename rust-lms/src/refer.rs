@@ -190,16 +190,16 @@ pub struct LoadRef<P> {
     ptr: P,
 }
 
-unsafe impl<P, T> Staged for LoadRef<P>
+impl<P, T> Staged for LoadRef<P>
 where
     P: Staged<Out = SRef<T>>,
     T: StagedType,
 {
     type Out = T;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         let ptr_val = self.ptr.codegen(ctx);
-        ctx.load_value::<T>(ptr_val.leaf())
+        Value::from_raw(ctx.load_value::<T>(ptr_val.leaf()))
     }
 }
 
@@ -227,16 +227,16 @@ pub struct LoadPtr<P> {
     ptr: P,
 }
 
-unsafe impl<P, T> Staged for LoadPtr<P>
+impl<P, T> Staged for LoadPtr<P>
 where
     P: Staged<Out = SPtr<T>>,
     T: StagedType,
 {
     type Out = T;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         let ptr_val = self.ptr.codegen(ctx);
-        ctx.load_value::<T>(ptr_val.leaf())
+        Value::from_raw(ctx.load_value::<T>(ptr_val.leaf()))
     }
 }
 
@@ -279,14 +279,14 @@ impl<P: Clone, T> Clone for ReadUnaligned<P, T> {
 
 impl<P: Copy, T> Copy for ReadUnaligned<P, T> {}
 
-unsafe impl<P, T> Staged for ReadUnaligned<P, T>
+impl<P, T> Staged for ReadUnaligned<P, T>
 where
     P: Staged<Out = SPtr<u8>>,
     T: Int,
 {
     type Out = T;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         let ptr = self.ptr.codegen(ctx);
         Value::scalar(ctx.load_unaligned(T::scalar_type(), ptr.leaf(), 0))
     }
@@ -316,7 +316,7 @@ pub struct WriteUnaligned<P, V, T> {
     _t: PhantomData<fn() -> T>,
 }
 
-unsafe impl<P, V, T> Staged for WriteUnaligned<P, V, T>
+impl<P, V, T> Staged for WriteUnaligned<P, V, T>
 where
     P: Staged<Out = SMutPtr<u8>>,
     V: Staged<Out = T>,
@@ -324,7 +324,7 @@ where
 {
     type Out = ();
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         let ptr = self.ptr.codegen(ctx);
         let val = self.val.codegen(ctx);
         ctx.store_unaligned(val.leaf(), ptr.leaf(), 0);
@@ -400,16 +400,16 @@ pub struct LoadMutRef<P> {
     ptr: P,
 }
 
-unsafe impl<P, T> Staged for LoadMutRef<P>
+impl<P, T> Staged for LoadMutRef<P>
 where
     P: Staged<Out = SRefMut<T>>,
     T: StagedType,
 {
     type Out = T;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         let ptr_val = self.ptr.codegen(ctx);
-        ctx.load_value::<T>(ptr_val.leaf())
+        Value::from_raw(ctx.load_value::<T>(ptr_val.leaf()))
     }
 }
 
@@ -464,16 +464,16 @@ pub struct LoadMutPtr<P> {
     ptr: P,
 }
 
-unsafe impl<P, T> Staged for LoadMutPtr<P>
+impl<P, T> Staged for LoadMutPtr<P>
 where
     P: Staged<Out = SMutPtr<T>>,
     T: StagedType,
 {
     type Out = T;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         let ptr_val = self.ptr.codegen(ctx);
-        ctx.load_value::<T>(ptr_val.leaf())
+        Value::from_raw(ctx.load_value::<T>(ptr_val.leaf()))
     }
 }
 
@@ -501,7 +501,7 @@ pub struct StoreRef<P, V> {
     val: V,
 }
 
-unsafe impl<P, V, T> Staged for StoreRef<P, V>
+impl<P, V, T> Staged for StoreRef<P, V>
 where
     P: Staged<Out = SRefMut<T>>,
     V: Staged<Out = T>,
@@ -509,11 +509,11 @@ where
 {
     type Out = ();
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         let ptr_val = self.ptr.codegen(ctx);
         let value = self.val.codegen(ctx);
 
-        ctx.store_value::<T>(ptr_val.leaf(), value);
+        ctx.store_value::<T>(ptr_val.leaf(), Value::into_raw(value));
 
         Value::scalar(ctx.get_unit_value())
     }
@@ -538,7 +538,7 @@ pub struct Store<P, V> {
     val: V,
 }
 
-unsafe impl<P, V, T> Staged for Store<P, V>
+impl<P, V, T> Staged for Store<P, V>
 where
     P: Staged<Out = SMutPtr<T>>,
     V: Staged<Out = T>,
@@ -546,10 +546,10 @@ where
 {
     type Out = ();
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         let ptr_val = self.ptr.codegen(ctx);
         let value = self.val.codegen(ctx);
-        ctx.store_value::<T>(ptr_val.leaf(), value);
+        ctx.store_value::<T>(ptr_val.leaf(), Value::into_raw(value));
         Value::scalar(ctx.get_unit_value())
     }
 }
@@ -580,7 +580,7 @@ pub struct PtrOffset<P, I> {
     index: I,
 }
 
-unsafe impl<P, I, T> Staged for PtrOffset<P, I>
+impl<P, I, T> Staged for PtrOffset<P, I>
 where
     P: Staged<Out = SPtr<T>>,
     I: Staged<Out = i64>,
@@ -588,7 +588,7 @@ where
 {
     type Out = SPtr<T>;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         let ptr = self.ptr.codegen(ctx);
         let idx = self.index.codegen(ctx);
 
@@ -623,7 +623,7 @@ pub struct PtrOffsetMut<P, I> {
     index: I,
 }
 
-unsafe impl<P, I, T> Staged for PtrOffsetMut<P, I>
+impl<P, I, T> Staged for PtrOffsetMut<P, I>
 where
     P: Staged<Out = SMutPtr<T>>,
     I: Staged<Out = i64>,
@@ -631,7 +631,7 @@ where
 {
     type Out = SMutPtr<T>;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         let ptr = self.ptr.codegen(ctx);
         let idx = self.index.codegen(ctx);
 
@@ -663,7 +663,7 @@ pub struct ArrayIndex<P, I> {
     index: I,
 }
 
-unsafe impl<P, I, T> Staged for ArrayIndex<P, I>
+impl<P, I, T> Staged for ArrayIndex<P, I>
 where
     P: Staged<Out = SPtr<T>>,
     I: Staged<Out = i64>,
@@ -671,7 +671,7 @@ where
 {
     type Out = T;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         let ptr = self.ptr.codegen(ctx);
         let idx = self.index.codegen(ctx);
 
@@ -724,9 +724,9 @@ impl<S> Clone for ConstPtr<S> {
 }
 impl<S> Copy for ConstPtr<S> {}
 
-unsafe impl<S: StagedType> Staged for ConstPtr<S> {
+impl<S: StagedType> Staged for ConstPtr<S> {
     type Out = S;
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         // A baked host address becomes a staged pointer (Cranelift: the i64 itself;
         // MLIR: inttoptr).
         let addr = ctx.iconst(ScalarType::I64, self.addr as i64);
@@ -806,11 +806,12 @@ impl<P: Clone, S> Clone for PtrCast<P, S> {
 }
 impl<P: Copy, S> Copy for PtrCast<P, S> {}
 
-unsafe impl<P: Staged, S: StagedType> Staged for PtrCast<P, S> {
+impl<P: Staged, S: StagedType> Staged for PtrCast<P, S> {
     type Out = S;
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
-        // A cast is a no-op on the address value; only the static type changes.
-        self.ptr.codegen(ctx)
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
+        // A cast is a no-op on the address value; only the static type changes. Every
+        // constructor fixes `S` to a pointer or reference type of the same leaf.
+        self.ptr.codegen(ctx).retype()
     }
 }
 
@@ -1012,13 +1013,13 @@ impl<P: Clone> Clone for PtrIsNull<P> {
 }
 impl<P: Copy> Copy for PtrIsNull<P> {}
 
-unsafe impl<P> Staged for PtrIsNull<P>
+impl<P> Staged for PtrIsNull<P>
 where
     P: Staged,
     P::Out: RawPointer,
 {
     type Out = bool;
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         let p = self.ptr.codegen(ctx);
         Value::scalar(ctx.icmp_imm(IntCmp::Eq, p.leaf(), 0))
     }
@@ -1040,14 +1041,14 @@ pub struct PtrEq<A, B> {
     b: B,
 }
 
-unsafe impl<A, B> Staged for PtrEq<A, B>
+impl<A, B> Staged for PtrEq<A, B>
 where
     A: Staged,
     A::Out: RawPointer,
     B: Staged<Out = A::Out>,
 {
     type Out = bool;
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         let a = self.a.codegen(ctx);
         let b = self.b.codegen(ctx);
         Value::scalar(ctx.icmp(IntCmp::Eq, a.leaf(), b.leaf()))

@@ -17,7 +17,9 @@
 
 use crate::{
     refer::{SMutPtr, SPtr, SRef, SRefMut, StoreRef, store_ref},
-    staged::{CompilationContext, IntoStaged, Staged, Value, ValueId, Var, VarUse, value_of},
+    staged::{
+        CompilationContext, IntoStaged, RawValue, Staged, Value, ValueId, Var, VarUse, value_of,
+    },
     types::{CopyType, ScalarType, Shape, StagedType},
 };
 use std::marker::PhantomData;
@@ -216,7 +218,7 @@ impl<P: Clone, F> Clone for LoadField<P, F> {
 
 impl<P: Copy, F> Copy for LoadField<P, F> {}
 
-unsafe impl<P, F> Staged for LoadField<P, F>
+impl<P, F> Staged for LoadField<P, F>
 where
     P: Staged,
     P::Out: StagedType,
@@ -225,12 +227,12 @@ where
 {
     type Out = F::Out;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
-        match self.ptr.codegen(ctx) {
-            Value::Leaves(parent) => field_of::<F>(ctx, parent.as_slice()),
-            Value::Scalar(base_ptr) => {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
+        match self.ptr.codegen(ctx).into_raw() {
+            RawValue::Leaves(parent) => Value::from_raw(field_of::<F>(ctx, parent.as_slice())),
+            RawValue::Scalar(base_ptr) => {
                 let field_ptr = ctx.ptr_offset_const(base_ptr, F::OFFSET as i64);
-                ctx.load_value::<F::Out>(field_ptr)
+                Value::from_raw(ctx.load_value::<F::Out>(field_ptr))
             }
         }
     }
@@ -238,13 +240,13 @@ where
 
 /// Field `F` of a by-value struct held in `parent`, its leaves: the leaves inside the
 /// field's bytes.
-fn field_of<F: Field>(ctx: &mut CompilationContext, parent: &[ValueId]) -> Value {
+fn field_of<F: Field>(ctx: &mut CompilationContext, parent: &[ValueId]) -> RawValue {
     let Shape::Leaves(layout) = Shape::of::<F::Parent>() else {
         unreachable!("a struct held in leaves");
     };
     let shape = Shape::of::<F::Out>();
     if shape == Shape::Unit {
-        return Value::scalar(ctx.get_unit_value());
+        return RawValue::scalar(ctx.get_unit_value());
     }
     let field = F::OFFSET as u32..(F::OFFSET + F::Out::size_of()) as u32;
     let leaves: Vec<ValueId> = layout
@@ -306,7 +308,7 @@ impl<S: Clone, F> Clone for FieldAddr<S, F> {
 
 impl<S: Copy, F> Copy for FieldAddr<S, F> {}
 
-unsafe impl<S, F> Staged for FieldAddr<S, F>
+impl<S, F> Staged for FieldAddr<S, F>
 where
     S: Staged,
     S::Out: FieldRefOf<F::Out>,
@@ -314,7 +316,7 @@ where
 {
     type Out = <S::Out as FieldRefOf<F::Out>>::Ref;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         let base_ptr = self.base.codegen(ctx);
         let offset = ctx.iconst(ScalarType::I64, F::OFFSET as i64);
         Value::scalar(ctx.ptr_offset_bytes(base_ptr.leaf(), offset))
@@ -504,7 +506,7 @@ where
 
 impl<P, F> Copy for FieldPath<P, F> where P: Copy {}
 
-unsafe impl<P, F> Staged for FieldPath<P, F>
+impl<P, F> Staged for FieldPath<P, F>
 where
     P: Staged,
     P::Out: StagedType,
@@ -514,11 +516,11 @@ where
     // FieldPath produces a raw pointer (no lifetime)
     type Out = SPtr<F::Out>;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         // A by-value struct held in leaves gets storage here, so its field has an address.
-        let base_ptr = match self.ptr.codegen(ctx) {
-            parent @ Value::Leaves(_) => ctx.materialize_value::<F::Parent>(parent),
-            Value::Scalar(base_ptr) => base_ptr,
+        let base_ptr = match self.ptr.codegen(ctx).into_raw() {
+            parent @ RawValue::Leaves(_) => ctx.materialize_value::<F::Parent>(parent),
+            RawValue::Scalar(base_ptr) => base_ptr,
         };
         let offset = ctx.iconst(ScalarType::I64, F::OFFSET as i64);
         Value::scalar(ctx.ptr_offset_bytes(base_ptr, offset))

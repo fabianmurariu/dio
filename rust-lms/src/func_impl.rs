@@ -6,7 +6,7 @@
 //! - Macro-generated `FunTypeN`, `FunRefN`, `CallN` for N = 0..8
 
 use crate::{
-    staged::{CompilationContext, IntoStaged, Staged, Value, ValueId},
+    staged::{CompilationContext, IntoStaged, RawValue, Staged, Value, ValueId},
     types::{ScalarType, Shape, StagedType},
 };
 use std::marker::PhantomData;
@@ -69,7 +69,7 @@ pub fn codegen_call(
     param_infos: &[TypeInfo],
     return_info: &TypeInfo,
     arg_values: &[ValueId],
-) -> Value {
+) -> RawValue {
     assert_eq!(
         arg_values.len(),
         param_infos.len(),
@@ -111,9 +111,9 @@ pub fn codegen_call(
 
 /// Codegen one call argument to its ABI leaf: a scalar passes through; a value held in
 /// leaves is materialized to a stack slot and passed by pointer (the storage-pointer ABI).
-pub(crate) fn materialized_arg<S: Staged>(ctx: &mut CompilationContext, arg: &S) -> ValueId {
+pub(crate) fn materialized_arg<S: Staged>(ctx: &mut CompilationContext, arg: S) -> ValueId {
     let value = arg.codegen(ctx);
-    ctx.materialize_value::<S::Out>(value)
+    ctx.materialize_value::<S::Out>(Value::into_raw(value))
 }
 
 /// Generate code to get a function's address (for returning function pointers)
@@ -176,10 +176,10 @@ macro_rules! impl_fun_n {
             }
         }
 
-        unsafe impl<OUT: StagedType> Staged for $FunRef<OUT> {
+        impl<OUT: StagedType> Staged for $FunRef<OUT> {
             type Out = $FunType<OUT>;
 
-            fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+            fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
                 Value::scalar(codegen_func_addr(ctx, self.id))
             }
         }
@@ -190,12 +190,12 @@ macro_rules! impl_fun_n {
             func: $FunRef<OUT>,
         }
 
-        unsafe impl<OUT: StagedType> Staged for $Call<OUT> {
+        impl<OUT: StagedType> Staged for $Call<OUT> {
             type Out = OUT;
 
-            fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+            fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
                 let return_info = TypeInfo::from_staged_type::<OUT>();
-                codegen_call(ctx, self.func.id, &[], &return_info, &[])
+                Value::from_raw(codegen_call(ctx, self.func.id, &[], &return_info, &[]))
             }
         }
 
@@ -249,10 +249,10 @@ macro_rules! impl_fun_n {
             }
         }
 
-        unsafe impl<$($T: StagedType,)+ OUT: StagedType> Staged for $FunRef<$($T,)+ OUT> {
+        impl<$($T: StagedType,)+ OUT: StagedType> Staged for $FunRef<$($T,)+ OUT> {
             type Out = $FunType<$($T,)+ OUT>;
 
-            fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+            fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
                 Value::scalar(codegen_func_addr(ctx, self.id))
             }
         }
@@ -264,21 +264,21 @@ macro_rules! impl_fun_n {
             $($arg: $Arg,)+
         }
 
-        unsafe impl<$($T: StagedType,)+ OUT: StagedType, $($Arg),+> Staged for $Call<$($T,)+ OUT, $($Arg),+>
+        impl<$($T: StagedType,)+ OUT: StagedType, $($Arg),+> Staged for $Call<$($T,)+ OUT, $($Arg),+>
         where
             $($Arg: Staged<Out = $T>,)+
         {
             type Out = OUT;
 
-            fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+            fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
                 // Build type info from type parameters
                 let param_infos = [$(TypeInfo::from_staged_type::<$T>()),+];
                 let return_info = TypeInfo::from_staged_type::<OUT>();
 
                 // Generate arg leaves (scalars pass through; slices materialize to memory)
-                let args = [$(materialized_arg(ctx, &self.$arg)),+];
+                let args = [$(materialized_arg(ctx, self.$arg)),+];
 
-                codegen_call(ctx, self.func.id, &param_infos, &return_info, &args)
+                Value::from_raw(codegen_call(ctx, self.func.id, &param_infos, &return_info, &args))
             }
         }
 

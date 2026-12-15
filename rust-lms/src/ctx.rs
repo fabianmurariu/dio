@@ -1,9 +1,9 @@
 use crate::{
     label::{Again, Label},
     prelude::{
-        CompilationContext, LifetimeErased, Shape, Staged, StagedType, Value, ValueId, Var, assign,
+        CompilationContext, LifetimeErased, Shape, Staged, StagedType, ValueId, Var, assign,
     },
-    staged::LoadKind,
+    staged::{LoadKind, RawValue, Value},
 };
 use std::{
     cell::{RefCell, RefMut},
@@ -102,7 +102,7 @@ impl Ctx {
     pub(crate) fn into_body<Ret>(
         self,
         ret: Ret,
-    ) -> Box<dyn FnOnce(&mut CompilationContext) -> Value>
+    ) -> Box<dyn FnOnce(&mut CompilationContext) -> RawValue>
     where
         Ret: Staged + 'static,
     {
@@ -120,8 +120,12 @@ impl Ctx {
                 action(ctx);
             }
             match origin {
-                Some(origin) => crate::cranelift::source::with_origin(origin, || ret.codegen(ctx)),
-                None => ret.codegen(ctx),
+                Some(origin) => {
+                    Value::into_raw(crate::cranelift::source::with_origin(origin, || {
+                        ret.codegen(ctx)
+                    }))
+                }
+                None => Value::into_raw(ret.codegen(ctx)),
             }
         })
     }
@@ -152,7 +156,7 @@ impl Ctx {
         let id = v.id;
         self.push(Box::new(move |ctx| {
             let value = init_staged.codegen(ctx);
-            ctx.assign_var::<T>(id, value, false);
+            ctx.assign_var::<T>(id, Value::into_raw(value), false);
         }));
         v
     }
@@ -168,7 +172,7 @@ impl Ctx {
         let id = v.id;
         self.push(Box::new(move |ctx| {
             let value = expr.codegen(ctx);
-            ctx.assign_var::<T>(id, value, true);
+            ctx.assign_var::<T>(id, Value::into_raw(value), true);
         }));
         v
     }
@@ -208,7 +212,7 @@ impl Ctx {
         let expr = expr.erase_lifetime();
         self.push(Box::new(move |ctx| {
             let value = expr.codegen(ctx);
-            ctx.assign_var_layout(id, value, shape, name, true);
+            ctx.assign_var_layout(id, Value::into_raw(value), shape, name, true);
         }));
         v
     }
@@ -225,7 +229,7 @@ impl Ctx {
     {
         let staged_expr = expr.into_staged();
         self.push(Box::new(move |ctx| {
-            assign(var, staged_expr).codegen(ctx);
+            let _: Value<()> = assign(var, staged_expr).codegen(ctx);
         }));
     }
 
@@ -239,7 +243,7 @@ impl Ctx {
     {
         let expr = expr.erase_lifetime();
         self.push(Box::new(move |ctx| {
-            assign(var, expr).codegen(ctx);
+            let _: Value<()> = assign(var, expr).codegen(ctx);
         }));
     }
 
@@ -253,14 +257,14 @@ impl Ctx {
     {
         let stmt = stmt.erase_lifetime();
         self.push(Box::new(move |ctx| {
-            stmt.codegen(ctx);
+            let _: Value<()> = stmt.codegen(ctx);
         }));
     }
 
     /// Emit any unit-typed staged expression (e.g. a store, an extern call).
     pub fn emit<S: Staged<Out = ()> + 'static>(&self, stmt: S) {
         self.push(Box::new(move |ctx| {
-            stmt.codegen(ctx);
+            let _: Value<()> = stmt.codegen(ctx);
         }));
     }
 
@@ -273,7 +277,7 @@ impl Ctx {
     /// Crate-internal: bind the value produced by raw backend code.
     pub(crate) fn bind_raw<T: StagedType + 'static>(
         &self,
-        f: impl FnOnce(&mut CompilationContext) -> Value + 'static,
+        f: impl FnOnce(&mut CompilationContext) -> RawValue + 'static,
     ) -> Var<T> {
         let v = self.alloc::<T>();
         let id = v.id;
@@ -437,7 +441,7 @@ impl Ctx {
             }
             let value = fall_through.codegen(ctx);
             ctx.labels.remove(&id);
-            ctx.jump_value(out, value);
+            ctx.jump_value(out, Value::into_raw(value));
             ctx.switch_to_block(out);
             ctx.seal_block(out);
             let merged = ctx.block_value::<T>(out);
@@ -494,7 +498,7 @@ impl Ctx {
         self.push(Box::new(move |ctx| {
             let value = value.codegen(ctx);
             let target = label_block(ctx, id);
-            ctx.jump_value(target, value);
+            ctx.jump_value(target, Value::into_raw(value));
             switch_to_dead_block(ctx);
         }));
     }

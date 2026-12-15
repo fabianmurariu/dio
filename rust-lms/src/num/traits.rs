@@ -17,7 +17,7 @@
 //! arithmetic.
 
 use crate::{
-    staged::{CompilationContext, Value},
+    staged::{CompilationContext, RawValue},
     types::{ConstantType, CopyType, FloatCmp, IntCmp, StagedType},
 };
 
@@ -34,10 +34,10 @@ mod sealed {
 /// This trait is sealed because its methods return raw IR values whose type is
 /// trusted by every arithmetic expression.
 pub trait Num: Ordered {
-    fn codegen_add(left: Value, right: Value, ctx: &mut CompilationContext<'_>) -> Value;
-    fn codegen_sub(left: Value, right: Value, ctx: &mut CompilationContext<'_>) -> Value;
-    fn codegen_mul(left: Value, right: Value, ctx: &mut CompilationContext<'_>) -> Value;
-    fn codegen_div(left: Value, right: Value, ctx: &mut CompilationContext<'_>) -> Value;
+    fn codegen_add(left: RawValue, right: RawValue, ctx: &mut CompilationContext<'_>) -> RawValue;
+    fn codegen_sub(left: RawValue, right: RawValue, ctx: &mut CompilationContext<'_>) -> RawValue;
+    fn codegen_mul(left: RawValue, right: RawValue, ctx: &mut CompilationContext<'_>) -> RawValue;
+    fn codegen_div(left: RawValue, right: RawValue, ctx: &mut CompilationContext<'_>) -> RawValue;
 }
 
 /// Staged types with comparisons (`< > == != <= >=`): every [`Num`], and `i128`/`u128`,
@@ -45,12 +45,12 @@ pub trait Num: Ordered {
 ///
 /// Sealed for the same reason as [`Num`].
 pub trait Ordered: StagedType + ConstantType + CopyType + sealed::Sealed + 'static {
-    fn codegen_lt(left: Value, right: Value, ctx: &mut CompilationContext<'_>) -> Value;
-    fn codegen_gt(left: Value, right: Value, ctx: &mut CompilationContext<'_>) -> Value;
-    fn codegen_eq(left: Value, right: Value, ctx: &mut CompilationContext<'_>) -> Value;
-    fn codegen_ne(left: Value, right: Value, ctx: &mut CompilationContext<'_>) -> Value;
-    fn codegen_le(left: Value, right: Value, ctx: &mut CompilationContext<'_>) -> Value;
-    fn codegen_ge(left: Value, right: Value, ctx: &mut CompilationContext<'_>) -> Value;
+    fn codegen_lt(left: RawValue, right: RawValue, ctx: &mut CompilationContext<'_>) -> RawValue;
+    fn codegen_gt(left: RawValue, right: RawValue, ctx: &mut CompilationContext<'_>) -> RawValue;
+    fn codegen_eq(left: RawValue, right: RawValue, ctx: &mut CompilationContext<'_>) -> RawValue;
+    fn codegen_ne(left: RawValue, right: RawValue, ctx: &mut CompilationContext<'_>) -> RawValue;
+    fn codegen_le(left: RawValue, right: RawValue, ctx: &mut CompilationContext<'_>) -> RawValue;
+    fn codegen_ge(left: RawValue, right: RawValue, ctx: &mut CompilationContext<'_>) -> RawValue;
 }
 
 /// Types supporting bitwise `& | ^`: the integers, and `bool` (where they are
@@ -85,13 +85,13 @@ pub trait Bits: StagedType + ConstantType + CopyType + sealed::Sealed + 'static 
 pub trait Int: Ordered + Bits {
     const SIGNED: bool;
 
-    fn codegen_shl(l: Value, r: Value, ctx: &mut CompilationContext<'_>) -> Value;
-    fn codegen_shr(l: Value, r: Value, ctx: &mut CompilationContext<'_>) -> Value;
+    fn codegen_shl(l: RawValue, r: RawValue, ctx: &mut CompilationContext<'_>) -> RawValue;
+    fn codegen_shr(l: RawValue, r: RawValue, ctx: &mut CompilationContext<'_>) -> RawValue;
 }
 
 /// Integer-typed numbers — an [`Int`] with arithmetic, adding remainder (modulo).
 pub trait IntNum: Num + Int {
-    fn codegen_rem(left: Value, right: Value, ctx: &mut CompilationContext<'_>) -> Value;
+    fn codegen_rem(left: RawValue, right: RawValue, ctx: &mut CompilationContext<'_>) -> RawValue;
 }
 
 /// Floating-point numbers — marker; reserved for future float-only ops.
@@ -106,11 +106,11 @@ macro_rules! impl_int {
         impl Int for $ty {
             const SIGNED: bool = $signed;
 
-            fn codegen_shl(l: Value, r: Value, ctx: &mut CompilationContext<'_>) -> Value {
-                Value::scalar(ctx.ishl(l.leaf(), r.leaf()))
+            fn codegen_shl(l: RawValue, r: RawValue, ctx: &mut CompilationContext<'_>) -> RawValue {
+                RawValue::scalar(ctx.ishl(l.leaf(), r.leaf()))
             }
-            fn codegen_shr(l: Value, r: Value, ctx: &mut CompilationContext<'_>) -> Value {
-                Value::scalar(ctx.$shr(l.leaf(), r.leaf()))
+            fn codegen_shr(l: RawValue, r: RawValue, ctx: &mut CompilationContext<'_>) -> RawValue {
+                RawValue::scalar(ctx.$shr(l.leaf(), r.leaf()))
             }
         }
     };
@@ -120,23 +120,23 @@ macro_rules! impl_int {
 macro_rules! impl_int_ordered {
     ($ty:ty, $lt:ident, $gt:ident, $le:ident, $ge:ident) => {
         impl Ordered for $ty {
-            fn codegen_lt(l: Value, r: Value, ctx: &mut CompilationContext<'_>) -> Value {
-                Value::scalar(ctx.icmp(IntCmp::$lt, l.leaf(), r.leaf()))
+            fn codegen_lt(l: RawValue, r: RawValue, ctx: &mut CompilationContext<'_>) -> RawValue {
+                RawValue::scalar(ctx.icmp(IntCmp::$lt, l.leaf(), r.leaf()))
             }
-            fn codegen_gt(l: Value, r: Value, ctx: &mut CompilationContext<'_>) -> Value {
-                Value::scalar(ctx.icmp(IntCmp::$gt, l.leaf(), r.leaf()))
+            fn codegen_gt(l: RawValue, r: RawValue, ctx: &mut CompilationContext<'_>) -> RawValue {
+                RawValue::scalar(ctx.icmp(IntCmp::$gt, l.leaf(), r.leaf()))
             }
-            fn codegen_eq(l: Value, r: Value, ctx: &mut CompilationContext<'_>) -> Value {
-                Value::scalar(ctx.icmp(IntCmp::Eq, l.leaf(), r.leaf()))
+            fn codegen_eq(l: RawValue, r: RawValue, ctx: &mut CompilationContext<'_>) -> RawValue {
+                RawValue::scalar(ctx.icmp(IntCmp::Eq, l.leaf(), r.leaf()))
             }
-            fn codegen_ne(l: Value, r: Value, ctx: &mut CompilationContext<'_>) -> Value {
-                Value::scalar(ctx.icmp(IntCmp::Ne, l.leaf(), r.leaf()))
+            fn codegen_ne(l: RawValue, r: RawValue, ctx: &mut CompilationContext<'_>) -> RawValue {
+                RawValue::scalar(ctx.icmp(IntCmp::Ne, l.leaf(), r.leaf()))
             }
-            fn codegen_le(l: Value, r: Value, ctx: &mut CompilationContext<'_>) -> Value {
-                Value::scalar(ctx.icmp(IntCmp::$le, l.leaf(), r.leaf()))
+            fn codegen_le(l: RawValue, r: RawValue, ctx: &mut CompilationContext<'_>) -> RawValue {
+                RawValue::scalar(ctx.icmp(IntCmp::$le, l.leaf(), r.leaf()))
             }
-            fn codegen_ge(l: Value, r: Value, ctx: &mut CompilationContext<'_>) -> Value {
-                Value::scalar(ctx.icmp(IntCmp::$ge, l.leaf(), r.leaf()))
+            fn codegen_ge(l: RawValue, r: RawValue, ctx: &mut CompilationContext<'_>) -> RawValue {
+                RawValue::scalar(ctx.icmp(IntCmp::$ge, l.leaf(), r.leaf()))
             }
         }
     };
@@ -147,24 +147,24 @@ macro_rules! impl_int_num {
         impl sealed::Sealed for $ty {}
         impl Bits for $ty {}
         impl Num for $ty {
-            fn codegen_add(l: Value, r: Value, ctx: &mut CompilationContext<'_>) -> Value {
-                Value::scalar(ctx.iadd(l.leaf(), r.leaf()))
+            fn codegen_add(l: RawValue, r: RawValue, ctx: &mut CompilationContext<'_>) -> RawValue {
+                RawValue::scalar(ctx.iadd(l.leaf(), r.leaf()))
             }
-            fn codegen_sub(l: Value, r: Value, ctx: &mut CompilationContext<'_>) -> Value {
-                Value::scalar(ctx.isub(l.leaf(), r.leaf()))
+            fn codegen_sub(l: RawValue, r: RawValue, ctx: &mut CompilationContext<'_>) -> RawValue {
+                RawValue::scalar(ctx.isub(l.leaf(), r.leaf()))
             }
-            fn codegen_mul(l: Value, r: Value, ctx: &mut CompilationContext<'_>) -> Value {
-                Value::scalar(ctx.imul(l.leaf(), r.leaf()))
+            fn codegen_mul(l: RawValue, r: RawValue, ctx: &mut CompilationContext<'_>) -> RawValue {
+                RawValue::scalar(ctx.imul(l.leaf(), r.leaf()))
             }
-            fn codegen_div(l: Value, r: Value, ctx: &mut CompilationContext<'_>) -> Value {
-                Value::scalar(ctx.sdiv(l.leaf(), r.leaf()))
+            fn codegen_div(l: RawValue, r: RawValue, ctx: &mut CompilationContext<'_>) -> RawValue {
+                RawValue::scalar(ctx.sdiv(l.leaf(), r.leaf()))
             }
         }
         impl_int_ordered!($ty, Slt, Sgt, Sle, Sge);
         impl_int!($ty, true, sshr);
         impl IntNum for $ty {
-            fn codegen_rem(l: Value, r: Value, ctx: &mut CompilationContext<'_>) -> Value {
-                Value::scalar(ctx.srem(l.leaf(), r.leaf()))
+            fn codegen_rem(l: RawValue, r: RawValue, ctx: &mut CompilationContext<'_>) -> RawValue {
+                RawValue::scalar(ctx.srem(l.leaf(), r.leaf()))
             }
         }
     };
@@ -172,24 +172,24 @@ macro_rules! impl_int_num {
         impl sealed::Sealed for $ty {}
         impl Bits for $ty {}
         impl Num for $ty {
-            fn codegen_add(l: Value, r: Value, ctx: &mut CompilationContext<'_>) -> Value {
-                Value::scalar(ctx.iadd(l.leaf(), r.leaf()))
+            fn codegen_add(l: RawValue, r: RawValue, ctx: &mut CompilationContext<'_>) -> RawValue {
+                RawValue::scalar(ctx.iadd(l.leaf(), r.leaf()))
             }
-            fn codegen_sub(l: Value, r: Value, ctx: &mut CompilationContext<'_>) -> Value {
-                Value::scalar(ctx.isub(l.leaf(), r.leaf()))
+            fn codegen_sub(l: RawValue, r: RawValue, ctx: &mut CompilationContext<'_>) -> RawValue {
+                RawValue::scalar(ctx.isub(l.leaf(), r.leaf()))
             }
-            fn codegen_mul(l: Value, r: Value, ctx: &mut CompilationContext<'_>) -> Value {
-                Value::scalar(ctx.imul(l.leaf(), r.leaf()))
+            fn codegen_mul(l: RawValue, r: RawValue, ctx: &mut CompilationContext<'_>) -> RawValue {
+                RawValue::scalar(ctx.imul(l.leaf(), r.leaf()))
             }
-            fn codegen_div(l: Value, r: Value, ctx: &mut CompilationContext<'_>) -> Value {
-                Value::scalar(ctx.udiv(l.leaf(), r.leaf()))
+            fn codegen_div(l: RawValue, r: RawValue, ctx: &mut CompilationContext<'_>) -> RawValue {
+                RawValue::scalar(ctx.udiv(l.leaf(), r.leaf()))
             }
         }
         impl_int_ordered!($ty, Ult, Ugt, Ule, Uge);
         impl_int!($ty, false, ushr);
         impl IntNum for $ty {
-            fn codegen_rem(l: Value, r: Value, ctx: &mut CompilationContext<'_>) -> Value {
-                Value::scalar(ctx.urem(l.leaf(), r.leaf()))
+            fn codegen_rem(l: RawValue, r: RawValue, ctx: &mut CompilationContext<'_>) -> RawValue {
+                RawValue::scalar(ctx.urem(l.leaf(), r.leaf()))
             }
         }
     };
@@ -226,38 +226,38 @@ macro_rules! impl_float_num {
     ($ty:ty) => {
         impl sealed::Sealed for $ty {}
         impl Num for $ty {
-            fn codegen_add(l: Value, r: Value, ctx: &mut CompilationContext<'_>) -> Value {
-                Value::scalar(ctx.fadd(l.leaf(), r.leaf()))
+            fn codegen_add(l: RawValue, r: RawValue, ctx: &mut CompilationContext<'_>) -> RawValue {
+                RawValue::scalar(ctx.fadd(l.leaf(), r.leaf()))
             }
-            fn codegen_sub(l: Value, r: Value, ctx: &mut CompilationContext<'_>) -> Value {
-                Value::scalar(ctx.fsub(l.leaf(), r.leaf()))
+            fn codegen_sub(l: RawValue, r: RawValue, ctx: &mut CompilationContext<'_>) -> RawValue {
+                RawValue::scalar(ctx.fsub(l.leaf(), r.leaf()))
             }
-            fn codegen_mul(l: Value, r: Value, ctx: &mut CompilationContext<'_>) -> Value {
-                Value::scalar(ctx.fmul(l.leaf(), r.leaf()))
+            fn codegen_mul(l: RawValue, r: RawValue, ctx: &mut CompilationContext<'_>) -> RawValue {
+                RawValue::scalar(ctx.fmul(l.leaf(), r.leaf()))
             }
-            fn codegen_div(l: Value, r: Value, ctx: &mut CompilationContext<'_>) -> Value {
-                Value::scalar(ctx.fdiv(l.leaf(), r.leaf()))
+            fn codegen_div(l: RawValue, r: RawValue, ctx: &mut CompilationContext<'_>) -> RawValue {
+                RawValue::scalar(ctx.fdiv(l.leaf(), r.leaf()))
             }
         }
         impl Ordered for $ty {
-            fn codegen_lt(l: Value, r: Value, ctx: &mut CompilationContext<'_>) -> Value {
-                Value::scalar(ctx.fcmp(FloatCmp::Lt, l.leaf(), r.leaf()))
+            fn codegen_lt(l: RawValue, r: RawValue, ctx: &mut CompilationContext<'_>) -> RawValue {
+                RawValue::scalar(ctx.fcmp(FloatCmp::Lt, l.leaf(), r.leaf()))
             }
-            fn codegen_gt(l: Value, r: Value, ctx: &mut CompilationContext<'_>) -> Value {
-                Value::scalar(ctx.fcmp(FloatCmp::Gt, l.leaf(), r.leaf()))
+            fn codegen_gt(l: RawValue, r: RawValue, ctx: &mut CompilationContext<'_>) -> RawValue {
+                RawValue::scalar(ctx.fcmp(FloatCmp::Gt, l.leaf(), r.leaf()))
             }
-            fn codegen_eq(l: Value, r: Value, ctx: &mut CompilationContext<'_>) -> Value {
-                Value::scalar(ctx.fcmp(FloatCmp::Eq, l.leaf(), r.leaf()))
+            fn codegen_eq(l: RawValue, r: RawValue, ctx: &mut CompilationContext<'_>) -> RawValue {
+                RawValue::scalar(ctx.fcmp(FloatCmp::Eq, l.leaf(), r.leaf()))
             }
-            fn codegen_ne(l: Value, r: Value, ctx: &mut CompilationContext<'_>) -> Value {
+            fn codegen_ne(l: RawValue, r: RawValue, ctx: &mut CompilationContext<'_>) -> RawValue {
                 // Unordered: `NaN != x` is true, the exact negation of `eq`.
-                Value::scalar(ctx.fcmp(FloatCmp::Ne, l.leaf(), r.leaf()))
+                RawValue::scalar(ctx.fcmp(FloatCmp::Ne, l.leaf(), r.leaf()))
             }
-            fn codegen_le(l: Value, r: Value, ctx: &mut CompilationContext<'_>) -> Value {
-                Value::scalar(ctx.fcmp(FloatCmp::Le, l.leaf(), r.leaf()))
+            fn codegen_le(l: RawValue, r: RawValue, ctx: &mut CompilationContext<'_>) -> RawValue {
+                RawValue::scalar(ctx.fcmp(FloatCmp::Le, l.leaf(), r.leaf()))
             }
-            fn codegen_ge(l: Value, r: Value, ctx: &mut CompilationContext<'_>) -> Value {
-                Value::scalar(ctx.fcmp(FloatCmp::Ge, l.leaf(), r.leaf()))
+            fn codegen_ge(l: RawValue, r: RawValue, ctx: &mut CompilationContext<'_>) -> RawValue {
+                RawValue::scalar(ctx.fcmp(FloatCmp::Ge, l.leaf(), r.leaf()))
             }
         }
         impl FloatNum for $ty {}

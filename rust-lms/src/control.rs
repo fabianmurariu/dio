@@ -32,7 +32,7 @@ pub struct IfThenElse<COND, THEN, ELSE> {
     else_branch: ELSE,
 }
 
-unsafe impl<COND, THEN, ELSE, T> Staged for IfThenElse<COND, THEN, ELSE>
+impl<COND, THEN, ELSE, T> Staged for IfThenElse<COND, THEN, ELSE>
 where
     COND: Staged<Out = bool>,
     THEN: Staged<Out = T>,
@@ -41,7 +41,7 @@ where
 {
     type Out = T;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         // Generate condition code in current block
         let cond_val = self.condition.codegen(ctx);
 
@@ -59,19 +59,19 @@ where
         ctx.switch_to_block(then_block);
         ctx.seal_block(then_block); // Single predecessor (entry block)
         let then_val = self.then_branch.codegen(ctx);
-        ctx.jump_value(merge_block, then_val);
+        ctx.jump_value(merge_block, Value::into_raw(then_val));
 
         // Generate else branch
         ctx.switch_to_block(else_block);
         ctx.seal_block(else_block); // Single predecessor (entry block)
         let else_val = self.else_branch.codegen(ctx);
-        ctx.jump_value(merge_block, else_val);
+        ctx.jump_value(merge_block, Value::into_raw(else_val));
 
         // Continue in merge block
         ctx.switch_to_block(merge_block);
         ctx.seal_block(merge_block); // Two predecessors now known
 
-        ctx.block_value::<T>(merge_block)
+        Value::from_raw(ctx.block_value::<T>(merge_block))
     }
 }
 
@@ -118,14 +118,14 @@ pub struct IfThen<COND, BODY> {
     body: BODY,
 }
 
-unsafe impl<COND, BODY> Staged for IfThen<COND, BODY>
+impl<COND, BODY> Staged for IfThen<COND, BODY>
 where
     COND: Staged<Out = bool>,
     BODY: Staged<Out = ()>,
 {
     type Out = ();
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         // Generate condition code in current block
         let cond_val = self.condition.codegen(ctx);
 
@@ -189,14 +189,14 @@ pub struct While<COND, BODY> {
     body: BODY,
 }
 
-unsafe impl<COND, BODY> Staged for While<COND, BODY>
+impl<COND, BODY> Staged for While<COND, BODY>
 where
     COND: Staged<Out = bool>,
     BODY: Staged<Out = ()>,
 {
     type Out = ();
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         // Create the blocks for the loop structure
         let loop_header = ctx.create_block();
         let loop_body = ctx.create_block();
@@ -257,13 +257,13 @@ pub struct Not<C> {
     cond: C,
 }
 
-unsafe impl<C> Staged for Not<C>
+impl<C> Staged for Not<C>
 where
     C: Staged<Out = bool>,
 {
     type Out = bool;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         let v = self.cond.codegen(ctx);
         // bool is an i8 in {0, 1}; `v == 0` is its negation.
         Value::scalar(ctx.icmp_imm(IntCmp::Eq, v.leaf(), 0))

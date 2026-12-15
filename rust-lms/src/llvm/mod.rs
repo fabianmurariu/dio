@@ -52,7 +52,7 @@ use std::collections::HashMap;
 use crate::{
     compiler::CompileError,
     func::{ExternFnDef, FunDef, TypeInfo},
-    staged::{CompilationContext, LoadKind, Value, ValueId},
+    staged::{CompilationContext, LoadKind, RawValue, ValueId},
     types::ScalarType,
 };
 
@@ -158,7 +158,7 @@ pub(crate) fn assemble(
     functions: Vec<Option<FunDef>>,
     externs: &[ExternFnDef],
     main_return_info: &TypeInfo,
-    main_body: impl FnOnce(&mut CompilationContext) -> Value,
+    main_body: impl FnOnce(&mut CompilationContext) -> RawValue,
 ) -> Result<(MlirExecutable, *const u8), CompileError> {
     let context = make_context();
 
@@ -220,7 +220,7 @@ fn build_function<'c>(
     name: &str,
     param_infos: &[TypeInfo],
     param_var_ids: &[usize],
-    body: impl FnOnce(&mut CompilationContext) -> Value,
+    body: impl FnOnce(&mut CompilationContext) -> RawValue,
     return_info: &TypeInfo,
     internal_meta: &[Option<(String, usize)>],
     extern_meta: &[(String, usize)],

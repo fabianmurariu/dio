@@ -19,7 +19,7 @@
 
 pub use crate::func_impl::*;
 use crate::{
-    staged::{CompilationContext, Value, ValueId},
+    staged::{CompilationContext, RawValue, ValueId},
     types::{RuntimeParam, RuntimeResult, StagedType},
 };
 use cranelift_jit::JITModule;
@@ -33,7 +33,7 @@ use std::{marker::PhantomData, mem::MaybeUninit, sync::Arc};
 pub(crate) struct FunDef {
     pub name: String,
     /// The body expression, type-erased but we know its signature
-    pub body: Box<dyn FnOnce(&mut CompilationContext) -> Value>,
+    pub body: Box<dyn FnOnce(&mut CompilationContext) -> RawValue>,
     /// Type info for each parameter (supports 0..N parameters)
     pub param_infos: Vec<TypeInfo>,
     /// Return type info
@@ -65,7 +65,7 @@ pub(crate) fn emit_function_body(
     params: &[ValueId],
     param_infos: &[TypeInfo],
     param_var_ids: &[usize],
-    body: impl FnOnce(&mut CompilationContext) -> Value,
+    body: impl FnOnce(&mut CompilationContext) -> RawValue,
     return_info: &TypeInfo,
 ) {
     for (index, info) in param_infos.iter().enumerate() {

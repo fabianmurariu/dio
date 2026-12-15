@@ -130,17 +130,17 @@ fn zero_leaf(ctx: &mut CompilationContext, ty: ScalarType) -> ValueId {
     }
 }
 
-// SAFETY: the value has `T`'s leaf layout (fat → ptr + len, otherwise
+// The value has `T`'s leaf layout (fat → ptr + len, otherwise
 // `T::scalar_type`), every leaf zero.
-unsafe impl<T: StagedType> Staged for Zeroed<T> {
+impl<T: StagedType> Staged for Zeroed<T> {
     type Out = T;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         let shape = Shape::of::<T>();
         let leaves: Vec<_> = leaf_types(shape)
             .into_iter()
             .map(|ty| zero_leaf(ctx, ty))
             .collect();
-        value_of(shape, &leaves)
+        Value::from_raw(value_of(shape, &leaves))
     }
 }

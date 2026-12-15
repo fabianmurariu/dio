@@ -248,10 +248,10 @@ pub struct CSome<T: StagedType, E> {
     _phantom: PhantomData<T>,
 }
 
-unsafe impl<T: StagedType, E: Staged<Out = T>> Staged for CSome<T, E> {
+impl<T: StagedType, E: Staged<Out = T>> Staged for CSome<T, E> {
     type Out = COptionType<T>;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         // Get the inner value
         let value = self.value.codegen(ctx);
 
@@ -269,7 +269,7 @@ unsafe impl<T: StagedType, E: Staged<Out = T>> Staged for CSome<T, E> {
         let payload_offset = COptionType::<T>::payload_offset() as i64;
         let payload_ptr = ctx.ptr_offset_const(ptr, payload_offset);
 
-        ctx.store_value::<T>(payload_ptr, value);
+        ctx.store_value::<T>(payload_ptr, Value::into_raw(value));
 
         Value::scalar(ptr)
     }
@@ -289,10 +289,10 @@ pub struct CNone<T: StagedType> {
     _phantom: PhantomData<T>,
 }
 
-unsafe impl<T: StagedType> Staged for CNone<T> {
+impl<T: StagedType> Staged for CNone<T> {
     type Out = COptionType<T>;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         let size = COptionType::<T>::size_of() as u32;
         let alignment = COptionType::<T>::align_of();
         let stack_slot = ctx.alloc_stack_slot(size, alignment.trailing_zeros() as u8);
@@ -325,12 +325,12 @@ pub struct OptRefSome<T: StagedType, E> {
     _phantom: PhantomData<*const T>,
 }
 
-unsafe impl<T: StagedType, E: Staged<Out = SRef<T>>> Staged for OptRefSome<T, E> {
+impl<T: StagedType, E: Staged<Out = SRef<T>>> Staged for OptRefSome<T, E> {
     type Out = OptRefType<T>;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
-        // The reference is the pointer - just pass it through
-        self.reference.codegen(ctx)
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
+        // `Some(&T)` is the non-null pointer itself.
+        self.reference.codegen(ctx).retype()
     }
 }
 
@@ -348,10 +348,10 @@ pub struct OptRefNone<T: StagedType> {
     _phantom: PhantomData<*const T>,
 }
 
-unsafe impl<T: StagedType> Staged for OptRefNone<T> {
+impl<T: StagedType> Staged for OptRefNone<T> {
     type Out = OptRefType<T>;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         Value::scalar(ctx.null_ptr())
     }
 }
@@ -369,11 +369,12 @@ pub struct OptMutRefSome<T: StagedType, E> {
     _phantom: PhantomData<*mut T>,
 }
 
-unsafe impl<T: StagedType, E: Staged<Out = SRefMut<T>>> Staged for OptMutRefSome<T, E> {
+impl<T: StagedType, E: Staged<Out = SRefMut<T>>> Staged for OptMutRefSome<T, E> {
     type Out = OptMutRefType<T>;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
-        self.reference.codegen(ctx)
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
+        // `Some(&mut T)` is the non-null pointer itself.
+        self.reference.codegen(ctx).retype()
     }
 }
 
@@ -393,10 +394,10 @@ pub struct OptMutRefNone<T: StagedType> {
     _phantom: PhantomData<*mut T>,
 }
 
-unsafe impl<T: StagedType> Staged for OptMutRefNone<T> {
+impl<T: StagedType> Staged for OptMutRefNone<T> {
     type Out = OptMutRefType<T>;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         Value::scalar(ctx.null_ptr())
     }
 }
@@ -418,10 +419,10 @@ pub struct IsSome<E> {
     opt: E,
 }
 
-unsafe impl<T: StagedType, E: Staged<Out = COptionType<T>>> Staged for IsSome<E> {
+impl<T: StagedType, E: Staged<Out = COptionType<T>>> Staged for IsSome<E> {
     type Out = bool;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         let opt_ptr = self.opt.codegen(ctx);
         // Load discriminant from offset 0
         let discriminant = ctx.load(ScalarType::I64, opt_ptr.leaf(), 0);
@@ -441,10 +442,10 @@ pub struct IsNone<E> {
     opt: E,
 }
 
-unsafe impl<T: StagedType, E: Staged<Out = COptionType<T>>> Staged for IsNone<E> {
+impl<T: StagedType, E: Staged<Out = COptionType<T>>> Staged for IsNone<E> {
     type Out = bool;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         let opt_ptr = self.opt.codegen(ctx);
         let discriminant = ctx.load(ScalarType::I64, opt_ptr.leaf(), 0);
         // discriminant == 0
@@ -460,16 +461,16 @@ pub(crate) struct PayloadUnchecked<E> {
     opt: E,
 }
 
-// SAFETY: reads `T` at `COptionType::payload_offset`, the single source of
+// Reads `T` at `COptionType::payload_offset`, the single source of
 // truth for the payload position; callers only use it after a `Some` test.
-unsafe impl<T: StagedType, E: Staged<Out = COptionType<T>>> Staged for PayloadUnchecked<E> {
+impl<T: StagedType, E: Staged<Out = COptionType<T>>> Staged for PayloadUnchecked<E> {
     type Out = T;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         let opt_ptr = self.opt.codegen(ctx).leaf();
         let offset = COptionType::<T>::payload_offset() as i64;
         let payload = ctx.ptr_offset_const(opt_ptr, offset);
-        ctx.load_value::<T>(payload)
+        Value::from_raw(ctx.load_value::<T>(payload))
     }
 }
 
@@ -497,10 +498,10 @@ pub struct IsRefSome<E> {
     opt: E,
 }
 
-unsafe impl<T: StagedType, E: Staged<Out = OptRefType<T>>> Staged for IsRefSome<E> {
+impl<T: StagedType, E: Staged<Out = OptRefType<T>>> Staged for IsRefSome<E> {
     type Out = bool;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         let ptr = self.opt.codegen(ctx);
         // ptr != null
         Value::scalar(ctx.icmp_imm(IntCmp::Ne, ptr.leaf(), 0))
@@ -518,10 +519,10 @@ pub struct IsRefNone<E> {
     opt: E,
 }
 
-unsafe impl<T: StagedType, E: Staged<Out = OptRefType<T>>> Staged for IsRefNone<E> {
+impl<T: StagedType, E: Staged<Out = OptRefType<T>>> Staged for IsRefNone<E> {
     type Out = bool;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         let ptr = self.opt.codegen(ctx);
         // ptr == null
         Value::scalar(ctx.icmp_imm(IntCmp::Eq, ptr.leaf(), 0))
@@ -540,10 +541,10 @@ pub struct IsMutRefSome<E> {
     opt: E,
 }
 
-unsafe impl<T: StagedType, E: Staged<Out = OptMutRefType<T>>> Staged for IsMutRefSome<E> {
+impl<T: StagedType, E: Staged<Out = OptMutRefType<T>>> Staged for IsMutRefSome<E> {
     type Out = bool;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         let ptr = self.opt.codegen(ctx);
         Value::scalar(ctx.icmp_imm(IntCmp::Ne, ptr.leaf(), 0))
     }
@@ -561,10 +562,10 @@ pub struct IsMutRefNone<E> {
     opt: E,
 }
 
-unsafe impl<T: StagedType, E: Staged<Out = OptMutRefType<T>>> Staged for IsMutRefNone<E> {
+impl<T: StagedType, E: Staged<Out = OptMutRefType<T>>> Staged for IsMutRefNone<E> {
     type Out = bool;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         let ptr = self.opt.codegen(ctx);
         Value::scalar(ctx.icmp_imm(IntCmp::Eq, ptr.leaf(), 0))
     }
@@ -588,12 +589,12 @@ pub struct UnwrapOr<E, D, T: StagedType> {
     _phantom: PhantomData<T>,
 }
 
-unsafe impl<T: StagedType, E: Staged<Out = COptionType<T>>, D: Staged<Out = T>> Staged
+impl<T: StagedType, E: Staged<Out = COptionType<T>>, D: Staged<Out = T>> Staged
     for UnwrapOr<E, D, T>
 {
     type Out = T;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         let opt_ptr = self.opt.codegen(ctx);
 
         // Load discriminant
@@ -622,13 +623,13 @@ unsafe impl<T: StagedType, E: Staged<Out = COptionType<T>>, D: Staged<Out = T>> 
         ctx.switch_to_block(none_block);
         ctx.seal_block(none_block);
         let default_val = self.default.codegen(ctx);
-        ctx.jump_value(merge_block, default_val);
+        ctx.jump_value(merge_block, Value::into_raw(default_val));
 
         // Merge block
         ctx.switch_to_block(merge_block);
         ctx.seal_block(merge_block);
 
-        ctx.block_value::<T>(merge_block)
+        Value::from_raw(ctx.block_value::<T>(merge_block))
     }
 }
 
@@ -664,7 +665,7 @@ where
     _phantom: PhantomData<(T, OUT)>,
 }
 
-unsafe impl<T, OUT, OPT, SomeBody, NoneBody> Staged for MatchOpt<T, OUT, OPT, SomeBody, NoneBody>
+impl<T, OUT, OPT, SomeBody, NoneBody> Staged for MatchOpt<T, OUT, OPT, SomeBody, NoneBody>
 where
     T: StagedType,
     OUT: StagedType,
@@ -674,7 +675,7 @@ where
 {
     type Out = OUT;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         let opt_ptr = self.opt.codegen(ctx);
 
         // Load discriminant
@@ -701,19 +702,19 @@ where
         ctx.assign_var::<T>(self.bound_var_id, bound_val, false);
 
         let some_result = self.some_body.codegen(ctx);
-        ctx.jump_value(merge_block, some_result);
+        ctx.jump_value(merge_block, Value::into_raw(some_result));
 
         // None block: execute none_body
         ctx.switch_to_block(none_block);
         ctx.seal_block(none_block);
         let none_result = self.none_body.codegen(ctx);
-        ctx.jump_value(merge_block, none_result);
+        ctx.jump_value(merge_block, Value::into_raw(none_result));
 
         // Merge block
         ctx.switch_to_block(merge_block);
         ctx.seal_block(merge_block);
 
-        ctx.block_value::<OUT>(merge_block)
+        Value::from_raw(ctx.block_value::<OUT>(merge_block))
     }
 }
 
@@ -778,7 +779,7 @@ where
     _phantom: PhantomData<(T, OUT)>,
 }
 
-unsafe impl<T, OUT, OPT, SomeBody, NoneBody> Staged for MatchOptRef<T, OUT, OPT, SomeBody, NoneBody>
+impl<T, OUT, OPT, SomeBody, NoneBody> Staged for MatchOptRef<T, OUT, OPT, SomeBody, NoneBody>
 where
     T: StagedType,
     OUT: StagedType,
@@ -788,7 +789,7 @@ where
 {
     type Out = OUT;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         let ptr = self.opt.codegen(ctx);
 
         let some_block = ctx.create_block();
@@ -804,22 +805,22 @@ where
         ctx.switch_to_block(some_block);
         ctx.seal_block(some_block);
 
-        ctx.assign_var::<SRef<T>>(self.bound_var_id, ptr, false);
+        ctx.assign_var::<SRef<T>>(self.bound_var_id, Value::into_raw(ptr), false);
 
         let some_result = self.some_body.codegen(ctx);
-        ctx.jump_value(merge_block, some_result);
+        ctx.jump_value(merge_block, Value::into_raw(some_result));
 
         // None block
         ctx.switch_to_block(none_block);
         ctx.seal_block(none_block);
         let none_result = self.none_body.codegen(ctx);
-        ctx.jump_value(merge_block, none_result);
+        ctx.jump_value(merge_block, Value::into_raw(none_result));
 
         // Merge
         ctx.switch_to_block(merge_block);
         ctx.seal_block(merge_block);
 
-        ctx.block_value::<OUT>(merge_block)
+        Value::from_raw(ctx.block_value::<OUT>(merge_block))
     }
 }
 
@@ -864,8 +865,7 @@ where
     _phantom: PhantomData<(T, OUT)>,
 }
 
-unsafe impl<T, OUT, OPT, SomeBody, NoneBody> Staged
-    for MatchOptMutRef<T, OUT, OPT, SomeBody, NoneBody>
+impl<T, OUT, OPT, SomeBody, NoneBody> Staged for MatchOptMutRef<T, OUT, OPT, SomeBody, NoneBody>
 where
     T: StagedType,
     OUT: StagedType,
@@ -875,7 +875,7 @@ where
 {
     type Out = OUT;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         let ptr = self.opt.codegen(ctx);
 
         let some_block = ctx.create_block();
@@ -889,20 +889,20 @@ where
         ctx.switch_to_block(some_block);
         ctx.seal_block(some_block);
 
-        ctx.assign_var::<SRefMut<T>>(self.bound_var_id, ptr, false);
+        ctx.assign_var::<SRefMut<T>>(self.bound_var_id, Value::into_raw(ptr), false);
 
         let some_result = self.some_body.codegen(ctx);
-        ctx.jump_value(merge_block, some_result);
+        ctx.jump_value(merge_block, Value::into_raw(some_result));
 
         ctx.switch_to_block(none_block);
         ctx.seal_block(none_block);
         let none_result = self.none_body.codegen(ctx);
-        ctx.jump_value(merge_block, none_result);
+        ctx.jump_value(merge_block, Value::into_raw(none_result));
 
         ctx.switch_to_block(merge_block);
         ctx.seal_block(merge_block);
 
-        ctx.block_value::<OUT>(merge_block)
+        Value::from_raw(ctx.block_value::<OUT>(merge_block))
     }
 }
 

@@ -152,8 +152,8 @@ pub mod prelude {
             SliceSliceUnchecked, SliceType, TrustedSliceOps, TrustedSliceType,
         },
         staged::{
-            Assign, BoxableStaged, CompilationContext, Const, IntoStaged, LifetimeErased, Staged,
-            Value, ValueId, Var, VarUse, assign, unit,
+            Assign, BoxableStaged, CompilationContext, Const, DynStaged, IntoStaged,
+            LifetimeErased, Staged, Value, ValueId, Var, VarUse, assign, unit,
         },
         staged_opt::{SNone, SSome, StagedOpt, ThenSome, When, s_none, s_some},
         r#struct::{

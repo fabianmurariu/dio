@@ -7,7 +7,7 @@ use crate::{
     ctx::Ctx,
     label::Label,
     num::{add, ge},
-    staged::{CompilationContext, Staged, Value, Var},
+    staged::{CompilationContext, RawValue, Staged, Value, Var},
     r#struct::{Field, LoadField, load_field_unchecked},
     types::{CopyType, Shape, StagedType},
 };
@@ -129,18 +129,18 @@ impl<L: Clone, R: Clone> Clone for ZipLen<L, R> {
 
 impl<L: Copy, R: Copy> Copy for ZipLen<L, R> {}
 
-unsafe impl<L, R> Staged for ZipLen<L, R>
+impl<L, R> Staged for ZipLen<L, R>
 where
     L: Staged<Out = u64>,
     R: Staged<Out = u64>,
 {
     type Out = u64;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
-        let left = self.left.codegen(ctx);
-        let right = self.right.codegen(ctx);
-        let left_is_shorter = ctx.icmp(IntCmp::Ult, left.leaf(), right.leaf());
-        Value::scalar(ctx.select(left_is_shorter, left.leaf(), right.leaf()))
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
+        let left = self.left.codegen(ctx).leaf();
+        let right = self.right.codegen(ctx).leaf();
+        let left_is_shorter = ctx.icmp(IntCmp::Ult, left, right);
+        Value::scalar(ctx.select(left_is_shorter, left, right))
     }
 }
 
@@ -169,7 +169,7 @@ impl<I: Clone, S: Clone> Clone for ZipGetAt<I, S> {
 
 impl<I: Copy, S: Copy> Copy for ZipGetAt<I, S> {}
 
-unsafe impl<I, S> Staged for ZipGetAt<I, S>
+impl<I, S> Staged for ZipGetAt<I, S>
 where
     I: IndexedSource + Clone,
     S: IndexedSource + Clone,
@@ -180,14 +180,20 @@ where
 {
     type Out = ZipItem<<I as IndexedSource>::Item, <S as IndexedSource>::Item>;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         // SAFETY: `ZipGetAt` is only constructed by a bounded zip loop or by
         // `IndexedSource::get_at`, whose caller supplies the same bound.
         let first = unsafe { IndexedSource::get_at(self.iter.clone(), self.index) }.codegen(ctx);
         // SAFETY: the zip length is the minimum of both source lengths.
         let second = unsafe { IndexedSource::get_at(self.other.clone(), self.index) }.codegen(ctx);
 
-        pair::<<I as IndexedSource>::Item, <S as IndexedSource>::Item>(ctx, first, second)
+        Value::from_raw(
+            pair::<<I as IndexedSource>::Item, <S as IndexedSource>::Item>(
+                ctx,
+                Value::into_raw(first),
+                Value::into_raw(second),
+            ),
+        )
     }
 }
 
@@ -218,9 +224,9 @@ impl<A: Clone, B: Clone> Clone for Pair<A, B> {
 
 impl<A: Copy, B: Copy> Copy for Pair<A, B> {}
 
-// SAFETY: yields a `ZipItem` in the shape it declares: both fields' leaves, or a stack
+// Yields a `ZipItem` in the shape it declares: both fields' leaves, or a stack
 // slot sized and aligned for it with both fields at their declared offsets.
-unsafe impl<A, B> Staged for Pair<A, B>
+impl<A, B> Staged for Pair<A, B>
 where
     A: Staged,
     B: Staged,
@@ -229,20 +235,24 @@ where
 {
     type Out = ZipItem<A::Out, B::Out>;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         let first = self.first.codegen(ctx);
         let second = self.second.codegen(ctx);
 
-        pair::<A::Out, B::Out>(ctx, first, second)
+        Value::from_raw(pair::<A::Out, B::Out>(
+            ctx,
+            Value::into_raw(first),
+            Value::into_raw(second),
+        ))
     }
 }
 
 /// A `ZipItem<A, B>` of two values.
 fn pair<A: CopyType, B: CopyType>(
     ctx: &mut CompilationContext,
-    first: Value,
-    second: Value,
-) -> Value {
+    first: RawValue,
+    second: RawValue,
+) -> RawValue {
     ctx.struct_value::<ZipItem<A, B>>(&[
         (
             Shape::of::<A>(),

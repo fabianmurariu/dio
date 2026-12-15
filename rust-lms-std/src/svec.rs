@@ -212,11 +212,11 @@ impl<T> Clone for SVecSlice<'_, T> {
     }
 }
 
-// SAFETY: lowers exactly as its erased twin does — same reloading `(ptr, len)`.
-unsafe impl<'a, T: StagedType + 'static> Staged for SVecSlice<'a, T> {
+// Lowers exactly as its erased twin does — same reloading `(ptr, len)`.
+impl<'a, T: StagedType + 'static> Staged for SVecSlice<'a, T> {
     type Out = BorrowedSlice<'a, T>;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         self.expr.codegen(ctx)
     }
 }
@@ -225,7 +225,7 @@ impl<'a, T: StagedType + 'static> LifetimeErased for SVecSlice<'a, T> {
     type Out = BorrowedSlice<'a, T>;
     type ErasedOut = BorrowedSlice<'static, T>;
 
-    fn erase_lifetime(self) -> Box<dyn Staged<Out = BorrowedSlice<'static, T>>> {
+    fn erase_lifetime(self) -> Box<dyn DynStaged<BorrowedSlice<'static, T>>> {
         Box::new(self.expr)
     }
 }
@@ -288,15 +288,15 @@ impl<T> Clone for SVecSliceExpr<T> {
 }
 impl<T> Copy for SVecSliceExpr<T> {}
 
-// SAFETY: lowers to the `(ptr, len)` pair the host control block maintains.
-unsafe impl<T: StagedType + 'static> Staged for SVecSliceExpr<T> {
+// Lowers to the `(ptr, len)` pair the host control block maintains.
+impl<T: StagedType + 'static> Staged for SVecSliceExpr<T> {
     type Out = BorrowedSlice<'static, T>;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         // SAFETY: `SVec`'s constructors require the host storage to outlive every
         // generated use, and the guard that produced this expression borrows the
         // handle, so no growth can be emitted while it is live.
-        unsafe { raw_svec_slice::<T>(self.ctrl).assume_shared() }.codegen(ctx)
+        unsafe { raw_svec_slice::<T>(self.ctrl).assume_borrowed() }.codegen(ctx)
     }
 }
 
@@ -314,14 +314,14 @@ impl<T> Clone for SVecSliceExprMut<T> {
 }
 impl<T> Copy for SVecSliceExprMut<T> {}
 
-// SAFETY: as `SVecSliceExpr`, and the guard that produced it borrows the handle
+// As `SVecSliceExpr`, and the guard that produced it borrows the handle
 // mutably, so no other view of the same handle can coexist.
-unsafe impl<T: StagedType + 'static> Staged for SVecSliceExprMut<T> {
+impl<T: StagedType + 'static> Staged for SVecSliceExprMut<T> {
     type Out = BorrowedSliceMut<'static, T>;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         // SAFETY: see the type-level note; exclusivity comes from the guard.
-        unsafe { raw_svec_slice::<T>(self.ctrl).assume_unique() }.codegen(ctx)
+        unsafe { raw_svec_slice::<T>(self.ctrl).assume_borrowed_mut() }.codegen(ctx)
     }
 }
 
@@ -333,11 +333,11 @@ fn raw_vec_len(ctx: &Ctx, ctrl: *mut RawVec) -> Var<u64> {
     ctx.bind(unsafe { load_field_unchecked(const_mut_ptr::<RawVec>(ctrl), RawVecType::len()) })
 }
 
-// SAFETY: as `SVecSlice`, and the guard's `&mut` borrow gives exclusivity.
-unsafe impl<'a, T: StagedType + 'static> Staged for SVecSliceMut<'a, T> {
+// As `SVecSlice`, and the guard's `&mut` borrow gives exclusivity.
+impl<'a, T: StagedType + 'static> Staged for SVecSliceMut<'a, T> {
     type Out = BorrowedSliceMut<'a, T>;
 
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         self.expr.codegen(ctx)
     }
 }
@@ -346,7 +346,7 @@ impl<'a, T: StagedType + 'static> LifetimeErased for SVecSliceMut<'a, T> {
     type Out = BorrowedSliceMut<'a, T>;
     type ErasedOut = BorrowedSliceMut<'static, T>;
 
-    fn erase_lifetime(self) -> Box<dyn Staged<Out = BorrowedSliceMut<'static, T>>> {
+    fn erase_lifetime(self) -> Box<dyn DynStaged<BorrowedSliceMut<'static, T>>> {
         Box::new(self.expr)
     }
 }
