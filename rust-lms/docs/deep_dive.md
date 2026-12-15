@@ -57,12 +57,17 @@ job is a single method — `Staged::codegen` — that emits Cranelift instructio
 Everything that can become stage-1 code implements `Staged` (`src/staged.rs`):
 
 ```rust
-pub trait Staged {
+pub trait Staged {                                     // a safe trait
     type Out: StagedType;                              // the runtime type it yields
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value;
-    fn var_id(&self) -> Option<usize> { None }         // Some(id) iff a bare Var
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out>;
 }
 ```
+
+`codegen` consumes the expression and returns a `Value<Out>`: only rust-lms builds
+one from backend leaves, and it is neither `Copy` nor `Clone`. So an impl outside the
+crate can only return a child's value, at the child's type, once — it cannot relabel an
+`i64` as an `SRef`, nor emit one `SRefMut` expression twice. An erased expression is a
+`Box<dyn DynStaged<O>>`.
 
 - `Out` is the *staged* type the expression produces at runtime (`i64`, `bool`,
   `SRef<Slice<f64>>`, …). It is an associated type, so it is inferred and checked
@@ -70,9 +75,6 @@ pub trait Staged {
 - `codegen` emits the IR that computes the value and returns the Cranelift `Value`
   holding it. Side-effect-only constructs (assignment, stores, loops) return the
   cached **unit value** and have `Out = UnitType`.
-- `var_id` is an optimization hook: a bare `Var` reports its id so slice
-  operations can find register-resident `(ptr, len)` pairs instead of reloading
-  from memory (see [§10 ABI](#10-the-abi-how-values-cross-the-boundary)).
 
 This trait is the whole contract. Read a few impls back-to-back and the pattern is
 obvious: pull operands' `Value`s via `operand.codegen(ctx)`, emit one or two
@@ -186,10 +188,10 @@ pub struct Add<L, R> { left: L, right: R }
 impl<L, R, T> Staged for Add<L, R>
 where L: Staged<Out = T>, R: Staged<Out = T>, T: Num {
     type Out = T;
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value {
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<T> {
         let l = self.left.codegen(ctx);
         let r = self.right.codegen(ctx);
-        T::codegen_add(l, r, ctx.builder)
+        Value::from_raw(T::codegen_add(l.into_raw(), r.into_raw(), ctx))
     }
 }
 ```

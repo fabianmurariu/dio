@@ -115,9 +115,16 @@ check a diff against them.
 ```rust
 pub trait Staged {                       // no longer `unsafe`
     type Out: StagedType;
-    fn codegen(&self, ctx: &mut CompilationContext) -> Value<Self::Out>;
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out>;
 }
 ```
+
+- **Affinity (decided in M2).** A safe trait must not be able to duplicate a unique
+  capability: an `Rc`-shared `SRefMut` expression whose `codegen(&self)` ran twice would
+  yield two `&mut` to one place. So `codegen` takes `self`, and `Value<T>` is neither
+  `Copy` nor `Clone` (`#[must_use]`). `Var<T>` stays `Copy` for `CopyType` `T`
+  (scalars, pointers, shared slices); len-then-mutate on a unique slice goes through
+  `reborrow()`. The erased form is `Box<dyn DynStaged<O>>` (`codegen_boxed(self: Box<Self>)`).
 
 - `Value<T>` wraps today's `Value` (scalar or leaves) with a `PhantomData<T>`. Code
   outside rust-lms cannot build a `Value<T>` from a raw `ValueId`.
@@ -331,6 +338,31 @@ This is the largest mechanical change, and it removes the most `unsafe` text.
 Exit: `rg 'unsafe impl.*Staged for'` returns only the primitives (target ≤ 15); no
 `unsafe impl StagedType` outside rust-lms core and the derive.
 
+**Status: done** (2026-12-15; commits 551bb34, cf16e38, 195899e). Differences from the
+plan:
+
+- `codegen` takes `self`, not `&self` (see R1, "Affinity"); `Box<dyn Staged<Out = O>>`
+  became `Box<dyn DynStaged<O>>`.
+- No `unsafe fn` on the context: its raw IR methods (37, plus forwarders for the few
+  backend calls the `Deref` used to reach) are `pub(crate)` instead. A primitive is then
+  a safe impl inside the crate, its argument carried by the public `unsafe fn`
+  constructor that builds it (`ptr_as_ref`, `slice_from_raw_parts`, …). So
+  `rg 'unsafe impl.*Staged for'` returns **zero**, below the ≤ 15 target.
+- `Value<T>` has crate-private `from_raw`/`into_raw`/`retype`; `RawValue` (the old
+  untyped value) stays public but hidden, because the sealed `Num`/`ConstantType` hooks
+  pass it, and nothing outside the crate can turn one into a `Value<T>`.
+- The derive gained `#[staged(opaque)]` (any struct or enum, held by its address, layout
+  from `std::mem`, no leaves) and `#[staged(transparent)]` (a `repr(transparent)` struct
+  over one field, size/align checked at compile time) instead of
+  `transparent = Inner` + enum field support: `FfiArray` and `Record` are opaque,
+  `FfiByteViewArray<K>` is transparent. `ByteView<K>` lives in rust-lms core, so it
+  keeps its impl. The derive's template count rose by the two new modes.
+- `ConstantType` and `UncheckedExternArg` are safe sealed traits.
+- `RawSliceOps::assume_borrowed`(`_mut`) replaced the svec views' relabel of an
+  `SRef<Slice>` as a borrowed slice.
+- Two `compile_fail` doctests on `Staged`: an `Rc` wrapper cannot run a child twice, and
+  a safe impl cannot return a `Value<i64>` as `SRef<i64>`.
+
 ### M3: Iterators and branded indices (R4)
 
 1. Add `iter_mut` (element write-back) and `zip` into an output slice; reimplement
@@ -438,15 +470,17 @@ Exit: `call_externN_unchecked` is used only with `unsafe fn` targets.
 ## 6. Budget
 
 These are targets, recorded after each milestone. The library numbers count `unsafe`
-tokens in code (not comments).
+tokens in code (not comments). The M2 column is the M1 count plus the change measured
+between the two commits with one method (`git grep` on non-comment lines): −125, +8, −5,
+−6, −8.
 
 | | today | after M0 | M1 | M2 | M3 | M4 | M5 | target |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| rust-lms src | 513 | 516 | 502 | | | | | ≤ 90 |
-| rust-lms-derive (templates) | 21 | 22 | 22 | | | | | ≤ 20 |
-| rust-lms-std src | 82 | 82 | 80 | | | | | ≤ 15 |
-| arrow-lms src | 61 | 61 | 62 | | | | | ≤ 10 |
-| all tests + benches | 360 | 370 | 370 | | | | | ≤ 20 |
+| rust-lms src | 513 | 516 | 502 | 377 | | | | ≤ 90 |
+| rust-lms-derive (templates) | 21 | 22 | 22 | 30 | | | | ≤ 20 |
+| rust-lms-std src | 82 | 82 | 80 | 75 | | | | ≤ 15 |
+| arrow-lms src | 61 | 61 | 62 | 56 | | | | ≤ 10 |
+| all tests + benches | 360 | 370 | 370 | 362 | | | | ≤ 20 |
 
 What legitimately remains:
 

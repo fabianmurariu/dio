@@ -84,8 +84,12 @@ RUST_LMS_DEBUG_IR=1 cargo test -p rust-lms <name> -- --nocapture
 ## Architecture (rust-lms)
 
 - **`Staged` trait** (`src/staged.rs`) — the contract: `type Out: StagedType` plus
-  `fn codegen(&self, ctx) -> Value`. Everything that becomes stage-1 code
-  implements it.
+  `fn codegen(self, ctx) -> Value<Self::Out>`. Everything that becomes stage-1 code
+  implements it. A **safe** trait: only rust-lms builds a `Value<T>` from backend
+  leaves (the context's raw IR methods are `pub(crate)`), and `codegen` consumes the
+  expression while `Value` is neither `Copy` nor `Clone`, so an impl can neither
+  relabel a child's value as another type nor emit a unique capability twice.
+  `Box<dyn DynStaged<O>>` is the erased form.
 - **Type system** (`src/types.rs`, `src/num/traits.rs`) — `StagedType` (with ABI
   methods), `ConstantType`, `CopyType`, and the capability traits `Num`/`IntNum`/
   `FloatNum` that carry instruction selection (signed vs unsigned vs float). Type
