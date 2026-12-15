@@ -221,29 +221,39 @@ struct Csr {
 }
 
 impl Csr {
+    /// Node `n`'s edge range `start..end`, read with one bounds check each per node.
     fn bounds(&self, ctx: &Ctx, n: Var<u64>) -> (Var<u64>, Var<u64>) {
-        // SAFETY: `n < NODES` and `offsets` has `NODES + 1` entries.
-        let start = ctx.bind(unsafe { self.offsets.get_unchecked(n) });
-        let end = ctx.bind(unsafe { self.offsets.get_unchecked(add(n, 1u64)) });
+        let start = ctx.bind(self.offsets.get_or(n, 0u64));
+        let end = ctx.bind(self.offsets.get_or(add(n, 1u64), 0u64));
         (start, end)
     }
+}
+
+/// `column[start..end]`, as one indexed walk: the zip with `start..end` stops at the
+/// shorter side, so the bound `min(end - start, len - start)` is computed once per
+/// node and each edge pays only the loop's own compare.
+fn edge_range<I>(start: Var<u64>, end: Var<u64>, column: I) -> impl StagedIterator<Item = u64>
+where
+    I: StagedIterator<Item = u64>,
+{
+    range(start, end)
+        .zip(column.skip(start))
+        .map(|_, e| e.second())
 }
 
 impl Nbrs for Csr {
     fn nbrs(&self, ctx: &Ctx, n: Var<u64>) -> impl StagedIterator<Item = u64> + '_ {
         let (start, end) = self.bounds(ctx, n);
-        let targets = self.targets;
-        // SAFETY: CSR offsets are within `targets`.
-        range(start, end).map(move |_, j| unsafe { targets.get_unchecked(j) })
+        edge_range(start, end, self.targets.staged_iter())
     }
 
     fn window_nbrs(&self, ctx: &Ctx, n: Var<u64>) -> impl StagedIterator<Item = u64> + '_ {
         let (start, end) = self.bounds(ctx, n);
-        let (targets, ts) = (self.targets, self.ts);
-        // SAFETY: CSR offsets are within `targets` and `ts`.
+        let edges = self.targets.staged_iter().zip(self.ts);
         range(start, end)
-            .filter(move |_, j| lt(unsafe { ts.get_unchecked(j) }, WINDOW))
-            .map(move |_, j| unsafe { targets.get_unchecked(j) })
+            .zip(edges.skip(start))
+            .filter(|_, e| lt(e.second().second(), WINDOW))
+            .map(|_, e| e.second().first())
     }
 }
 
@@ -256,20 +266,26 @@ struct SliceFfi {
 
 impl Nbrs for SliceFfi {
     fn nbrs(&self, ctx: &Ctx, n: Var<u64>) -> impl StagedIterator<Item = u64> + '_ {
-        // SAFETY: the returned slice points into the graph, which outlives the call.
-        let s = ctx.bind(unsafe { call_extern2_unchecked(self.nbrs, self.g, n) });
-        // SAFETY: `j < s.len()`, and the slice points into the live graph.
-        range(0u64, s.len()).map(move |_, j| unsafe { s.get_unchecked(j) })
+        // SAFETY: the returned slice points into the graph, which outlives the call and
+        // is not mutated during it.
+        let s = ctx.bind(unsafe { call_extern2_unchecked(self.nbrs, self.g, n).assume_shared() });
+        s.staged_iter()
     }
 
     fn window_nbrs(&self, ctx: &Ctx, n: Var<u64>) -> impl StagedIterator<Item = u64> + '_ {
-        // SAFETY: both slices point into the graph, which outlives the call.
-        let s = ctx.bind(unsafe { call_extern2_unchecked(self.nbrs, self.g, n) });
-        let t = ctx.bind(unsafe { call_extern2_unchecked(self.ts, self.g, n) });
-        // SAFETY: both slices have the node's degree as length, into the live graph.
-        range(0u64, s.len())
-            .filter(move |_, j| lt(unsafe { t.get_unchecked(j) }, WINDOW))
-            .map(move |_, j| unsafe { s.get_unchecked(j) })
+        // SAFETY: both slices point into the graph, which outlives the call and is not
+        // mutated during it.
+        let (s, t) = unsafe {
+            (
+                ctx.bind(call_extern2_unchecked(self.nbrs, self.g, n).assume_shared()),
+                ctx.bind(call_extern2_unchecked(self.ts, self.g, n).assume_shared()),
+            )
+        };
+        // Both slices have the node's degree as length: one shared counter.
+        s.staged_iter()
+            .zip(t)
+            .filter(|_, e| lt(e.second(), WINDOW))
+            .map(|_, e| e.first())
     }
 }
 

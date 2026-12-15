@@ -154,8 +154,7 @@ fn break_loop_passes_through_repeat() {
                     // Filter::next: keep even elements.
                     let x = ctx.repeat(|ctx, again| {
                         ctx.exit_if(ge(i, n), done);
-                        // SAFETY: i < n was checked just above.
-                        let x = ctx.bind(unsafe { s.get_unchecked(i) });
+                        let x = ctx.bind(s.get_or(i, 0i64));
                         ctx.store(i, i + 1u64);
                         ctx.store(visited, visited + 1u64);
                         ctx.again_if(ne(rem(x, 2i64), 0i64), again);
@@ -205,16 +204,14 @@ fn hand_written_chain_emits_the_consumer_once() {
                         ctx.if_then(not(in_b), |ctx| {
                             ctx.block(|ctx, a_done| {
                                 ctx.exit_if(ge(i, na), a_done);
-                                // SAFETY: i < na.
-                                let x = ctx.bind(unsafe { a.get_unchecked(i) });
+                                let x = ctx.bind(a.get_or(i, 0i64));
                                 ctx.store(i, i + 1u64);
                                 ctx.goto(got, x);
                             });
                             ctx.store(in_b, true);
                         });
                         ctx.exit_if(ge(j, nb), done);
-                        // SAFETY: j < nb.
-                        let y = ctx.bind(unsafe { b.get_unchecked(j) });
+                        let y = ctx.bind(b.get_or(j, 0i64));
                         ctx.store(j, j + 1u64);
                         y
                     });

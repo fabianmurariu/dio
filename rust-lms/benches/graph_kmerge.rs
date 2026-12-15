@@ -270,17 +270,19 @@ impl Args {
     /// Push node `n`'s row of matrix `m` onto `heap`.
     fn push(&self, ctx: &Ctx, heap: &Heap<u64, u64>, m: Var<u64>, n: Var<u64>) {
         let at = ctx.bind(m * self.stride + n);
-        // SAFETY: `m` is a matrix and `n` a node of the graph, so `at + 1` is within
-        // `offsets`, whose entries bound rows within `nbrs` and `eids`.
-        unsafe {
-            let start = ctx.bind(self.offsets.get_unchecked(at));
-            let end = ctx.bind(self.offsets.get_unchecked(at + 1u64));
-            heap.push(
-                ctx,
-                ctx.bind(self.nbrs.subslice_unchecked(start, end)),
-                ctx.bind(self.eids.subslice_unchecked(start, end)),
-            );
-        }
+        let start = ctx.bind(self.offsets.get_or(at, 0u64));
+        let end = ctx.bind(self.offsets.get_or(at + 1u64, 0u64));
+        self.nbrs.get_range(start, end).eliminate(
+            ctx,
+            |ctx, nbrs| {
+                self.eids.get_range(start, end).eliminate(
+                    ctx,
+                    |ctx, eids| heap.push(ctx, nbrs, eids),
+                    |_| {},
+                )
+            },
+            |_| {},
+        );
     }
 
     /// Node `n`'s rows over matrices `first..first + count`, merged by a heap of
@@ -292,8 +294,8 @@ impl Args {
         count: Var<u64>,
         n: Var<u64>,
     ) -> KMergeRows<u64, u64, impl FnOnce(&Ctx, &Heap<u64, u64>)> {
-        // SAFETY: the heap gets `count <= capacity` rows, each sorted, with as many
-        // edge ids as neighbours, in the graph's arrays, which outlive the kernel.
+        // SAFETY: the heap gets `count <= capacity` rows, each sorted, in the graph's
+        // arrays, which outlive the kernel.
         unsafe {
             kmerge_rows(capacity, move |ctx, heap| {
                 range(0u64, count).for_each(ctx, |ctx, j| {
@@ -328,9 +330,7 @@ fn kernel(backend: JitBackend, nested: bool, layers: usize, runs: usize) -> Kern
             let fold = move |ctx: &Ctx, x: Var<ZipItem<u64, u64>>| {
                 ctx.store(acc, acc * 31u64 + (x.first() * 3u64 + x.second()));
             };
-            range(0u64, scan.len()).for_each(ctx, |ctx, i| {
-                // SAFETY: `i` is below the scan's length.
-                let n = ctx.bind(unsafe { scan.get_unchecked(i) });
+            scan.staged_iter().for_each(ctx, |ctx, n| {
                 let key = |_: &Ctx, x: Var<ZipItem<u64, u64>>| x.first();
                 if nested {
                     let per_layer: Vec<_> = (0..layers as u64)

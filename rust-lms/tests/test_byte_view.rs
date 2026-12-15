@@ -249,15 +249,13 @@ fn a_view_is_read_from_a_column() {
         // How many rows equal row 0 or start with row 1.
         let fun = compiler.fun1("rows", move |ctx, rows: Var<SRef<Slice<u128>>>| {
             let table = ctx.bind(const_ptr::<ByteBuffer>(table));
-            let first = row_at(ctx, rows, ctx.var(0u64), table);
-            let second = row_at(ctx, rows, ctx.var(1u64), table);
+            let first = row_at(ctx, ctx.bind(rows.get_or(0u64, 0u128)), table);
+            let second = row_at(ctx, ctx.bind(rows.get_or(1u64, 0u128)), table);
             let n = ctx.var(0u64);
-            let i = ctx.var(0u64);
-            ctx.while_loop(lt(i, rows.len()), |ctx| {
-                let s = row_at(ctx, rows, i, table);
+            rows.staged_iter().for_each(ctx, |ctx, view| {
+                let s = row_at(ctx, view, table);
                 let hit = s.bytes_eq(ctx, first) | s.starts_with(ctx, second);
                 ctx.if_then(hit, |ctx| ctx.store(n, n + 1u64));
-                ctx.store(i, i + 1u64);
             });
             n
         });
@@ -271,16 +269,11 @@ fn a_view_is_read_from_a_column() {
     });
 }
 
-/// Row `i` of `rows` against `table`.
-fn row_at(
-    ctx: &Ctx,
-    rows: Var<SRef<Slice<u128>>>,
-    i: Var<u64>,
-    table: Var<SPtr<ByteBuffer>>,
-) -> Var<Str> {
-    // SAFETY: `i` is a row, and the rows are views into `table`'s blocks, alive for
-    // the call.
-    ctx.bind(unsafe { ByteView::<Utf8>::from_parts(rows.get_unchecked(i), table) })
+/// A row's `view` against `table`.
+fn row_at(ctx: &Ctx, view: Var<u128>, table: Var<SPtr<ByteBuffer>>) -> Var<Str> {
+    // SAFETY: the rows are views into `table`'s blocks, alive for the call (a missing
+    // row's 0 is the empty inline view).
+    ctx.bind(unsafe { ByteView::<Utf8>::from_parts(view, table) })
 }
 
 /// A string is an item like any `Copy` value: the greatest of a column, by byte order.
@@ -290,8 +283,8 @@ fn a_view_is_an_iterator_item() {
     let values: Vec<RawByteView> = views.iter().map(|&v| value(&pool, v)).collect();
     for_each_backend(|mut compiler| {
         let fun = compiler.fun1("greatest", |ctx, xs: Var<SRef<Slice<Str>>>| {
-            // SAFETY: the column is not empty.
-            let best = ctx.var(unsafe { xs.get_unchecked(0u64) });
+            // The empty string is below every other.
+            let best = ctx.var(Const::<Str>::new(RawByteView::inline(b"").unwrap()));
             xs.staged_iter().for_each(ctx, move |ctx, x| {
                 let greater = gt(x.compare(ctx, best), 0i8);
                 ctx.if_then(greater, |ctx| ctx.store(best, x));

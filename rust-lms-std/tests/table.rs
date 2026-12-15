@@ -58,14 +58,8 @@ impl Counts {
                     });
                     let at = ctx.var(0u64);
                     table.for_each(ctx, |ctx, e| {
-                        // SAFETY: `out` has two slots per distinct key.
-                        unsafe {
-                            ctx.emit(out.reborrow().set_unchecked(at, e.get(ctx, key)));
-                            ctx.emit(
-                                out.reborrow()
-                                    .set_unchecked(add(at, 1u64), e.get(ctx, count)),
-                            );
-                        }
+                        ctx.bind(out.reborrow().set(at, e.get(ctx, key)));
+                        ctx.bind(out.reborrow().set(add(at, 1u64), e.get(ctx, count)));
                         ctx.store(at, add(at, 2u64));
                     });
                     table.len(ctx)
@@ -160,14 +154,8 @@ impl Counts {
                         });
                         let at = ctx.var(0u64);
                         table.for_each(ctx, |ctx, e| {
-                            // SAFETY: `out` has two slots per distinct key.
-                            unsafe {
-                                ctx.emit(out.reborrow().set_unchecked(at, e.get(ctx, key)));
-                                ctx.emit(
-                                    out.reborrow()
-                                        .set_unchecked(add(at, 1u64), e.get(ctx, count)),
-                                );
-                            }
+                            ctx.bind(out.reborrow().set(at, e.get(ctx, key)));
+                            ctx.bind(out.reborrow().set(add(at, 1u64), e.get(ctx, count)));
                             ctx.store(at, add(at, 2u64));
                         });
                         table.len(ctx)
@@ -347,12 +335,9 @@ fn string_keys_live_in_a_pool() {
                 });
                 let at = ctx.var(0u64);
                 table.for_each(ctx, |ctx, e| {
-                    // SAFETY: `out` has two slots per distinct key.
-                    unsafe {
-                        ctx.emit(out.reborrow().set_unchecked(at, e.get(ctx, text)));
-                        let n = int_cast::<u128, u64, _>(e.get(ctx, count));
-                        ctx.emit(out.reborrow().set_unchecked(add(at, 1u64), n));
-                    }
+                    ctx.bind(out.reborrow().set(at, e.get(ctx, text)));
+                    let n = int_cast::<u128, u64, _>(e.get(ctx, count));
+                    ctx.bind(out.reborrow().set(add(at, 1u64), n));
                     ctx.store(at, add(at, 2u64));
                 });
                 table.len(ctx)

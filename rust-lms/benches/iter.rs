@@ -1,7 +1,8 @@
-//! **Iterator vs hand-rolled `while_loop`**, same kernel, same backend.
+//! **Iterator vs hand-rolled index loop**, same kernel, same backend.
 //!
 //! Each shape is built twice from the same source data — once with an explicit
-//! index loop, once with the staged iterator API — and the two are measured
+//! index loop (a branded `for_each_index`, or a bare `while_loop` where there is
+//! no slice), once with the staged iterator API — and the two are measured
 //! side by side. The iterators are *fused*: `for_each` emits the loop directly
 //! rather than materialising anything, so the claim under test is that the
 //! emitted code is the same and the abstraction is free.
@@ -61,13 +62,11 @@ fn sum_manual(backend: JitBackend) -> SliceFn {
     let mut compiler = Compiler::new().with_backend(backend);
     let f = compiler.fun1("sum_manual", |ctx, a: Var<SRef<Slice<i64>>>| {
         let acc = ctx.var(0i64);
-        let i = ctx.var(0u64);
-        let n = ctx.bind(a.len());
-        ctx.while_loop(lt(i, n), move |ctx| {
-            // SAFETY: the loop condition proves `i < a.len()`.
-            let v = ctx.bind(unsafe { a.get_unchecked(i) });
-            ctx.store(acc, add(acc, v));
-            ctx.store(i, add(i, 1u64));
+        a.with_indices(ctx, |ctx, a| {
+            a.for_each_index(ctx, |ctx, i| {
+                let v = ctx.bind(a.get(i));
+                ctx.store(acc, add(acc, v));
+            });
         });
         acc
     });
@@ -92,15 +91,13 @@ fn filtered_manual(backend: JitBackend) -> SliceFn {
     let mut compiler = Compiler::new().with_backend(backend);
     let f = compiler.fun1("filtered_manual", |ctx, a: Var<SRef<Slice<i64>>>| {
         let acc = ctx.var(0i64);
-        let i = ctx.var(0u64);
-        let n = ctx.bind(a.len());
-        ctx.while_loop(lt(i, n), move |ctx| {
-            // SAFETY: the loop condition proves `i < a.len()`.
-            let v = ctx.bind(unsafe { a.get_unchecked(i) });
-            ctx.if_then(gt(v, 0i64), move |ctx| {
-                ctx.store(acc, add(acc, v));
+        a.with_indices(ctx, |ctx, a| {
+            a.for_each_index(ctx, |ctx, i| {
+                let v = ctx.bind(a.get(i));
+                ctx.if_then(gt(v, 0i64), move |ctx| {
+                    ctx.store(acc, add(acc, v));
+                });
             });
-            ctx.store(i, add(i, 1u64));
         });
         acc
     });
@@ -142,16 +139,14 @@ fn chain_manual(backend: JitBackend) -> SliceFn {
     let mut compiler = Compiler::new().with_backend(backend);
     let f = compiler.fun1("chain_manual", |ctx, a: Var<SRef<Slice<i64>>>| {
         let acc = ctx.var(0i64);
-        let i = ctx.var(0u64);
-        let n = ctx.bind(a.len());
-        ctx.while_loop(lt(i, n), move |ctx| {
-            // SAFETY: the loop condition proves `i < a.len()`.
-            let v = ctx.bind(unsafe { a.get_unchecked(i) });
-            ctx.if_then(gt(v, 0i64), move |ctx| {
-                let doubled = ctx.bind(mul(v, 2i64));
-                ctx.store(acc, add(acc, doubled));
+        a.with_indices(ctx, |ctx, a| {
+            a.for_each_index(ctx, |ctx, i| {
+                let v = ctx.bind(a.get(i));
+                ctx.if_then(gt(v, 0i64), move |ctx| {
+                    let doubled = ctx.bind(mul(v, 2i64));
+                    ctx.store(acc, add(acc, doubled));
+                });
             });
-            ctx.store(i, add(i, 1u64));
         });
         acc
     });
@@ -181,15 +176,16 @@ fn zip_manual(backend: JitBackend) -> SlicePairFn {
         "zip_manual",
         |ctx, a: Var<SRef<Slice<i64>>>, b: Var<SRef<Slice<i64>>>| {
             let acc = ctx.var(0i64);
-            let i = ctx.var(0u64);
-            let n = ctx.bind(a.len());
-            ctx.while_loop(lt(i, n), move |ctx| {
-                // SAFETY: `i < len(a)`, and the caller passes `len(b) >= len(a)`.
-                let ai = ctx.bind(unsafe { a.get_unchecked(i) });
-                // SAFETY: as above.
-                let bi = ctx.bind(unsafe { b.get_unchecked(i) });
-                ctx.store(acc, add(acc, mul(ai, bi)));
-                ctx.store(i, add(i, 1u64));
+            a.with_indices(ctx, |ctx, a| {
+                // One hoisted check that `len(b) >= len(a)` (the caller guarantees
+                // it); then `a`'s indices read `b` too.
+                a.adopt(ctx, b, |ctx, b| {
+                    a.for_each_index(ctx, |ctx, i| {
+                        let ai = ctx.bind(a.get(i));
+                        let bi = ctx.bind(b.get(i));
+                        ctx.store(acc, add(acc, mul(ai, bi)));
+                    });
+                });
             });
             acc
         },

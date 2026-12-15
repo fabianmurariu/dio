@@ -246,21 +246,19 @@ fn euler_07_nth_prime() {
 fn euler_08_largest_product_of_k_adjacent() {
     for_each_backend(|mut compiler| {
         let f = compiler.fun2("e08", |ctx, digits: Var<SRef<Slice<i64>>>, k: Var<u64>| {
-            let n = ctx.var(0u64);
-            ctx.store(n, digits.len());
-            let i = ctx.var(0u64);
             let best = ctx.var(0i64);
-            ctx.while_loop(lt(i + k, n + 1u64), move |ctx| {
-                let prod = ctx.var(1i64);
-                range(0u64, k).for_each(ctx, move |ctx, j| {
-                    // SAFETY: the outer loop maintains `i + k <= n`, and this
-                    // range proves `j < k`, so `i + j < n` for tested inputs.
-                    ctx.store(prod, prod * unsafe { digits.get_unchecked(i + j) });
-                });
-                ctx.if_then(gt(prod, best), move |ctx| {
-                    ctx.store(best, prod);
-                });
-                ctx.store(i, i + 1u64);
+            // Each window `digits[i..i + k]` that fits; the last `k - 1` starts do not.
+            range(0u64, digits.len()).for_each(ctx, move |ctx, i| {
+                digits.get_range(i, i + k).eliminate(
+                    ctx,
+                    move |ctx, window| {
+                        let prod = window.staged_iter().fold(ctx, 1i64, |_, acc, d| acc * d);
+                        ctx.if_then(gt(prod, best), move |ctx| {
+                            ctx.store(best, prod);
+                        });
+                    },
+                    |_| {},
+                );
             });
             best
         });
@@ -455,11 +453,10 @@ fn euler_21_amicable_sum() {
     with_backends(|make| {
         let mut compiler = make();
         let fill = {
-            let fill_sigma =
-                compiler.fun1("e21_sigma", |ctx, mut sigma: Var<SRefMut<Slice<u64>>>| {
-                    let n = ctx.var(0u64);
-                    ctx.store(n, sigma.reborrow().len());
-                    range(2u64, n).for_each(ctx, |ctx, i| {
+            let fill_sigma = compiler.fun1("e21_sigma", |ctx, sigma: Var<SRefMut<Slice<u64>>>| {
+                sigma.with_indices(ctx, |ctx, sigma| {
+                    sigma.for_each_index_from(ctx, 2u64, |ctx, at| {
+                        let i = ctx.bind(at.value());
                         let s = ctx.var(1u64);
                         let d = ctx.var(2u64);
                         ctx.while_loop(lt(d * d, i + 1u64), move |ctx| {
@@ -473,34 +470,33 @@ fn euler_21_amicable_sum() {
                             });
                             ctx.store(d, d + 1u64);
                         });
-                        // SAFETY: the range bound is the slice length, so `i < len`.
-                        ctx.emit(unsafe { sigma.set_unchecked(i, s) });
+                        ctx.emit(sigma.set(at, s));
                     });
-                    Const::<()>::new(())
                 });
+                Const::<()>::new(())
+            });
             compiler.compile(fill_sigma).expect("compile fill")
         };
 
         let sum = {
             let mut compiler = make();
             let sum_amicable = compiler.fun1("e21_sum", |ctx, sigma: Var<SRef<Slice<u64>>>| {
-                let n = ctx.var(0u64);
-                ctx.store(n, sigma.len());
-                let total = ctx.var(0u64);
-                range(2u64, n).for_each(ctx, move |ctx, a| {
-                    let b = ctx.var(0u64);
-                    // SAFETY: the range bound is the slice length, so `a < len`.
-                    ctx.store(b, unsafe { sigma.get_unchecked(a) });
-                    ctx.if_then(gt(b, a), move |ctx| {
-                        ctx.if_then(lt(b, n), move |ctx| {
-                            // SAFETY: this branch proves `b < n == sigma.reborrow().len()`.
-                            ctx.if_then(eq(unsafe { sigma.get_unchecked(b) }, a), move |ctx| {
-                                ctx.store(total, total + a + b);
+                sigma.with_indices(ctx, |ctx, sigma| {
+                    let total = ctx.var(0u64);
+                    sigma.for_each_index_from(ctx, 2u64, |ctx, at_a| {
+                        let a = ctx.bind(at_a.value());
+                        let b = ctx.bind(sigma.get(at_a));
+                        ctx.if_then(gt(b, a), |ctx| {
+                            // `b` is data: one check makes it an index.
+                            sigma.check(ctx, b, |ctx, at_b| {
+                                ctx.if_then(eq(sigma.get(at_b), a), move |ctx| {
+                                    ctx.store(total, total + a + b);
+                                });
                             });
                         });
                     });
-                });
-                total
+                    total
+                })
             });
             compiler.compile(sum_amicable).expect("compile sum")
         };
@@ -599,22 +595,25 @@ fn euler_34_digit_factorials() {
         let f = compiler.fun2(
             "e34",
             |ctx, upper: Var<u64>, fact: Var<SRef<Slice<u64>>>| {
-                let total = ctx.var(0u64);
-                range(3u64, upper).for_each(ctx, move |ctx, n| {
-                    let m = ctx.var(0u64);
-                    ctx.store(m, n);
-                    let sum = ctx.var(0u64);
-                    ctx.while_loop(gt(m, 0u64), move |ctx| {
-                        // SAFETY: decimal digits are in `0..10`; callers supply
-                        // the ten-entry factorial lookup table.
-                        ctx.store(sum, sum + unsafe { fact.get_unchecked(m % 10u64) });
-                        ctx.store(m, m / 10u64);
+                fact.with_indices(ctx, |ctx, fact| {
+                    let total = ctx.var(0u64);
+                    range(3u64, upper).for_each(ctx, |ctx, n| {
+                        let m = ctx.var(0u64);
+                        ctx.store(m, n);
+                        let sum = ctx.var(0u64);
+                        ctx.while_loop(gt(m, 0u64), |ctx| {
+                            // A digit indexes the table after one check.
+                            fact.check(ctx, m % 10u64, |ctx, digit| {
+                                ctx.store(sum, sum + fact.get(digit));
+                            });
+                            ctx.store(m, m / 10u64);
+                        });
+                        ctx.if_then(eq(sum, n), move |ctx| {
+                            ctx.store(total, total + n);
+                        });
                     });
-                    ctx.if_then(eq(sum, n), move |ctx| {
-                        ctx.store(total, total + n);
-                    });
-                });
-                total
+                    total
+                })
             },
         );
 
@@ -658,39 +657,35 @@ fn euler_67_max_path_sum_triangle() {
              tri: Var<SRef<Slice<i64>>>,
              mut workspace: Var<SRefMut<Slice<i64>>>,
              num_rows: Var<u64>| {
-                // Seed workspace with the bottom row.
-                let last_row_offset = ctx.var(0u64);
-                ctx.store(last_row_offset, (num_rows - 1u64) * num_rows / 2u64);
-                range(0u64, num_rows).for_each(ctx, |ctx, i| {
-                    // SAFETY: callers supply a `num_rows` workspace and a complete
-                    // triangular input; this range bounds `i` to the bottom row.
-                    let value = unsafe { tri.get_unchecked(last_row_offset + i) };
-                    ctx.emit(unsafe { workspace.reborrow().set_unchecked(i, value) });
-                });
-
-                // Fold from row num_rows-2 down to row 0.
-                range(0u64, num_rows - 1u64)
-                    .rev()
-                    .for_each(ctx, |ctx, row| {
-                        let row_offset = ctx.var(0u64);
-                        ctx.store(row_offset, row * (row + 1u64) / 2u64);
-                        range(0u64, row + 1u64).for_each(ctx, |ctx, j| {
-                            let l = ctx.var(0i64);
-                            let r = ctx.var(0i64);
-                            // SAFETY: `j < row + 1 < num_rows`, so both frontier
-                            // indices are within the workspace.
-                            ctx.store(l, unsafe { workspace.reborrow().get_unchecked(j) });
-                            ctx.store(r, unsafe { workspace.reborrow().get_unchecked(j + 1u64) });
-                            let best = ctx.var(0i64);
-                            ctx.store(best, select(gt(l, r), l, r));
-                            // SAFETY: `j` is within the workspace and `row_offset + j`
-                            // is within the complete triangular input.
-                            let value = unsafe { tri.get_unchecked(row_offset + j) } + best;
-                            ctx.emit(unsafe { workspace.reborrow().set_unchecked(j, value) });
-                        });
+                workspace.reborrow().with_indices(ctx, |ctx, ws| {
+                    // Seed workspace with the bottom row.
+                    let last_row_offset = ctx.bind((num_rows - 1u64) * num_rows / 2u64);
+                    ws.for_each_index(ctx, |ctx, i| {
+                        let value = tri.get_or(last_row_offset + i.value(), 0i64);
+                        ctx.emit(ws.set(i, value));
                     });
-                // SAFETY: tested calls use at least one triangle row.
-                unsafe { workspace.reborrow().get_unchecked(0u64) }
+
+                    // Fold from row num_rows-2 down to row 0.
+                    range(0u64, num_rows - 1u64)
+                        .rev()
+                        .for_each(ctx, |ctx, row| {
+                            let row_offset = ctx.bind(row * (row + 1u64) / 2u64);
+                            range(0u64, row + 1u64).for_each(ctx, |ctx, j| {
+                                // The frontier cells `j` and `j + 1`, each checked once.
+                                ws.check(ctx, j, |ctx, left| {
+                                    ws.check(ctx, j + 1u64, |ctx, right| {
+                                        let l = ctx.bind(ws.get(left));
+                                        let r = ctx.bind(ws.get(right));
+                                        let best = select(gt(l, r), l, r);
+                                        let cell = ctx.bind(tri.get_or(row_offset + j, 0i64));
+                                        let value = cell + best;
+                                        ctx.emit(ws.set(left, value));
+                                    });
+                                });
+                            });
+                        });
+                });
+                workspace.get_or(0u64, 0i64)
             },
         );
 

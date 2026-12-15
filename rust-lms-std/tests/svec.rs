@@ -195,31 +195,19 @@ fn view_released_then_grow() {
 /// Sum any trusted `i64` slice. Written once against the capability traits,
 /// with no idea where its storage came from.
 ///
-/// Binds once and reborrows rather than taking `S: Clone`: unique slice
-/// expressions are deliberately not `Clone`, so a `Clone` bound would silently
-/// restrict this to shared origins.
-///
-/// Each borrowed sub-expression is `bind_lt`-ed at the point it is produced, so
-/// everything downstream is an ordinary borrow-free `Var` and the plain ops
-/// apply. That is what keeps `LifetimeErased` off the arithmetic nodes.
+/// Indexes through a branded view: `with_indices` binds the slice and its length
+/// once, and each index from `for_each_index` is already known to be in bounds, so
+/// `get` emits no check and needs no `unsafe`.
 fn total<S>(ctx: &Ctx, s: S) -> Var<i64>
 where
     S: LifetimeErased,
-    S::Out: TrustedSliceType<Elem = i64>,
-    VarUse<S::Out>: LifetimeErased<Out = S::Out>,
-    <VarUse<S::Out> as LifetimeErased>::ErasedOut: TrustedSliceType<Elem = i64>,
+    S::ErasedOut: TrustedSliceType<Elem = i64>,
 {
-    let mut v = ctx.bind_lt(s);
-    let n = ctx.bind_lt(v.reborrow().len());
-    let acc = ctx.var(0i64);
-    let i = ctx.var(0u64);
-    ctx.while_loop(lt(i, n), move |ctx| {
-        // SAFETY: the loop condition proves `i < len`.
-        let elem = ctx.bind_lt(unsafe { v.reborrow().get_unchecked(i) });
-        ctx.store(acc, add(acc, elem));
-        ctx.store(i, add(i, 1u64));
-    });
-    acc
+    s.with_indices(ctx, |ctx, v| {
+        let acc = ctx.var(0i64);
+        v.for_each_index(ctx, |ctx, i| ctx.store(acc, add(acc, v.get(i))));
+        acc
+    })
 }
 
 /// The row-8 exit criterion: the *same* helper drives a function parameter and
@@ -269,12 +257,11 @@ fn mutable_view_writes_through_the_common_api() {
 
             {
                 let view = svec.as_mut_slice();
-                let mut m = ctx.bind_lt(view);
-                // SAFETY: three elements were pushed above.
-                ctx.emit_lt(unsafe { m.reborrow().set_unchecked(0u64, 7i64) });
-                // SAFETY: as above.
-                ctx.emit_lt(unsafe { m.reborrow().set_unchecked(2u64, 9i64) });
-                ctx.bind_lt(m.len())
+                view.with_indices(ctx, |ctx, m| {
+                    m.check(ctx, 0u64, |ctx, i| ctx.emit(m.set(i, 7i64)));
+                    m.check(ctx, 2u64, |ctx, i| ctx.emit(m.set(i, 9i64)));
+                    ctx.bind(m.len())
+                })
             }
         });
 
@@ -374,10 +361,14 @@ fn push_then_bind_then_use_inside_a_loop() {
 
                 let last = {
                     let view = svec.as_slice();
-                    let s = ctx.bind_lt(view);
-                    let len = ctx.bind_lt(s.len());
-                    // SAFETY: the push above guarantees `len >= 1`.
-                    ctx.bind_lt(unsafe { s.get_unchecked(sub(len, 1u64)) })
+                    view.with_indices(ctx, |ctx, s| {
+                        let last = ctx.var(0i64);
+                        // The push above makes `len >= 1`: the check always passes.
+                        s.check(ctx, sub(s.len(), 1u64), |ctx, at| {
+                            ctx.store(last, s.get(at))
+                        });
+                        last
+                    })
                 };
                 ctx.store(acc, add(acc, last));
             });
@@ -412,11 +403,13 @@ fn bound_slice_hoists_the_descriptor_load_safely() {
                 svec.push(ctx, v);
                 let last = {
                     let view = svec.as_slice();
-                    let s = ctx.bind_lt(view);
-                    let len = ctx.bind_lt(s.len());
-                    let idx = ctx.bind(sub(len, 1u64));
-                    // SAFETY: the push above guarantees `len >= 1`.
-                    ctx.bind_lt(unsafe { s.get_unchecked(idx) })
+                    view.with_indices(ctx, |ctx, s| {
+                        let idx = ctx.bind(sub(s.len(), 1u64));
+                        let last = ctx.var(0i64);
+                        // The push above makes `len >= 1`: the check always passes.
+                        s.check(ctx, idx, |ctx, at| ctx.store(last, s.get(at)));
+                        last
+                    })
                 };
                 ctx.store(acc, add(acc, last));
             });

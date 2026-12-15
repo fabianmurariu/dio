@@ -18,28 +18,34 @@ fn compile(dedup: bool) -> Kernel {
     let f = compiler.fun4(
         "kmerge_rows",
         move |ctx, keys: Var<S>, values: Var<S>, offsets: Var<S>, out: Var<Out>| {
-            let rows = ctx.bind(offsets.len() - 1u64);
-            // SAFETY: the host passes at most CAPACITY rows of sorted keys, with
-            // ascending offsets within both slices.
+            // SAFETY: the host passes at most CAPACITY rows of sorted keys.
             let merge = unsafe {
                 kmerge_rows(CAPACITY, move |ctx, heap| {
-                    range(0u64, rows).for_each(ctx, |ctx, j| {
-                        let (start, end) = (
-                            ctx.bind(offsets.get_unchecked(j)),
-                            ctx.bind(offsets.get_unchecked(j + 1u64)),
-                        );
-                        heap.push(
-                            ctx,
-                            ctx.bind(keys.subslice_unchecked(start, end)),
-                            ctx.bind(values.subslice_unchecked(start, end)),
-                        );
-                    })
+                    // Row `j` is `offsets[j]..offsets[j + 1]`: walk the offsets once,
+                    // carrying each row's end over as the next row's start.
+                    let start = ctx.var(offsets.get_or(0u64, 0u64));
+                    offsets.with_indices(ctx, |ctx, offsets| {
+                        offsets.for_each_index_from(ctx, 1u64, |ctx, i| {
+                            let end = ctx.bind(offsets.get(i));
+                            keys.get_range(start, end).eliminate(
+                                ctx,
+                                |ctx, keys| {
+                                    values.get_range(start, end).eliminate(
+                                        ctx,
+                                        |ctx, values| heap.push(ctx, keys, values),
+                                        |_| {},
+                                    )
+                                },
+                                |_| {},
+                            );
+                            ctx.store(start, end);
+                        });
+                    });
                 })
             };
             let n = ctx.var(0u64);
             let body = move |ctx: &Ctx, pair: Var<ZipItem<u64, u64>>| {
-                // SAFETY: `out` has room for every element.
-                ctx.emit(unsafe { out.set_unchecked(n, pair.second()) });
+                ctx.bind(out.set(n, pair.second()));
                 ctx.store(n, n + 1u64);
             };
             if dedup {

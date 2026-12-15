@@ -28,14 +28,12 @@ fn a_kernel_reads_values_from_every_block() {
                 let pool = StagedPoolReader::new(ctx, ctx.bind(load_ref(reader)));
                 let seven = ctx.bind(Const::<Str>::new(RawByteView::inline(b"7").unwrap()));
                 let (hits, bytes) = (ctx.var(0u64), ctx.var(0u64));
-                let i = ctx.var(0u64);
-                ctx.while_loop(lt(i, rows.len()), |ctx| {
-                    // SAFETY: `i` is a row; the views are the pool's, which nothing appends to
-                    // during the call.
-                    let s = unsafe { pool.value::<Utf8>(ctx, ctx.bind(rows.get_unchecked(i))) };
+                rows.staged_iter().for_each(ctx, |ctx, row| {
+                    // SAFETY: the views are the pool's, which nothing appends to during the
+                    // call.
+                    let s = unsafe { pool.value::<Utf8>(ctx, row) };
                     ctx.if_then(s.ends_with(ctx, seven), |ctx| ctx.store(hits, hits + 1u64));
                     ctx.store(bytes, bytes + s.byte_len());
-                    ctx.store(i, i + 1u64);
                 });
                 (hits << 32u64) | bytes
             },
@@ -74,19 +72,22 @@ fn a_kernel_copies_values_into_a_pool() {
             "copy_in",
             move |ctx,
                   rows: Var<SRef<Slice<u128>>>,
-                  mut out: Var<SRefMut<Slice<u128>>>,
+                  out: Var<SRefMut<Slice<u128>>>,
                   pool: Var<SRef<PoolRef>>| {
                 // SAFETY: the test's pool, in place and appended to by this call only.
                 let pool = unsafe { StagedPool::new(ctx, pool, new_block) };
                 let table = ctx.bind(const_ptr::<ByteBuffer>(table));
-                range(0u64, rows.len()).for_each(ctx, move |ctx, i| {
-                    // SAFETY: `i` is a row of both slices; the views are `source`'s.
-                    unsafe {
-                        let s =
-                            ctx.bind(ByteView::<Binary>::from_parts(rows.get_unchecked(i), table));
-                        let view = pool.copy_in(ctx, s);
-                        ctx.emit(out.reborrow().set_unchecked(i, view));
-                    }
+                rows.with_indices(ctx, |ctx, rows| {
+                    rows.adopt(ctx, out, |ctx, out| {
+                        rows.for_each_index(ctx, |ctx, i| {
+                            // SAFETY: the views are `source`'s.
+                            let s = ctx.bind(unsafe {
+                                ByteView::<Binary>::from_parts(rows.get(i), table)
+                            });
+                            let view = pool.copy_in(ctx, s);
+                            ctx.emit(out.set(i, view));
+                        });
+                    });
                 });
                 Const::<()>::new(())
             },
@@ -141,29 +142,35 @@ fn a_value_already_in_the_pool_keeps_its_view() {
             "copy_twice",
             move |ctx,
                   rows: Var<SRef<Slice<u128>>>,
-                  mut copied: Var<SRefMut<Slice<u128>>>,
-                  mut again: Var<SRefMut<Slice<u128>>>,
+                  copied: Var<SRefMut<Slice<u128>>>,
+                  again: Var<SRefMut<Slice<u128>>>,
                   pool: Var<SRef<PoolRef>>| {
                 // SAFETY: the test's pool, in place and appended to by this call only.
                 let pool = unsafe { StagedPool::new(ctx, pool, new_block) };
                 let table = ctx.bind(const_ptr::<ByteBuffer>(table));
-                // SAFETY (every read): rows of the slices; `source`'s views and the pool's.
-                let source = |ctx: &Ctx, i: Var<u64>| unsafe {
-                    ctx.bind(ByteView::<Binary>::from_parts(rows.get_unchecked(i), table))
+                // SAFETY (every read): `source`'s views and the pool's.
+                let source = |ctx: &Ctx, row: Var<u128>| unsafe {
+                    ctx.bind(ByteView::<Binary>::from_parts(row, table))
                 };
-                let first = pool.copy_in(ctx, source(ctx, ctx.var(0u64)));
-                let early = unsafe { pool.value::<Binary>(ctx, first) };
-                ctx.emit(unsafe { copied.reborrow().set_unchecked(0u64, first) });
-                range(1u64, rows.len()).for_each(ctx, |ctx, i| unsafe {
-                    let view = pool.copy_in(ctx, source(ctx, i));
-                    ctx.emit(copied.reborrow().set_unchecked(i, view));
-                    let read = pool.value::<Binary>(ctx, view);
-                    ctx.emit(again.reborrow().set_unchecked(i, pool.copy_in(ctx, read)));
-                });
-                ctx.emit(unsafe {
-                    again
-                        .reborrow()
-                        .set_unchecked(0u64, pool.copy_in(ctx, early))
+                rows.with_indices(ctx, |ctx, rows| {
+                    rows.adopt(ctx, copied, |ctx, copied| {
+                        rows.adopt(ctx, again, |ctx, again| {
+                            rows.check(ctx, 0u64, |ctx, zero| {
+                                let first =
+                                    pool.copy_in(ctx, source(ctx, ctx.bind(rows.get(zero))));
+                                let early = unsafe { pool.value::<Binary>(ctx, first) };
+                                ctx.emit(copied.set(zero, first));
+                                rows.for_each_index_from(ctx, 1u64, |ctx, i| {
+                                    let view =
+                                        pool.copy_in(ctx, source(ctx, ctx.bind(rows.get(i))));
+                                    ctx.emit(copied.set(i, view));
+                                    let read = unsafe { pool.value::<Binary>(ctx, view) };
+                                    ctx.emit(again.set(i, pool.copy_in(ctx, read)));
+                                });
+                                ctx.emit(again.set(zero, pool.copy_in(ctx, early)));
+                            });
+                        });
+                    });
                 });
                 Const::<()>::new(())
             },

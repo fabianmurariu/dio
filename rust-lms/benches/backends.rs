@@ -101,7 +101,8 @@ fn build_sum_above_median(backend: JitBackend) -> SumAboveMedian {
             let n = ctx.bind(a.len());
             let mid = ctx.bind(div(n, 2u64));
             // Median of the (pre-sorted) first array.
-            let m = ctx.bind(unsafe { a.get_unchecked(mid) });
+            // Out of bounds only when `a` is empty, where the loop below never runs.
+            let m = ctx.bind(a.get_or(mid, 0i64));
             let acc = ctx.var(0i64);
             // `zip` stops at the shorter side; the caller passes `len(b) >= len(a)`,
             // so this is the same trip count the manual `i < n` loop had.

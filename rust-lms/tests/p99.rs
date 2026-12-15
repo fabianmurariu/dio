@@ -40,12 +40,17 @@ fn p99_01_last_element() {
 #[test]
 fn p99_05_reverse_in_place() {
     for_each_backend(|mut compiler| {
-        let f = compiler.fun1("p05_reverse", |ctx, mut arr: Var<SRefMut<Slice<i64>>>| {
+        let f = compiler.fun1("p05_reverse", |ctx, arr: Var<SRefMut<Slice<i64>>>| {
             // Swap each `i` in the front half with its mirror `n - 1 - i`.
-            let n = ctx.bind(arr.reborrow().len());
-            range(0u64, n / 2u64).for_each(ctx, move |ctx, i| {
-                // SAFETY: `i < n / 2`, so both `i` and `n - 1 - i` are below `n`.
-                ctx.emit(unsafe { arr.reborrow().swap_unchecked(i, n - 1u64 - i) });
+            arr.with_indices(ctx, |ctx, arr| {
+                let n = arr.len();
+                range(0u64, n / 2u64).for_each(ctx, |ctx, i| {
+                    arr.check(ctx, i, |ctx, front| {
+                        arr.check(ctx, n - 1u64 - i, |ctx, back| {
+                            ctx.emit(arr.swap(front, back))
+                        });
+                    });
+                });
             });
             Const::<()>::new(())
         });

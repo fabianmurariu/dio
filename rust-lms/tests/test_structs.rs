@@ -33,9 +33,10 @@ fn test_borrowed_struct_of_slices() {
         let sum_deg = compiler.fun1("sum_degrees", |ctx, g: Var<FfiAdjListStaged>| {
             let offsets = g.get(FfiAdjListType::offsets());
             let n = g.get(FfiAdjListType::num_nodes());
-            range(0, n).fold(ctx, 0, |_, acc, i| {
-                let deg = unsafe { offsets.get_unchecked(i + 1) - offsets.get_unchecked(i) };
-                acc + deg
+            range(0, n).fold(ctx, 0, |ctx, acc, i| {
+                let start = ctx.bind(offsets.get_or(i, 0u64));
+                let end = ctx.bind(offsets.get_or(i + 1, 0u64));
+                acc + (end - start)
             })
         });
         let compiled = compiler.compile(sum_deg).expect("compilation failed");
@@ -75,8 +76,8 @@ fn test_borrowed_struct_returned_by_value() {
 /// Stage-0 view of an [`FfiAdjList`] inside a kernel: its fields, bound once.
 ///
 /// Row `i` is the staged slice `neighbours[offsets[i]..offsets[i + 1]]`, and
-/// [`rows`](Self::rows) iterates them with random access, so it composes with
-/// `enumerate` and `zip` like a slice iterator does.
+/// [`rows`](Self::rows) iterates them, so it composes with `enumerate` and `zip`
+/// like a slice iterator does.
 #[derive(Clone, Copy)]
 struct AdjListStaged {
     offsets: Var<SRef<Slice<u64>>>,
@@ -85,12 +86,7 @@ struct AdjListStaged {
 }
 
 impl AdjListStaged {
-    /// # Safety
-    ///
-    /// At execution the graph must be a valid CSR: `offsets` holds at least
-    /// `num_nodes + 1` non-decreasing entries, and `offsets[num_nodes] <=
-    /// neighbours.len()`. Rows are read without bounds checks.
-    unsafe fn new(ctx: &Ctx, graph: Var<FfiAdjListStaged>) -> Self {
+    fn new(ctx: &Ctx, graph: Var<FfiAdjListStaged>) -> Self {
         AdjListStaged {
             offsets: ctx.bind(graph.get(FfiAdjListType::offsets())),
             neighbours: ctx.bind(graph.get(FfiAdjListType::neighbours())),
@@ -102,19 +98,19 @@ impl AdjListStaged {
         self.num_nodes
     }
 
-    /// The adjacency list of `node`.
-    ///
-    /// # Safety
-    ///
-    /// `node < num_nodes` at execution.
-    unsafe fn row(self, ctx: &Ctx, node: Var<u64>) -> Var<SRef<Slice<u64>>> {
-        // SAFETY: `node < num_nodes` (caller) and the CSR invariant of `new`
-        // make both offsets readable and `start <= end <= neighbours.len()`.
-        unsafe {
-            let start = ctx.bind(self.offsets.get_unchecked(node));
-            let end = ctx.bind(self.offsets.get_unchecked(node + 1u64));
-            ctx.bind(self.neighbours.subslice_unchecked(start, end))
-        }
+    /// The adjacency list of `node`, or a jump to `done` when the graph is not a
+    /// valid CSR there (an offset missing, decreasing, or past the neighbours).
+    fn row(self, ctx: &Ctx, node: Var<u64>, done: Label<'_>) -> Var<SRef<Slice<u64>>> {
+        // A missing offset makes `start > end`, which `get_range` rejects.
+        let start = ctx.bind(self.offsets.get_or(node, u64::MAX));
+        let end = ctx.bind(self.offsets.get_or(node + 1u64, 0u64));
+        let row = ctx.var(self.neighbours);
+        self.neighbours.get_range(start, end).eliminate(
+            ctx,
+            |ctx, sub| ctx.store(row, sub),
+            |ctx| ctx.exit(done),
+        );
+        row
     }
 
     /// Iterate the rows, in node order.
@@ -161,19 +157,9 @@ impl Cursor for AdjRowsCursor {
     fn next(self, ctx: &Ctx, done: Label<'_>) -> (Var<SRef<Slice<u64>>>, ()) {
         let pos = self.pos;
         ctx.exit_if(ge(pos, self.graph.num_nodes()), done);
-        // SAFETY: the exit above proves `pos < num_nodes`.
-        let row = unsafe { self.graph.row(ctx, pos) };
+        let row = self.graph.row(ctx, pos, done);
         ctx.store(pos, pos + 1u64);
         (row, ())
-    }
-
-    fn indexed_len(&mut self, _ctx: &Ctx) -> Option<Var<u64>> {
-        Some(self.graph.num_nodes())
-    }
-
-    unsafe fn next_at(self, ctx: &Ctx, index: Var<u64>) -> (Var<SRef<Slice<u64>>>, ()) {
-        // SAFETY: forwarded from the caller (`index < num_nodes`).
-        (unsafe { self.graph.row(ctx, index) }, ())
     }
 }
 
@@ -188,13 +174,15 @@ fn test_adj_rows_enumerate_degrees() {
         let degrees = compiler.fun2(
             "degrees",
             |ctx, graph: Var<FfiAdjListStaged>, out: Var<SRefMut<Slice<u64>>>| {
-                // SAFETY: the host passes a valid CSR.
-                let graph = unsafe { AdjListStaged::new(ctx, graph) };
-                graph.rows().enumerate().for_each(ctx, |ctx, pair| {
-                    let node = ctx.bind(pair.first());
-                    let row = ctx.bind(pair.second());
-                    // SAFETY: `out` has one slot per node.
-                    ctx.emit(unsafe { out.set_unchecked(node, row.len()) });
+                let graph = AdjListStaged::new(ctx, graph);
+                out.with_indices(ctx, |ctx, out| {
+                    graph.rows().enumerate().for_each(ctx, |ctx, pair| {
+                        let row = ctx.bind(pair.second());
+                        // A node with no slot in `out` is skipped.
+                        out.check(ctx, pair.first(), |ctx, node| {
+                            ctx.emit(out.set(node, row.len()));
+                        });
+                    });
                 });
                 Const::<()>::new(())
             },
@@ -218,8 +206,7 @@ fn test_adj_rows_nested_iteration() {
     for_each_backend(|mut compiler| {
         // Sum over nodes of (node * sum of its neighbour ids).
         let weighted = compiler.fun1("weighted", |ctx, graph: Var<FfiAdjListStaged>| {
-            // SAFETY: the host passes a valid CSR.
-            let graph = unsafe { AdjListStaged::new(ctx, graph) };
+            let graph = AdjListStaged::new(ctx, graph);
             let total = ctx.var(0u64);
             graph.rows().enumerate().for_each(ctx, |ctx, pair| {
                 let node = ctx.bind(pair.first());
@@ -252,14 +239,13 @@ fn test_adj_rows_nested_iteration() {
 }
 
 #[test]
-fn test_adj_rows_zip_random_access() {
+fn test_adj_rows_zip() {
     for_each_backend(|mut compiler| {
-        // zip with a per-node weight slice drives the rows by index (`next_at`).
+        // zip pulls the rows and a per-node weight slice in lockstep.
         let score = compiler.fun2(
             "score",
             |ctx, graph: Var<FfiAdjListStaged>, weights: Var<SRef<Slice<u64>>>| {
-                // SAFETY: the host passes a valid CSR.
-                let graph = unsafe { AdjListStaged::new(ctx, graph) };
+                let graph = AdjListStaged::new(ctx, graph);
                 let total = ctx.var(0u64);
                 graph.rows().zip(weights).for_each(ctx, |ctx, pair| {
                     let row = ctx.bind(pair.first());
@@ -827,12 +813,19 @@ fn test_struct_read_from_slice_is_a_copy() {
     for_each_backend(|mut compiler| {
         let f = compiler.fun1(
             "copy_then_overwrite",
-            |ctx, mut points: Var<SRefMut<Slice<Point>>>| {
-                // SAFETY: called with two points.
-                let first = ctx.bind(unsafe { points.reborrow().get_unchecked(0u64) });
-                let second = ctx.bind(unsafe { points.reborrow().get_unchecked(1u64) });
-                ctx.emit(unsafe { points.set_unchecked(0u64, second) });
-                first.get(PointType::x())
+            |ctx, points: Var<SRefMut<Slice<Point>>>| {
+                points.with_indices(ctx, |ctx, points| {
+                    let x = ctx.var(0i64);
+                    points.check(ctx, 0u64, |ctx, i| {
+                        points.check(ctx, 1u64, |ctx, j| {
+                            let first = ctx.bind(points.get(i));
+                            let second = ctx.bind(points.get(j));
+                            ctx.emit(points.set(i, second));
+                            ctx.store(x, first.get(PointType::x()));
+                        });
+                    });
+                    x
+                })
             },
         );
         let compiled = compiler.compile(f).expect("compilation failed");

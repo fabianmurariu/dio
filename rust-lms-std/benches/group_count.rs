@@ -323,39 +323,40 @@ fn chained_u64_str(backend: JitBackend) -> Kernel {
                     StagedPool::new(ctx, pool, new_block),
                 )
             };
-            let n = ctx.bind(keys.len());
-            range(0u64, n).for_each(ctx, |ctx, i| {
-                // SAFETY: `i < n`, and every column has `n` rows; views index `input`.
-                let (k, view, v, s) = unsafe {
-                    let view = ctx.bind(views.get_unchecked(i));
-                    (
-                        ctx.bind(keys.get_unchecked(i)),
-                        view,
-                        ctx.bind(values.get_unchecked(i)),
-                        ctx.bind(ByteView::<Utf8>::from_parts(view, input)),
-                    )
-                };
-                let low = ctx.bind(int_cast::<u64, u128, _>(view));
-                let hash = hash_word(ctx, hash_word(ctx, SEED, k), low);
-                let e = table.find_or_insert(
-                    ctx,
-                    hash,
-                    |ctx, e| {
-                        let same = ctx.var(false);
-                        ctx.if_then(eq(e.get(ctx, key), k), |ctx| {
-                            // SAFETY: an entry's view was copied into `pool`.
-                            let stored = unsafe { pool.value::<Utf8>(ctx, e.get(ctx, text)) };
-                            ctx.store(same, stored.bytes_eq(ctx, s));
+            // One length check per column, none per row.
+            keys.with_indices(ctx, |ctx, keys| {
+                keys.adopt(ctx, views, |ctx, views| {
+                    keys.adopt(ctx, values, |ctx, values| {
+                        keys.for_each_index(ctx, |ctx, i| {
+                            let view = ctx.bind(views.get(i));
+                            let (k, v) = (ctx.bind(keys.get(i)), ctx.bind(values.get(i)));
+                            // SAFETY: the views index `input`.
+                            let s = ctx.bind(unsafe { ByteView::<Utf8>::from_parts(view, input) });
+                            let low = ctx.bind(int_cast::<u64, u128, _>(view));
+                            let hash = hash_word(ctx, hash_word(ctx, SEED, k), low);
+                            let e = table.find_or_insert(
+                                ctx,
+                                hash,
+                                |ctx, e| {
+                                    let same = ctx.var(false);
+                                    ctx.if_then(eq(e.get(ctx, key), k), |ctx| {
+                                        // SAFETY: an entry's view was copied into `pool`.
+                                        let stored =
+                                            unsafe { pool.value::<Utf8>(ctx, e.get(ctx, text)) };
+                                        ctx.store(same, stored.bytes_eq(ctx, s));
+                                    });
+                                    same
+                                },
+                                |ctx, e| {
+                                    e.set(ctx, key, k);
+                                    e.set(ctx, text, pool.copy_in(ctx, s));
+                                },
+                            );
+                            e.set(ctx, count, ctx.bind(add(e.get(ctx, count), 1u64)));
+                            e.set(ctx, sum, ctx.bind(add(e.get(ctx, sum), v)));
                         });
-                        same
-                    },
-                    |ctx, e| {
-                        e.set(ctx, key, k);
-                        e.set(ctx, text, pool.copy_in(ctx, s));
-                    },
-                );
-                e.set(ctx, count, ctx.bind(add(e.get(ctx, count), 1u64)));
-                e.set(ctx, sum, ctx.bind(add(e.get(ctx, sum), v)));
+                    });
+                });
             });
             let acc = ctx.var(0u64);
             table.for_each(ctx, |ctx, e| {
@@ -420,22 +421,26 @@ fn ffi_index_u64_str(backend: JitBackend) -> Kernel {
               views: Views,
               values: U64s,
               mut index: Var<SRefMut<Opaque<StrIndex>>>| {
-            let n = ctx.bind(keys.len());
-            range(0u64, n).for_each(ctx, |ctx, i| {
-                // SAFETY: `i < n`, and every column has `n` rows.
-                let (k, view, v) = unsafe {
-                    (
-                        ctx.bind(keys.get_unchecked(i)),
-                        ctx.bind(views.get_unchecked(i)),
-                        ctx.bind(values.get_unchecked(i)),
-                    )
-                };
-                let lo = ctx.bind(int_cast::<u64, u128, _>(view));
-                let hi = ctx.bind(int_cast::<u64, u128, _>(shr(view, 64u128)));
-                // SAFETY: the views index the input pool the index was built with.
-                let p =
-                    ctx.bind(unsafe { call_extern4_unchecked(find, index.reborrow(), k, lo, hi) });
-                fold_into(ctx, p, v);
+            // One length check per column, none per row.
+            keys.with_indices(ctx, |ctx, keys| {
+                keys.adopt(ctx, views, |ctx, views| {
+                    keys.adopt(ctx, values, |ctx, values| {
+                        keys.for_each_index(ctx, |ctx, i| {
+                            let (k, view, v) = (
+                                ctx.bind(keys.get(i)),
+                                ctx.bind(views.get(i)),
+                                ctx.bind(values.get(i)),
+                            );
+                            let lo = ctx.bind(int_cast::<u64, u128, _>(view));
+                            let hi = ctx.bind(int_cast::<u64, u128, _>(shr(view, 64u128)));
+                            // SAFETY: the views index the input pool the index was built with.
+                            let p = ctx.bind(unsafe {
+                                call_extern4_unchecked(find, index.reborrow(), k, lo, hi)
+                            });
+                            fold_into(ctx, p, v);
+                        });
+                    });
+                });
             });
             ctx.var(0u64)
         },

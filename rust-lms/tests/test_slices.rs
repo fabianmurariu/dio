@@ -64,11 +64,15 @@ fn test_slice_len_empty() {
 }
 
 #[test]
-fn test_slice_get_unchecked() {
+fn test_slice_branded_get() {
+    // One check of the index, then a load with no bounds check.
     for_each_backend(|mut compiler| {
-        let get_second = compiler.fun1("get_second", |_ctx, arr: Var<SRef<Slice<i64>>>| {
-            // SAFETY: this test calls the kernel only with slices of length >= 2.
-            unsafe { arr.get_unchecked(1u64) }
+        let get_second = compiler.fun1("get_second", |ctx, arr: Var<SRef<Slice<i64>>>| {
+            arr.with_indices(ctx, |ctx, arr| {
+                let out = ctx.var(-1i64);
+                arr.check(ctx, 1u64, |ctx, i| ctx.store(out, arr.get(i)));
+                out
+            })
         });
         let compiled = compiler.compile(get_second).expect("compilation failed");
         let f = compiled.as_fn();
@@ -91,11 +95,13 @@ fn test_slice_sum() {
 }
 
 #[test]
-fn test_slice_mutable_set() {
+fn test_slice_branded_set() {
     for_each_backend(|mut compiler| {
-        let set_first = compiler.fun1("set_first", |_ctx, arr: Var<SRefMut<Slice<i64>>>| {
-            // SAFETY: this test calls the kernel only with non-empty slices.
-            unsafe { arr.set_unchecked(0u64, 999i64) }
+        let set_first = compiler.fun1("set_first", |ctx, arr: Var<SRefMut<Slice<i64>>>| {
+            arr.with_indices(ctx, |ctx, arr| {
+                arr.check(ctx, 0u64, |ctx, i| ctx.emit(arr.set(i, 999i64)));
+            });
+            Const::<()>::new(())
         });
         let compiled = compiler.compile(set_first).expect("compilation failed");
         let f = compiled.as_fn();
@@ -132,9 +138,11 @@ fn test_slice_map_in_place() {
             "double_then_bump",
             |ctx, mut arr: Var<SRefMut<Slice<i64>>>| {
                 arr.reborrow().map_in_place(ctx, |x| x * 2i64);
-                // SAFETY: the test calls this kernel with 4 elements.
-                let sub = unsafe { arr.reborrow().subslice_unchecked(2u64, 4u64) };
-                sub.map_in_place(ctx, |x| x + 1i64);
+                arr.reborrow().get_range(2u64, 4u64).eliminate(
+                    ctx,
+                    |ctx, sub| sub.map_in_place(ctx, |x| x + 1i64),
+                    |_| {},
+                );
                 Const::<()>::new(())
             },
         );
@@ -151,9 +159,16 @@ fn test_slice_map_in_place() {
 fn test_slice_subslice() {
     for_each_backend(|mut compiler| {
         let sum_middle = compiler.fun1("sum_middle", |ctx, arr: Var<SRef<Slice<i64>>>| {
-            // SAFETY: this test calls the kernel only with slices of length >= 4.
-            let sub = unsafe { arr.subslice_unchecked(1u64, 4u64) };
-            sub.staged_iter().sum(ctx)
+            let total = ctx.var(-1i64);
+            arr.get_range(1u64, 4u64).eliminate(
+                ctx,
+                move |ctx, sub| {
+                    let s = sub.staged_iter().sum(ctx);
+                    ctx.store(total, s);
+                },
+                |_| {},
+            );
+            total
         });
         let compiled = compiler.compile(sum_middle).expect("compilation failed");
         let f = compiled.as_fn();
@@ -165,11 +180,16 @@ fn test_slice_subslice() {
 #[test]
 fn test_slice_swap() {
     for_each_backend(|mut compiler| {
-        let swap = compiler.fun1("swap_ends", |_ctx, mut arr: Var<SRefMut<Slice<i64>>>| {
-            // swap arr[0] and arr[last]
-            let last = arr.reborrow().len() - 1u64;
-            // SAFETY: this test calls the kernel only with non-empty slices.
-            unsafe { arr.swap_unchecked(0u64, last) }
+        let swap = compiler.fun1("swap_ends", |ctx, arr: Var<SRefMut<Slice<i64>>>| {
+            // swap arr[0] and arr[last]; an empty slice fails the first check
+            arr.with_indices(ctx, |ctx, arr| {
+                arr.check(ctx, 0u64, |ctx, first| {
+                    arr.check(ctx, arr.len() - 1u64, |ctx, last| {
+                        ctx.emit(arr.swap(first, last));
+                    });
+                });
+            });
+            Const::<()>::new(())
         });
         let compiled = compiler.compile(swap).expect("compilation failed");
         let f = compiled.as_fn();
@@ -181,17 +201,26 @@ fn test_slice_swap() {
 
 #[test]
 fn test_slice_of_slice() {
-    // Slicing is closed: a sub-slice supports `slice_unchecked` again.
+    // Slicing is closed: a sub-slice supports `get_range` again.
     for_each_backend(|mut compiler| {
         let sum = compiler.fun1("sub_of_sub", |ctx, arr: Var<SRef<Slice<i64>>>| {
             // arr[1..5] then [1..3] of that == arr[2..4]
-            // SAFETY: this test uses slices of length >= 5, and both ranges are
-            // ordered and within their respective source slices.
-            let sub = unsafe {
-                arr.subslice_unchecked(1u64, 5u64)
-                    .subslice_unchecked(1u64, 3u64)
-            };
-            sub.staged_iter().sum(ctx)
+            let total = ctx.var(-1i64);
+            arr.get_range(1u64, 5u64).eliminate(
+                ctx,
+                move |ctx, outer| {
+                    outer.get_range(1u64, 3u64).eliminate(
+                        ctx,
+                        move |ctx, sub| {
+                            let s = sub.staged_iter().sum(ctx);
+                            ctx.store(total, s);
+                        },
+                        |_| {},
+                    );
+                },
+                |_| {},
+            );
+            total
         });
         let compiled = compiler.compile(sum).expect("compilation failed");
         let f = compiled.as_fn();
@@ -202,16 +231,17 @@ fn test_slice_of_slice() {
 
 #[test]
 fn test_mut_subslice_stays_mutable() {
-    // A sub-slice of `&mut [T]` is itself `&mut [T]`, so `set_unchecked` works.
+    // A sub-slice of `&mut [T]` is itself `&mut [T]`, so `set` works.
     for_each_backend(|mut compiler| {
-        let set = compiler.fun1("mut_sub_set", |_ctx, arr: Var<SRefMut<Slice<i64>>>| {
+        let set = compiler.fun1("mut_sub_set", |ctx, arr: Var<SRefMut<Slice<i64>>>| {
             // sub = &mut arr[1..3]; sub[1] = 777  =>  writes arr[2]
-            // SAFETY: this test uses slices of length >= 3; both the range and
-            // element index are within bounds and no overlapping view is used.
-            unsafe {
-                arr.subslice_unchecked(1u64, 3u64)
-                    .set_unchecked(1u64, 777i64)
-            }
+            let wrote = ctx.var(false);
+            arr.get_range(1u64, 3u64).eliminate(
+                ctx,
+                move |ctx, sub| ctx.store(wrote, sub.set(1u64, 777i64)),
+                |_| {},
+            );
+            wrote
         });
         let compiled = compiler.compile(set).expect("compilation failed");
         let f = compiled.as_fn();
@@ -242,9 +272,7 @@ fn test_checked_slice_operations_evaluate_the_slice_once() {
         let mut compiler = make();
         CHECKED_GET_SLICE_CODEGENS.store(0, Ordering::SeqCst);
         let get = compiler.fun1("checked_get_once", |_ctx, arr: Var<SRef<Slice<i64>>>| {
-            // SAFETY: the full range is ordered and bounded by `arr.len()`.
-            let full = unsafe { arr.subslice_unchecked(0u64, arr.len()) };
-            CountedSharedSlice { inner: full }.get_or(0u64, -1i64)
+            CountedSharedSlice { inner: arr }.get_or(0u64, -1i64)
         });
         let compiled = compiler.compile(get).expect("compilation failed");
         assert_eq!(CHECKED_GET_SLICE_CODEGENS.load(Ordering::SeqCst), 1);
@@ -252,15 +280,9 @@ fn test_checked_slice_operations_evaluate_the_slice_once() {
 
         CHECKED_SET_SLICE_CODEGENS.store(0, Ordering::SeqCst);
         let mut compiler = make();
-        let set = compiler.fun1(
-            "checked_set_once",
-            |_ctx, mut arr: Var<SRefMut<Slice<i64>>>| {
-                let len = arr.reborrow().len();
-                // SAFETY: the full range is ordered and bounded by `arr.len()`.
-                let full = unsafe { arr.subslice_unchecked(0u64, len) };
-                CountedMutSlice { inner: full }.set(0u64, 14i64)
-            },
-        );
+        let set = compiler.fun1("checked_set_once", |_ctx, arr: Var<SRefMut<Slice<i64>>>| {
+            CountedMutSlice { inner: arr }.set(0u64, 14i64)
+        });
         let compiled = compiler.compile(set).expect("compilation failed");
         assert_eq!(CHECKED_SET_SLICE_CODEGENS.load(Ordering::SeqCst), 1);
         let mut data = [12i64, 13];
@@ -307,42 +329,29 @@ fn test_checked_mutable_slice_set() {
 }
 
 #[test]
-fn test_consuming_mutable_element_projection() {
-    for_each_backend(|mut compiler| {
-        let set = compiler.fun1("element_ref", |_ctx, arr: Var<SRefMut<Slice<i64>>>| {
-            // SAFETY: the test invokes this kernel with a slice of length 3.
-            let element = unsafe { arr.get_ref_unchecked(1u64) };
-            store_ref(element, Const::<i64>::new(77))
-        });
-        let compiled = compiler.compile(set).expect("compilation failed");
-        let mut data = [1i64, 2, 3];
-        compiled.call(&mut data);
-        assert_eq!(data, [1, 77, 3]);
-    });
-}
-
-#[test]
 fn test_subslice_bind_reuse() {
     // `ctx.bind` materializes the sub-slice once; the resulting `Var` is `Copy`,
     // so it can be reused (len + element reads) with no `.clone()`.
     for_each_backend(|mut compiler| {
         let sum = compiler.fun1("bind_sub", |ctx, arr: Var<SRef<Slice<i64>>>| {
-            // SAFETY: this test calls the kernel only with slices of length >= 4.
-            let sub: Var<SRef<Slice<i64>>> =
-                ctx.bind(unsafe { arr.subslice_unchecked(1u64, 4u64) });
-            let i = ctx.var(0u64);
             let total = ctx.var(0i64);
-            ctx.while_loop(lt(i, sub.len()), move |ctx| {
-                // SAFETY: the loop condition proves `i < sub.len()`.
-                ctx.store(total, total + unsafe { sub.get_unchecked(i) });
-                ctx.store(i, i + 1u64);
-            });
+            arr.get_range(1u64, 4u64).eliminate(
+                ctx,
+                move |ctx, sub: Var<SRef<Slice<i64>>>| {
+                    // `sub` is used twice: for its indices, then for its length.
+                    sub.with_indices(ctx, |ctx, xs| {
+                        xs.for_each_index(ctx, |ctx, i| ctx.store(total, total + xs.get(i)));
+                    });
+                    ctx.store(total, total + int_cast::<i64, u64, _>(sub.len() * 1000u64));
+                },
+                |_| {},
+            );
             total
         });
         let compiled = compiler.compile(sum).expect("compilation failed");
         let f = compiled.as_fn();
         let data: [i64; 6] = [100, 10, 20, 30, 200, 300];
-        assert_eq!(f.call(&data[..]), 60); // arr[1..4] = [10, 20, 30]
+        assert_eq!(f.call(&data[..]), 3060); // arr[1..4] = [10, 20, 30], len 3
     });
 }
 
@@ -378,11 +387,15 @@ fn test_slice_f64() {
 #[test]
 fn test_slice_return_subslice_len() {
     for_each_backend(|mut compiler| {
-        let get_half_len = compiler.fun1("get_half_len", |_ctx, arr: Var<SRef<Slice<i64>>>| {
+        let get_half_len = compiler.fun1("get_half_len", |ctx, arr: Var<SRef<Slice<i64>>>| {
             let half = arr.len() / 2u64;
-            // SAFETY: `half = len / 2`, so `0 <= half <= len`.
-            let sub = unsafe { arr.subslice_unchecked(0u64, half) };
-            sub.len()
+            let out = ctx.var(u64::MAX);
+            arr.get_range(0u64, half).eliminate(
+                ctx,
+                move |ctx, sub| ctx.store(out, sub.len()),
+                |_| {},
+            );
+            out
         });
         let compiled = compiler.compile(get_half_len).expect("compilation failed");
         let f = compiled.as_fn();
@@ -394,9 +407,12 @@ fn test_slice_return_subslice_len() {
 #[test]
 fn test_internal_call_preserves_fat_slice_return() {
     for_each_backend(|mut compiler| {
-        let head = compiler.fun1("head", |_ctx, arr: Var<RawSlice<i64>>| {
-            // SAFETY: the caller below always supplies at least two elements.
-            unsafe { arr.subslice_unchecked(0u64, 2u64) }
+        // An input shorter than two is returned whole.
+        let head = compiler.fun1("head", |ctx, arr: Var<RawSlice<i64>>| {
+            let out = ctx.bind(arr);
+            arr.get_range(0u64, 2u64)
+                .eliminate(ctx, move |ctx, h| ctx.store(out, h), |_| {});
+            out
         });
         let head_len = compiler.fun1("head_len", move |_ctx, arr: Var<RawSlice<i64>>| {
             call1(head, arr).len()
@@ -414,9 +430,12 @@ fn test_if_then_else_preserves_fat_slice_value() {
         let choose_len = compiler.fun2(
             "choose_slice_len",
             |ctx, choose_head: Var<bool>, arr: Var<RawSlice<i64>>| {
-                // SAFETY: the caller below supplies four elements and both ranges are valid.
-                let head = unsafe { arr.subslice_unchecked(0u64, 1u64) };
-                let tail = unsafe { arr.subslice_unchecked(1u64, 4u64) };
+                let head = ctx.bind(arr);
+                let tail = ctx.bind(arr);
+                arr.get_range(0u64, 1u64)
+                    .eliminate(ctx, move |ctx, h| ctx.store(head, h), |_| {});
+                arr.get_range(1u64, 4u64)
+                    .eliminate(ctx, move |ctx, t| ctx.store(tail, t), |_| {});
                 let chosen: Var<RawSlice<i64>> = ctx.bind(if_then_else(choose_head, head, tail));
                 chosen.len()
             },
@@ -459,9 +478,15 @@ fn test_slice_element_can_be_a_fat_slice() {
         let inner_len = compiler.fun1(
             "inner_slice_len",
             |ctx, outer: Var<RawSlice<RawSlice<i64>>>| {
-                // SAFETY: the caller below supplies two descriptors.
-                let inner: Var<RawSlice<i64>> = ctx.bind(unsafe { outer.get_unchecked(1u64) });
-                inner.len()
+                let len = ctx.var(u64::MAX);
+                // SAFETY: the test keeps both levels of descriptors alive and unmutated.
+                unsafe { outer.assume_shared() }.with_indices(ctx, |ctx, outer| {
+                    outer.check(ctx, 1u64, |ctx, i| {
+                        let inner: Var<RawSlice<i64>> = ctx.bind(outer.get(i));
+                        ctx.store(len, inner.len());
+                    });
+                });
+                len
             },
         );
 

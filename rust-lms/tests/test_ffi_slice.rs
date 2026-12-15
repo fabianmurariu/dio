@@ -132,21 +132,23 @@ fn a_slice_of_descriptors() {
             // SAFETY: the test keeps the descriptors and their values alive.
             let columns =
                 ctx.bind(unsafe { columns.into_raw_slice::<Column<i64>>().assume_shared() });
-            let total = ctx.var(0i64);
-            range(0u64, columns.len()).for_each(ctx, |ctx, i| {
-                // SAFETY: `i` is inside the slice; the values are alive, as above.
-                let column = ctx.bind(unsafe { columns.get_ref_unchecked(i) });
-                let values = unsafe { values(ctx, column) };
-                let nulls = column.get(ColumnType::nulls::<i64>());
-                ctx.store(
-                    total,
-                    add(
-                        add(total, values.staged_iter().sum(ctx)),
-                        int_cast::<i64, u64, _>(mul(nulls, 100u64)),
-                    ),
-                );
-            });
-            total
+            columns.with_indices(ctx, |ctx, columns| {
+                let total = ctx.var(0i64);
+                columns.for_each_index(ctx, |ctx, i| {
+                    let column = ctx.bind(columns.get_ref(i));
+                    // SAFETY: the values are alive, as above.
+                    let values = unsafe { values(ctx, column) };
+                    let nulls = column.get(ColumnType::nulls::<i64>());
+                    ctx.store(
+                        total,
+                        add(
+                            add(total, values.staged_iter().sum(ctx)),
+                            int_cast::<i64, u64, _>(mul(nulls, 100u64)),
+                        ),
+                    );
+                });
+                total
+            })
         });
         let compiled = compiler.compile(f).expect("compile");
         let (a, b, c) = ([1i64, 2], [], [3i64, 4, 5]);
@@ -168,8 +170,9 @@ fn slots_cast_to_the_descriptor_each_holds() {
         let f = compiler.fun1("sum", |ctx, slots: Var<SRef<FfiSlice<SlotBytes>>>| {
             // SAFETY: the test keeps the slots and everything they point to alive.
             let slots = ctx.bind(unsafe { slots.into_raw_slice::<SlotBytes>().assume_shared() });
+            // Slot `i`'s address: computing it reads nothing.
+            let at = |i: i64| ptr_offset(slots.into_ptr(), Const::<i64>::new(i));
             // SAFETY (each cast): the test puts these descriptor types at these indices.
-            let at = |i: u64| unsafe { slots.get_ptr_unchecked(i) };
             let longs = ctx.bind(unsafe {
                 ptr_as_ref::<Column<i64>, _>(ptr_cast::<Column<i64>, SlotBytes, _>(at(0)))
             });

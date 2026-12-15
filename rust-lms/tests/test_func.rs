@@ -361,8 +361,7 @@ fn test_local_variables_in_fun1() {
             let i = ctx.var(0u64);
             let sum = ctx.var(0i64);
             ctx.while_loop(lt(i, arr.len()), move |ctx| {
-                // SAFETY: the loop condition proves `i < arr.len()`.
-                let v = ctx.bind(unsafe { arr.get_unchecked(i) });
+                let v = ctx.bind(arr.get_or(i, 0i64));
                 ctx.store(sum, select(gt(v, 5i64), add(sum, v), sum));
                 ctx.store(i, add(i, 1u64));
             });

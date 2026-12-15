@@ -6,7 +6,7 @@
 //! - `x + 5i64` instead of `add(x, Const::<i64>::new(5))`
 //! - `lt(x, 100i64)` instead of `lt(x, Const::<i64>::new(100))`
 //! - `while_loop(true, ...)` instead of `while_loop(Const::<bool>::new(true), ...)`
-//! - `arr.get_unchecked(0u64)` instead of `arr.get_unchecked(Const::<u64>::new(0))`
+//! - `arr.get_or(0u64, 0i64)` instead of `arr.get_or(Const::<u64>::new(0), Const::<i64>::new(0))`
 
 use rust_lms::prelude::*;
 
@@ -87,8 +87,7 @@ fn test_ergonomic_slice_operations() {
     for_each_backend(|mut compiler| {
         // fn get_second(arr: &[i64]) -> i64
         let get_second = compiler.fun1("get_second", |_ctx, arr: Var<SRef<Slice<i64>>>| {
-            // SAFETY: this test calls the kernel only with slices of length >= 2.
-            unsafe { arr.get_unchecked(1u64) } // Ergonomic index - no Const needed!
+            arr.get_or(1u64, -1i64) // Ergonomic index and default - no Const needed!
         });
 
         let compiled = compiler.compile(get_second).expect("compilation failed");
@@ -105,10 +104,9 @@ fn test_ergonomic_slice_operations() {
 #[test]
 fn test_ergonomic_slice_set() {
     for_each_backend(|mut compiler| {
-        // fn set_first(arr: &mut [i64])
+        // fn set_first(arr: &mut [i64]) -> bool, whether the write ran
         let set_first = compiler.fun1("set_first", |_ctx, arr: Var<SRefMut<Slice<i64>>>| {
-            // SAFETY: this test calls the kernel only with non-empty slices.
-            unsafe { arr.set_unchecked(0u64, 999i64) } // Both arguments are ergonomic.
+            arr.set(0u64, 999i64) // Both arguments are ergonomic.
         });
 
         let compiled = compiler.compile(set_first).expect("compilation failed");
@@ -117,7 +115,7 @@ fn test_ergonomic_slice_set() {
         let mut data: [i64; 3] = [10, 20, 30];
         let slice: &mut [i64] = &mut data;
 
-        f.call(slice);
+        assert!(f.call(slice));
         assert_eq!(data[0], 999);
     });
 }
@@ -126,9 +124,13 @@ fn test_ergonomic_slice_set() {
 fn test_ergonomic_slice_subslice() {
     for_each_backend(|mut compiler| {
         let sum_middle = compiler.fun1("sum_middle", |ctx, arr: Var<SRef<Slice<i64>>>| {
-            // SAFETY: this test calls the kernel only with slices of length >= 4.
-            let sub = unsafe { arr.subslice_unchecked(1u64, 4u64) };
-            sub.staged_iter().sum(ctx)
+            let total = ctx.var(0i64);
+            arr.get_range(1u64, 4u64).eliminate(
+                ctx,
+                |ctx, sub| ctx.store(total, sub.staged_iter().sum(ctx)),
+                |_| {},
+            );
+            total
         });
 
         let compiled = compiler.compile(sum_middle).expect("compilation failed");

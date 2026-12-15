@@ -28,33 +28,78 @@ fn tag(parts: &[Vec<u64>]) -> (Vec<u64>, Vec<u64>, Vec<u64>) {
     (values, offsets, expected)
 }
 
+/// Runs `body` with the `k` parts of `values` bounded by `offsets[0..=k]`, when every
+/// part lies within `values`; otherwise nothing runs.
+fn with_parts<'a>(
+    ctx: &Ctx,
+    values: Var<S>,
+    offsets: Var<S>,
+    k: usize,
+    body: impl FnOnce(&Ctx, Vec<Var<S>>) + 'a,
+) {
+    let bounds: Vec<Var<u64>> = (0..=k as u64)
+        .map(|j| ctx.bind(offsets.get_or(j, 0u64)))
+        .collect();
+    nest_parts(ctx, values, &bounds, Vec::new(), Box::new(body));
+}
+
+/// One part per adjacent pair of `bounds`, each checked by a nested `get_range`.
+fn nest_parts<'a>(
+    ctx: &Ctx,
+    values: Var<S>,
+    bounds: &[Var<u64>],
+    mut parts: Vec<Var<S>>,
+    body: Box<dyn FnOnce(&Ctx, Vec<Var<S>>) + 'a>,
+) {
+    match bounds {
+        [start, end, ..] => values.get_range(*start, *end).eliminate(
+            ctx,
+            move |ctx, part| {
+                parts.push(part);
+                nest_parts(ctx, values, &bounds[1..], parts, body);
+            },
+            |_| {},
+        ),
+        _ => body(ctx, parts),
+    }
+}
+
+/// Runs `body` with `xs[..at]` and `xs[at..]`, when `at <= xs.len()`.
+fn split_at<T: StagedType + 'static>(
+    ctx: &Ctx,
+    xs: Var<SRef<Slice<T>>>,
+    at: Var<u64>,
+    body: impl FnOnce(&Ctx, Var<SRef<Slice<T>>>, Var<SRef<Slice<T>>>),
+) {
+    let len = ctx.bind(xs.len());
+    xs.get_range(0u64, at).eliminate(
+        ctx,
+        |ctx, lo| {
+            xs.get_range(at, len)
+                .eliminate(ctx, |ctx, hi| body(ctx, lo, hi), |_| {})
+        },
+        |_| {},
+    );
+}
+
 /// Writes the merge of `k` parts of `values` (bounds in `offsets`) to `out`, up to
 /// `limit` elements, and returns how many it wrote.
 fn compile_merge(mut compiler: Compiler, k: usize, plan: Plan, limit: Option<u64>) -> Kernel {
     let f = compiler.fun3(
         "kmerge",
         move |ctx, values: Var<S>, offsets: Var<S>, out: Var<Out>| {
-            let parts: Vec<_> = (0..k as u64)
-                .map(|j| {
-                    // SAFETY: the host passes `k + 1` ascending offsets within `values`.
-                    unsafe {
-                        let start = offsets.get_unchecked(j);
-                        let end = offsets.get_unchecked(j + 1);
-                        ctx.bind(values.subslice_unchecked(start, end))
-                    }
-                })
-                .collect();
-            let merge = kmerge_by(parts, |_, x| shr(x, 4u64)).with_plan(plan);
             let n = ctx.var(0u64);
-            let body = move |ctx: &Ctx, x: Var<u64>| {
-                // SAFETY: `out` has room for every element.
-                ctx.emit(unsafe { out.set_unchecked(n, x) });
-                ctx.store(n, n + 1u64);
-            };
-            match limit {
-                Some(limit) => merge.take(limit).for_each(ctx, body),
-                None => merge.for_each(ctx, body),
-            }
+            with_parts(ctx, values, offsets, k, move |ctx, parts| {
+                let merge = kmerge_by(parts, |_, x| shr(x, 4u64)).with_plan(plan);
+                let body = move |ctx: &Ctx, x: Var<u64>| {
+                    ctx.bind(out.set(n, x));
+                    ctx.store(n, n + 1u64);
+                };
+                match limit {
+                    Some(limit) => merge.take(limit).for_each(ctx, body),
+                    None => merge.for_each(ctx, body),
+                }
+            });
             n
         },
     );
@@ -148,18 +193,14 @@ fn event_keys_packed_to_i128() {
         let f = compiler.fun3(
             "events",
             |ctx, times: Var<SRef<Slice<i64>>>, ids: Var<S>, split: Var<u64>| {
-                // SAFETY: `split <= len` for both columns, which the host keeps equal.
-                let part = |lo: Var<u64>, hi: Var<u64>| unsafe {
-                    let t = ctx.bind(times.subslice_unchecked(lo, hi));
-                    let i = ctx.bind(ids.subslice_unchecked(lo, hi));
-                    t.staged_iter().zip(i)
-                };
-                let (zero, len) = (ctx.bind(Const::new(0u64)), ctx.bind(ids.len()));
                 let acc = ctx.var(0u64);
-                kmerge_by(vec![part(zero, split), part(split, len)], |_, e| {
-                    pack_i128(e.first(), e.second())
-                })
-                .for_each(ctx, move |ctx, e| ctx.store(acc, acc * 10u64 + e.second()));
+                split_at(ctx, times, split, |ctx, t0, t1| {
+                    split_at(ctx, ids, split, |ctx, i0, i1| {
+                        let parts = vec![t0.staged_iter().zip(i0), t1.staged_iter().zip(i1)];
+                        kmerge_by(parts, |_, e| pack_i128(e.first(), e.second()))
+                            .for_each(ctx, move |ctx, e| ctx.store(acc, acc * 10u64 + e.second()));
+                    });
+                });
                 acc
             },
         );

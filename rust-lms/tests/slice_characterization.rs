@@ -54,9 +54,13 @@ use common::for_each_backend;
 #[test]
 fn shared_param_read() {
     for_each_backend(|mut compiler| {
+        // A branded read: one check of the index, then a load with none.
         let f = compiler.fun1("r", |ctx, a: Var<SRef<Slice<i64>>>| {
-            let first = ctx.bind(unsafe { a.get_unchecked(0u64) });
-            add(int_cast::<i64, u64, _>(mul(a.len(), 100u64)), first)
+            a.with_indices(ctx, |ctx, a| {
+                let first = ctx.var(-1i64);
+                a.check(ctx, 0u64, |ctx, i| ctx.store(first, a.get(i)));
+                add(int_cast::<i64, u64, _>(mul(a.len(), 100u64)), first)
+            })
         });
         let c = compiler.compile(f).unwrap();
         assert_eq!(c.call(&[7i64, 8, 9]), 307);
@@ -79,11 +83,28 @@ fn shared_param_get_or_is_bounds_checked() {
 fn shared_param_subslice_and_nested_subslice() {
     for_each_backend(|mut compiler| {
         let f = compiler.fun1("s", |ctx, a: Var<SRef<Slice<i64>>>| {
-            let outer = ctx.bind(unsafe { a.subslice_unchecked(1u64, 6u64) }); // [1..6)
-            let inner = ctx.bind(unsafe { outer.subslice_unchecked(1u64, 3u64) }); // [2..4)
-            add(int_cast::<i64, u64, _>(mul(inner.len(), 1000u64)), unsafe {
-                inner.get_unchecked(0u64)
-            })
+            let out = ctx.var(-1i64);
+            a.get_range(1u64, 6u64).eliminate(
+                ctx,
+                move |ctx, outer| {
+                    // [1..6), then its [1..3) = [2..4)
+                    outer.get_range(1u64, 3u64).eliminate(
+                        ctx,
+                        move |ctx, inner| {
+                            ctx.store(
+                                out,
+                                add(
+                                    int_cast::<i64, u64, _>(mul(inner.len(), 1000u64)),
+                                    inner.get_or(0u64, -1i64),
+                                ),
+                            );
+                        },
+                        move |ctx| ctx.store(out, -2i64),
+                    );
+                },
+                move |ctx| ctx.store(out, -1i64),
+            );
+            out
         });
         let c = compiler.compile(f).unwrap();
         // inner = [20, 30], len 2 -> 2000 + 20
@@ -95,14 +116,19 @@ fn shared_param_subslice_and_nested_subslice() {
 fn shared_param_internal_call_and_fat_return() {
     for_each_backend(|mut compiler| {
         // A sub-slice crosses the private function ABI as a fat value and back.
-        let tail = compiler.fun1("tail", |_c, a: Var<SRef<Slice<i64>>>| unsafe {
-            a.subslice_unchecked(1u64, a.len())
+        // An empty input is returned whole.
+        let tail = compiler.fun1("tail", |ctx, a: Var<SRef<Slice<i64>>>| {
+            let out = ctx.bind(a);
+            a.get_range(1u64, a.len())
+                .eliminate(ctx, move |ctx, t| ctx.store(out, t), |_| {});
+            out
         });
         let f = compiler.fun1("f", |ctx, a: Var<SRef<Slice<i64>>>| {
             let t = ctx.bind(call1(tail, a));
-            add(int_cast::<i64, u64, _>(mul(t.len(), 10u64)), unsafe {
-                t.get_unchecked(0u64)
-            })
+            add(
+                int_cast::<i64, u64, _>(mul(t.len(), 10u64)),
+                t.get_or(0u64, -1i64),
+            )
         });
         let c = compiler.compile(f).unwrap();
         // tail = [2,3,4], len 3 -> 30 + 2
@@ -151,11 +177,20 @@ fn shared_param_iterator() {
 #[test]
 fn mut_param_read_and_write() {
     for_each_backend(|mut compiler| {
-        let f = compiler.fun1("w", |ctx, mut a: Var<SRefMut<Slice<i64>>>| {
-            let v = ctx.bind(unsafe { a.reborrow().get_unchecked(0u64) });
-            ctx.emit(unsafe { a.reborrow().set_unchecked(1u64, add(v, 5i64)) });
-            ctx.emit(unsafe { a.reborrow().swap_unchecked(0u64, 2u64) });
-            a.len()
+        // Branded read, write and swap: each index checked once.
+        let f = compiler.fun1("w", |ctx, a: Var<SRefMut<Slice<i64>>>| {
+            a.with_indices(ctx, |ctx, a| {
+                a.check(ctx, 0u64, |ctx, i0| {
+                    a.check(ctx, 1u64, |ctx, i1| {
+                        a.check(ctx, 2u64, |ctx, i2| {
+                            let v = ctx.bind(a.get(i0));
+                            ctx.emit(a.set(i1, add(v, 5i64)));
+                            ctx.emit(a.swap(i0, i2));
+                        });
+                    });
+                });
+                a.len()
+            })
         });
         let c = compiler.compile(f).unwrap();
         let mut data = [1i64, 2, 3];
@@ -184,9 +219,20 @@ fn mut_param_set_is_bounds_checked() {
 fn mut_param_subslice_stays_mutable_and_nests() {
     for_each_backend(|mut compiler| {
         let f = compiler.fun1("ms", |ctx, a: Var<SRefMut<Slice<i64>>>| {
-            let outer = unsafe { a.subslice_unchecked(1u64, 5u64) }; // [1..5)
-            let inner = unsafe { outer.subslice_unchecked(1u64, 3u64) }; // [2..4)
-            ctx.emit(unsafe { inner.set_unchecked(0u64, 99i64) }); // index 2
+            a.get_range(1u64, 5u64).eliminate(
+                ctx,
+                // [1..5), then its [1..3) = [2..4)
+                |ctx, outer| {
+                    outer.get_range(1u64, 3u64).eliminate(
+                        ctx,
+                        |ctx, inner| {
+                            ctx.bind(inner.set(0u64, 99i64)); // index 2
+                        },
+                        |_| {},
+                    );
+                },
+                |_| {},
+            );
             Const::<i64>::new(0)
         });
         let c = compiler.compile(f).unwrap();
@@ -200,7 +246,7 @@ fn mut_param_subslice_stays_mutable_and_nests() {
 fn mut_param_crosses_an_internal_call() {
     for_each_backend(|mut compiler| {
         let bump = compiler.fun1("bump", |ctx, mut a: Var<SRefMut<Slice<i64>>>| {
-            ctx.emit(unsafe { a.reborrow().set_unchecked(0u64, 77i64) });
+            ctx.bind(a.reborrow().set(0u64, 77i64));
             a.len()
         });
         let f = compiler.fun1("f", |_c, a: Var<SRefMut<Slice<i64>>>| call1(bump, a));
@@ -225,12 +271,29 @@ pub extern "C" fn charz_sum(data: FatSlice<i64>) -> i64 {
 #[test]
 fn raw_descriptor_read_subslice_and_nested() {
     for_each_backend(|mut compiler| {
+        // Checked sub-slices of a raw descriptor stay raw; reading an element
+        // needs a promotion.
         let f = compiler.fun1("raw", |ctx, d: Var<RawSlice<i64>>| {
-            let outer = ctx.bind(unsafe { d.subslice_unchecked(1u64, 6u64) });
-            let inner = ctx.bind(unsafe { outer.subslice_unchecked(1u64, 3u64) });
-            add(int_cast::<i64, u64, _>(mul(inner.len(), 1000u64)), unsafe {
-                inner.get_unchecked(0u64)
-            })
+            let out = ctx.var(-1i64);
+            d.get_range(1u64, 6u64).eliminate(
+                ctx,
+                move |ctx, outer| {
+                    outer.get_range(1u64, 3u64).eliminate(
+                        ctx,
+                        move |ctx, inner: Var<RawSlice<i64>>| {
+                            // SAFETY: the test keeps `data` alive and unmutated.
+                            let first = unsafe { inner.assume_shared() }.get_or(0u64, -1i64);
+                            ctx.store(
+                                out,
+                                add(int_cast::<i64, u64, _>(mul(inner.len(), 1000u64)), first),
+                            );
+                        },
+                        move |ctx| ctx.store(out, -2i64),
+                    );
+                },
+                move |ctx| ctx.store(out, -1i64),
+            );
+            out
         });
         let c = compiler.compile(f).unwrap();
         let data = [0i64, 10, 20, 30, 40, 50, 60];
@@ -270,8 +333,16 @@ fn descriptor_field_read_subslice_and_iterate() {
         let f = compiler.fun1("d", |ctx, d: Var<SRef<FfiSlice<i64>>>| {
             // SAFETY: the test keeps `data` alive and unmutated across the call.
             let s = ctx.bind(unsafe { d.into_raw_slice::<i64>().assume_shared() });
-            let sub = ctx.bind(unsafe { s.subslice_unchecked(1u64, 4u64) });
-            add(sub.staged_iter().sum(ctx), int_cast::<i64, u64, _>(s.len()))
+            let total = ctx.var(-1i64);
+            s.get_range(1u64, 4u64).eliminate(
+                ctx,
+                move |ctx, sub| {
+                    let x = sub.staged_iter().sum(ctx);
+                    ctx.store(total, x);
+                },
+                |_| {},
+            );
+            add(total, int_cast::<i64, u64, _>(s.len()))
         });
         let c = compiler.compile(f).unwrap();
         let data = [1i64, 2, 3, 4, 5];
@@ -292,12 +363,18 @@ fn descriptor_field_read_subslice_and_iterate() {
 fn raw_mut_descriptor_has_representation_ops() {
     for_each_backend(|mut compiler| {
         let f = compiler.fun1("rm", |ctx, d: Var<RawSliceMut<i64>>| {
-            let mut sub = ctx.bind(unsafe { d.subslice_unchecked(1u64, 3u64) });
-            let n = ctx.bind(sub.reborrow().len());
-            // SAFETY: the descriptor covers [1, 3), so index 0 of the sub-slice
-            // is in bounds, and the test passes a live buffer.
-            let first = ctx.bind(unsafe { sub.get_unchecked(0u64) });
-            add(int_cast::<i64, u64, _>(mul(n, 100u64)), first)
+            let out = ctx.var(-1i64);
+            d.get_range(1u64, 3u64).eliminate(
+                ctx,
+                move |ctx, mut sub: Var<RawSliceMut<i64>>| {
+                    let n = ctx.bind(sub.reborrow().len());
+                    // SAFETY: the test passes a live, exclusively owned buffer.
+                    let first = ctx.bind(unsafe { sub.assume_unique() }.get_or(0u64, -1i64));
+                    ctx.store(out, add(int_cast::<i64, u64, _>(mul(n, 100u64)), first));
+                },
+                move |ctx| ctx.store(out, -1i64),
+            );
+            out
         });
         let c = compiler.compile(f).unwrap();
         let mut data = [0i64, 10, 20, 30];
@@ -330,9 +407,15 @@ fn one_helper_serves_every_trusted_shared_origin() {
             "origins",
             |ctx, a: Var<SRef<Slice<i64>>>, d: Var<SRef<FfiSlice<i64>>>| {
                 let from_param = a.staged_iter().sum(ctx);
-                // SAFETY: the test calls this with at least 3 elements.
-                let sub = ctx.bind(unsafe { a.subslice_unchecked(1u64, 3u64) });
-                let from_subslice = sub.staged_iter().sum(ctx);
+                let from_subslice = ctx.var(-1i64);
+                a.get_range(1u64, 3u64).eliminate(
+                    ctx,
+                    move |ctx, sub| {
+                        let x = sub.staged_iter().sum(ctx);
+                        ctx.store(from_subslice, x);
+                    },
+                    |_| {},
+                );
                 // SAFETY: the test keeps the descriptor's buffer alive.
                 let view = ctx.bind(unsafe { d.into_raw_slice::<i64>().assume_shared() });
                 let from_descriptor = view.staged_iter().sum(ctx);
@@ -354,9 +437,11 @@ fn one_helper_serves_every_trusted_shared_origin() {
 fn one_helper_serves_every_unique_origin() {
     for_each_backend(|mut compiler| {
         let f = compiler.fun1("fill_both", |ctx, mut a: Var<SRefMut<Slice<i64>>>| {
-            // SAFETY: the test calls this with 4 elements.
-            let sub = ctx.bind(unsafe { a.reborrow().subslice_unchecked(2u64, 4u64) });
-            sub.fill(ctx, 9i64);
+            a.reborrow().get_range(2u64, 4u64).eliminate(
+                ctx,
+                |ctx, sub| sub.fill(ctx, 9i64),
+                |_| {},
+            );
             a.reborrow().fill(ctx, 7i64);
             // `total` is capability-independent: the same helper that served the
             // three shared origins above also takes a unique one.
@@ -457,7 +542,7 @@ fn mutable_promotion_reaches_the_write_surface() {
         let f = compiler.fun1("pm", |ctx, d: Var<RawSliceMut<i64>>| {
             // SAFETY: the test owns the buffer and hands out no other reference.
             let mut trusted = ctx.bind(unsafe { d.assume_unique() });
-            ctx.emit(unsafe { trusted.reborrow().set_unchecked(0u64, 99i64) });
+            ctx.bind(trusted.reborrow().set(0u64, 99i64));
             trusted.len()
         });
         let c = compiler.compile(f).unwrap();
@@ -472,7 +557,7 @@ fn mutable_promotion_reaches_the_write_surface() {
 // Checked sub-slicing — refactor plan row 9
 // =============================================================================
 //
-// `get_range` is the safe counterpart to `subslice_unchecked`: it yields a
+// `get_range` is the checked sub-slice (the unchecked one is crate-private): it yields a
 // `StagedOpt`, `Some` when `start <= end && end <= len`. Both take `(start,
 // end)` rather than a `start..end` range — `Range<Idx>` has a single index
 // type, so the common mixed form `0u64 .. len` (literal start, staged end) is a
@@ -556,8 +641,7 @@ fn checked_subslice_of_a_unique_origin_can_be_written() {
             a.get_range(1u64, 3u64).eliminate(
                 ctx,
                 move |ctx, mut sub| {
-                    // SAFETY: `get_range` proved the sub-slice has two elements.
-                    ctx.emit(unsafe { sub.reborrow().set_unchecked(0u64, 99i64) });
+                    ctx.bind(sub.reborrow().set(0u64, 99i64));
                     ctx.store(wrote, 1i64);
                 },
                 move |ctx| ctx.store(wrote, 0i64),
@@ -587,8 +671,7 @@ fn checked_subslices_nest() {
                     outer.get_range(1u64, 3u64).eliminate(
                         ctx,
                         move |ctx, inner| {
-                            // SAFETY: the inner range proved two elements.
-                            ctx.store(out, unsafe { inner.get_unchecked(0u64) });
+                            ctx.store(out, inner.get_or(0u64, -3i64));
                         },
                         move |ctx| ctx.store(out, -2i64),
                     );
@@ -650,11 +733,24 @@ fn sub_slices_iterate() {
         let f = compiler.fun2(
             "si",
             |ctx, a: Var<SRef<Slice<i64>>>, m: Var<SRefMut<Slice<i64>>>| {
-                // SAFETY: the test passes at least four elements to each.
-                let shared_sub = ctx.bind(unsafe { a.subslice_unchecked(1u64, 3u64) });
-                let unique_sub = ctx.bind(unsafe { m.subslice_unchecked(0u64, 2u64) });
-                let x = shared_sub.staged_iter().sum(ctx);
-                let y = unique_sub.staged_iter().sum(ctx);
+                let x = ctx.var(-1i64);
+                let y = ctx.var(-1i64);
+                a.get_range(1u64, 3u64).eliminate(
+                    ctx,
+                    move |ctx, shared_sub| {
+                        let s = shared_sub.staged_iter().sum(ctx);
+                        ctx.store(x, s);
+                    },
+                    |_| {},
+                );
+                m.get_range(0u64, 2u64).eliminate(
+                    ctx,
+                    move |ctx, unique_sub| {
+                        let s = unique_sub.staged_iter().sum(ctx);
+                        ctx.store(y, s);
+                    },
+                    |_| {},
+                );
                 add(x, y)
             },
         );

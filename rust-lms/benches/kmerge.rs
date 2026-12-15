@@ -59,18 +59,40 @@ fn checksum(acc: u64, x: u64) -> u64 {
 // JIT kernels
 // =============================================================================
 
-/// The `k` runs of `values` bounded by `offsets`, as slices.
-fn part_slices(ctx: &Ctx, values: Var<S>, offsets: Var<S>, k: usize) -> Vec<Var<S>> {
-    (0..k as u64)
-        .map(|j| {
-            // SAFETY: the host passes `k + 1` ascending offsets within `values`.
-            unsafe {
-                let start = offsets.get_unchecked(j);
-                let end = offsets.get_unchecked(j + 1);
-                ctx.bind(values.subslice_unchecked(start, end))
-            }
-        })
-        .collect()
+/// Runs `body` with the `k` runs of `values` bounded by `offsets[0..=k]`, as slices,
+/// when every run lies within `values`; otherwise nothing runs.
+fn with_parts<'a>(
+    ctx: &Ctx,
+    values: Var<S>,
+    offsets: Var<S>,
+    k: usize,
+    body: impl FnOnce(&Ctx, Vec<Var<S>>) + 'a,
+) {
+    let bounds: Vec<Var<u64>> = (0..=k as u64)
+        .map(|j| ctx.bind(offsets.get_or(j, 0u64)))
+        .collect();
+    nest_parts(ctx, values, &bounds, Vec::new(), Box::new(body));
+}
+
+/// One run per adjacent pair of `bounds`, each checked by a nested `get_range`.
+fn nest_parts<'a>(
+    ctx: &Ctx,
+    values: Var<S>,
+    bounds: &[Var<u64>],
+    mut parts: Vec<Var<S>>,
+    body: Box<dyn FnOnce(&Ctx, Vec<Var<S>>) + 'a>,
+) {
+    match bounds {
+        [start, end, ..] => values.get_range(*start, *end).eliminate(
+            ctx,
+            move |ctx, part| {
+                parts.push(part);
+                nest_parts(ctx, values, &bounds[1..], parts, body);
+            },
+            |_| {},
+        ),
+        _ => body(ctx, parts),
+    }
 }
 
 fn fold_into<I: StagedIterator>(
@@ -139,16 +161,23 @@ fn heap_merge(
     offsets: Var<S>,
     k: usize,
 ) -> impl StagedIterator<Item = ZipItem<u64, u64>> {
-    // SAFETY: the host passes `k + 1` ascending offsets within `values`, whose parts
-    // are sorted, so there are at most `k` rows.
+    // SAFETY: the parts are sorted, and `offsets` has `k + 1` entries, so there are at
+    // most `k` rows.
     unsafe {
         kmerge_rows(k, move |ctx, heap| {
-            range(0u64, k as u64).for_each(ctx, |ctx, j| {
-                let start = ctx.bind(offsets.get_unchecked(j));
-                let end = ctx.bind(offsets.get_unchecked(j + 1u64));
-                let part = ctx.bind(values.subslice_unchecked(start, end));
-                heap.push(ctx, part, part);
-            })
+            // Walk the offsets once, carrying each part's end over as the next's start.
+            let start = ctx.var(offsets.get_or(0u64, 0u64));
+            offsets.with_indices(ctx, |ctx, offsets| {
+                offsets.for_each_index_from(ctx, 1u64, |ctx, i| {
+                    let end = ctx.bind(offsets.get(i));
+                    values.get_range(start, end).eliminate(
+                        ctx,
+                        |ctx, part| heap.push(ctx, part, part),
+                        |_| {},
+                    );
+                    ctx.store(start, end);
+                });
+            });
         })
     }
 }
@@ -243,26 +272,21 @@ fn kernel(backend: JitBackend, variant: &str, k: usize) -> NodesFn {
             let acc = ctx.var(0u64);
             range(0u64, nodes).for_each(ctx, |ctx, n| {
                 let base = ctx.bind(n * k as u64);
-                // SAFETY: the host passes `nodes * k + 1` ascending offsets within `values`.
-                let offsets = unsafe {
-                    let end = ctx.bind(base + (k as u64 + 1));
-                    ctx.bind(offsets.subslice_unchecked(base, end))
-                };
-                // The heap pushes its runs from a staged loop; the others take them as
-                // slices staged once each.
-                let runs = || part_slices(ctx, values, offsets, k);
-                match variant.as_str() {
+                let end = ctx.bind(base + (k as u64 + 1));
+                let node = |ctx: &Ctx, offsets: Var<S>| match variant.as_str() {
+                    // The heap pushes its runs from a staged loop; the others take them
+                    // as slices staged once each.
                     "heap" => fold_into(ctx, acc, heap_merge(values, offsets, k), |ctx, x| {
                         ctx.bind(x.first())
                     }),
-                    "nested" => nested_into(ctx, acc, runs()),
-                    v => fold_into(
-                        ctx,
-                        acc,
-                        configure(kmerge_by(runs(), |_, x| x), v),
-                        |_, x| x,
-                    ),
-                }
+                    "nested" => with_parts(ctx, values, offsets, k, |ctx, runs| {
+                        nested_into(ctx, acc, runs)
+                    }),
+                    v => with_parts(ctx, values, offsets, k, |ctx, runs| {
+                        fold_into(ctx, acc, configure(kmerge_by(runs, |_, x| x), v), |_, x| x)
+                    }),
+                };
+                offsets.get_range(base, end).eliminate(ctx, node, |_| {});
             });
             acc
         },

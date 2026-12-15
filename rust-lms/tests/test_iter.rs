@@ -1070,7 +1070,7 @@ fn test_map_and_filter_capture_ctx() {
 
 #[test]
 fn test_map_capturing_ctx_through_random_access() {
-    // `zip` of two indexed sides drives the map by index (`next_at`).
+    // `zip` of two indexed sides drives the map by one shared index.
     for_each_backend(|mut compiler| {
         let f = compiler.fun2(
             "weighted_popcount",
