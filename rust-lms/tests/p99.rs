@@ -19,14 +19,9 @@ use common::for_each_backend;
 fn p99_01_last_element() {
     for_each_backend(|mut compiler| {
         let f = compiler.fun1("p01_last", |ctx, arr: Var<SRef<Slice<i64>>>| {
-            let n = ctx.var(0u64);
-            ctx.store(n, arr.len());
-            let result = ctx.var(0i64);
-            ctx.if_then(gt(n, 0u64), move |ctx| {
-                // SAFETY: this branch proves `n > 0`, so `n - 1 < n`.
-                ctx.store(result, unsafe { arr.get_unchecked(n - 1u64) });
-            });
-            result
+            let n = ctx.bind(arr.len());
+            // arr.staged_iter().rev().take(1).fold(ctx, 0i64, |_, _, x| x)
+            arr.get_or(n - 1u64, 0i64)
         });
 
         let compiled = compiler.compile(f).expect("compile");
@@ -46,20 +41,11 @@ fn p99_01_last_element() {
 fn p99_05_reverse_in_place() {
     for_each_backend(|mut compiler| {
         let f = compiler.fun1("p05_reverse", |ctx, mut arr: Var<SRefMut<Slice<i64>>>| {
-            let n = ctx.var(0u64);
-            ctx.store(n, arr.reborrow().len());
-            // Two-pointer swap. We track `lo` and `hi+1` so unsigned arithmetic
-            // never underflows (the loop exits before they cross).
-            let lo = ctx.var(0u64);
-            let hi_plus_1 = ctx.var(0u64);
-            ctx.store(hi_plus_1, n);
-            ctx.while_loop(lt(lo + 1u64, hi_plus_1), |ctx| {
-                let hi = ctx.var(0u64);
-                ctx.store(hi, hi_plus_1 - 1u64);
-                // SAFETY: the loop maintains `lo < hi < n`.
-                ctx.emit(unsafe { arr.reborrow().swap_unchecked(lo, hi) });
-                ctx.store(lo, lo + 1u64);
-                ctx.store(hi_plus_1, hi);
+            // Swap each `i` in the front half with its mirror `n - 1 - i`.
+            let n = ctx.bind(arr.reborrow().len());
+            range(0u64, n / 2u64).for_each(ctx, move |ctx, i| {
+                // SAFETY: `i < n / 2`, so both `i` and `n - 1 - i` are below `n`.
+                ctx.emit(unsafe { arr.reborrow().swap_unchecked(i, n - 1u64 - i) });
             });
             Const::<()>::new(())
         });
@@ -69,19 +55,19 @@ fn p99_05_reverse_in_place() {
         // call, so distinct mutable slices can be passed sequentially.
         let g = compiled.as_fn();
         let mut data = vec![1i64, 2, 3, 4, 5];
-        g.call(&mut data[..]);
+        g.call(&mut data);
         assert_eq!(data, vec![5, 4, 3, 2, 1]);
 
         let mut even = vec![10i64, 20, 30, 40];
-        g.call(&mut even[..]);
+        g.call(&mut even);
         assert_eq!(even, vec![40, 30, 20, 10]);
 
         let mut single = vec![7i64];
-        g.call(&mut single[..]);
+        g.call(&mut single);
         assert_eq!(single, vec![7]);
 
         let mut empty: Vec<i64> = vec![];
-        g.call(&mut empty[..]);
+        g.call(&mut empty);
         assert_eq!(empty, Vec::<i64>::new());
     });
 }
@@ -132,11 +118,9 @@ fn p99_31_is_prime() {
 fn p99_32_gcd() {
     for_each_backend(|mut compiler| {
         let f = compiler.fun2("p32_gcd", |ctx, a: Var<i64>, b: Var<i64>| {
-            let x = ctx.var(0i64);
-            let y = ctx.var(0i64);
+            let x = ctx.bind(a);
+            let y = ctx.bind(b);
             let t = ctx.var(0i64);
-            ctx.store(x, a);
-            ctx.store(y, b);
             ctx.while_loop(gt(y, 0i64), move |ctx| {
                 ctx.store(t, x % y);
                 ctx.store(x, y);
