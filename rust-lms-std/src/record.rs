@@ -26,17 +26,10 @@ use rust_lms::prelude::*;
 /// [`RecordLayout`]. A record is `SMutPtr<Record>` / `SPtr<Record>` in generated code
 /// and `*mut Record` on the host, so its address cannot be mixed up with one of any
 /// other bytes; its fields are reached only through [`DynamicRecord`] / [`RecordRef`].
+#[derive(StagedType)]
+#[staged(opaque)]
 pub struct Record {
     _bytes: [u8; 0],
-}
-
-// SAFETY: a pointee only, like `Opaque`: generated code never loads a `Record` itself.
-unsafe impl StagedType for Record {
-    type RuntimeValue = Record;
-
-    fn scalar_type() -> rust_lms::types::ScalarType {
-        rust_lms::types::ScalarType::Ptr
-    }
 }
 
 /// Round `offset` up to a multiple of `align` (a power of two).

@@ -17,10 +17,7 @@ use arrow::{
     array::{Array, GenericByteViewArray},
     datatypes::{BinaryViewType, ByteViewType, StringViewType},
 };
-use rust_lms::{
-    prelude::*,
-    types::{Leaves, ScalarType},
-};
+use rust_lms::prelude::*;
 
 use crate::{
     array::FfiArray,
@@ -74,7 +71,8 @@ struct RawByteViewArray {
 /// One Arrow byte-view array of kind `K`, as a kernel reads it. Built only by
 /// [`ByteViewDescriptors`] (or [`empty`](Self::empty)), so its kind is the array's.
 #[repr(transparent)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, StagedType)]
+#[staged(transparent)]
 pub struct FfiByteViewArray<K: ByteKind> {
     raw: RawByteViewArray,
     _kind: PhantomData<fn() -> K>,
@@ -111,42 +109,6 @@ impl<K: ByteKind> FfiByteViewArray<K> {
     pub fn num_buffers(&self) -> usize {
         self.raw.buffers.len()
     }
-}
-
-// SAFETY: `FfiByteViewArray<K>` is `repr(transparent)` over `RawByteViewArray` (the
-// marker is zero-sized), so every layout question is answered by it.
-unsafe impl<K: ByteKind> StagedType for FfiByteViewArray<K> {
-    type RuntimeValue = FfiByteViewArray<K>;
-
-    fn scalar_type() -> ScalarType {
-        RawByteViewArray::scalar_type()
-    }
-
-    fn size_of() -> usize {
-        RawByteViewArray::size_of()
-    }
-
-    fn align_of() -> usize {
-        RawByteViewArray::align_of()
-    }
-
-    fn is_copy_struct() -> bool {
-        true
-    }
-
-    fn leaves() -> Option<Leaves> {
-        RawByteViewArray::leaves()
-    }
-}
-
-unsafe impl<K: ByteKind> CopyType for FfiByteViewArray<K> {}
-
-unsafe impl<K: ByteKind> RuntimeParam for FfiByteViewArray<K> {
-    type Arg<'call> = FfiByteViewArray<K>;
-}
-
-unsafe impl<K: ByteKind> RuntimeResult for FfiByteViewArray<K> {
-    type Output<'call> = FfiByteViewArray<K>;
 }
 
 /// Descriptors for a set of Arrow byte-view arrays of kind `K`, and the buffer table

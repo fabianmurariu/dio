@@ -56,6 +56,188 @@ fn is_marker_runtime_value(field_ty: &Type, staged_ty: &Type) -> bool {
     quote!(#field_ty).to_string() == quote!(#staged_ty :: RuntimeValue).to_string()
 }
 
+/// The struct-level `#[staged(opaque)]` / `#[staged(transparent)]` mode, if any.
+fn struct_mode(input: &DeriveInput) -> syn::Result<Option<syn::Ident>> {
+    let mut mode = None;
+    for attr in input.attrs.iter().filter(|a| a.path().is_ident("staged")) {
+        let ident: syn::Ident = attr.parse_args()?;
+        if ident != "opaque" && ident != "transparent" {
+            return Err(syn::Error::new_spanned(
+                &ident,
+                "expected #[staged(opaque)] or #[staged(transparent)]",
+            ));
+        }
+        if mode.replace(ident).is_some() {
+            return Err(syn::Error::new_spanned(
+                attr,
+                "at most one #[staged(..)] mode",
+            ));
+        }
+    }
+    Ok(mode)
+}
+
+fn has_repr(input: &DeriveInput, name: &str) -> bool {
+    input.attrs.iter().any(|attr| {
+        attr.path().is_ident("repr")
+            && attr
+                .parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
+                .map(|items| {
+                    items
+                        .iter()
+                        .any(|item| matches!(item, Meta::Path(path) if path.is_ident(name)))
+                })
+                .unwrap_or(false)
+    })
+}
+
+/// `#[staged(opaque)]`: a value kernels hold only by its address, never field by field.
+/// Every layout answer is the Rust type's own (`std::mem`), so the derive claims nothing
+/// it does not compute: no leaves (it is never in registers), and `CopyType` only when
+/// the type is `Copy`. Its contents are reached, if at all, through `unsafe` field
+/// tokens or casts the author writes. Any struct or enum.
+fn derive_opaque(input: &DeriveInput) -> proc_macro2::TokenStream {
+    let name = &input.ident;
+    let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
+    // Higher-ranked so the bound is checked per use rather than at the impl: a type that
+    // is not `Copy` gets no `CopyType`, instead of a compile error.
+    let copy_where = match where_clause {
+        Some(w) => quote! { #w, for<'__copy> #name #ty_generics: ::core::marker::Copy },
+        None => quote! { where for<'__copy> #name #ty_generics: ::core::marker::Copy },
+    };
+    quote! {
+        // SAFETY: every answer is the runtime type's own layout, from `std::mem`; the
+        // value is held by a pointer to its storage, with no leaves.
+        unsafe impl #impl_generics ::rust_lms::types::StagedType for #name #ty_generics #where_clause {
+            type RuntimeValue = #name #ty_generics;
+
+            fn scalar_type() -> ::rust_lms::types::ScalarType {
+                ::rust_lms::types::ScalarType::Ptr
+            }
+
+            fn size_of() -> usize {
+                ::std::mem::size_of::<#name #ty_generics>()
+            }
+
+            fn align_of() -> usize {
+                ::std::mem::align_of::<#name #ty_generics>()
+            }
+
+            fn is_copy_struct() -> bool {
+                true
+            }
+
+            fn leaves() -> ::core::option::Option<::rust_lms::types::Leaves> {
+                ::core::option::Option::None
+            }
+        }
+
+        // SAFETY: a bitwise copy of a `Copy` Rust value is that value.
+        unsafe impl #impl_generics ::rust_lms::types::CopyType for #name #ty_generics #copy_where {}
+
+        // SAFETY: passed and returned as the Rust value itself.
+        unsafe impl #impl_generics ::rust_lms::types::RuntimeParam for #name #ty_generics #copy_where {
+            type Arg<'call> = #name #ty_generics;
+        }
+
+        // SAFETY: as above.
+        unsafe impl #impl_generics ::rust_lms::types::RuntimeResult for #name #ty_generics #copy_where {
+            type Output<'call> = #name #ty_generics;
+        }
+    }
+}
+
+/// `#[staged(transparent)]` on a `#[repr(transparent)]` struct: one field that is a
+/// `StagedType` whose runtime value is itself, and any number of zero-sized ones
+/// (`PhantomData` markers). Every layout answer is that field's, and a compile-time check
+/// confirms the struct's size and alignment are its.
+fn derive_transparent(input: &DeriveInput) -> proc_macro2::TokenStream {
+    let name = &input.ident;
+    if !has_repr(input, "transparent") {
+        return syn::Error::new_spanned(input, "#[staged(transparent)] needs #[repr(transparent)]")
+            .to_compile_error();
+    }
+    let fields = match &input.data {
+        Data::Struct(s) => &s.fields,
+        _ => {
+            return syn::Error::new_spanned(input, "#[staged(transparent)] is for structs")
+                .to_compile_error();
+        }
+    };
+    let is_phantom = |ty: &Type| matches!(ty, Type::Path(p) if p.path.segments.last().is_some_and(|s| s.ident == "PhantomData"));
+    let inner: Vec<&Type> = fields
+        .iter()
+        .map(|f| &f.ty)
+        .filter(|ty| !is_phantom(ty))
+        .collect();
+    let [inner] = inner.as_slice() else {
+        return syn::Error::new_spanned(
+            input,
+            "#[staged(transparent)] needs exactly one field that is not a PhantomData",
+        )
+        .to_compile_error();
+    };
+    let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
+    let mut preds: Vec<proc_macro2::TokenStream> = where_clause
+        .map(|w| w.predicates.iter().map(|p| quote! { #p }).collect())
+        .unwrap_or_default();
+    preds.push(quote! { #inner: ::rust_lms::types::StagedType<RuntimeValue = #inner> });
+    let copy_preds = {
+        let mut p = preds.clone();
+        p.push(quote! { #inner: ::rust_lms::types::CopyType });
+        p.push(quote! { #name #ty_generics: ::core::marker::Copy });
+        p
+    };
+    quote! {
+        // SAFETY: `repr(transparent)` over `#inner`, whose runtime value is itself; the
+        // other fields are zero-sized. `LAYOUT_VALID` confirms size and alignment.
+        unsafe impl #impl_generics ::rust_lms::types::StagedType for #name #ty_generics where #(#preds),* {
+            type RuntimeValue = #name #ty_generics;
+
+            const LAYOUT_VALID: () = {
+                assert!(::std::mem::size_of::<#name #ty_generics>() == ::std::mem::size_of::<#inner>());
+                assert!(::std::mem::align_of::<#name #ty_generics>() == ::std::mem::align_of::<#inner>());
+            };
+
+            fn scalar_type() -> ::rust_lms::types::ScalarType {
+                let () = Self::LAYOUT_VALID;
+                <#inner as ::rust_lms::types::StagedType>::scalar_type()
+            }
+
+            fn size_of() -> usize {
+                let () = Self::LAYOUT_VALID;
+                <#inner as ::rust_lms::types::StagedType>::size_of()
+            }
+
+            fn align_of() -> usize {
+                let () = Self::LAYOUT_VALID;
+                <#inner as ::rust_lms::types::StagedType>::align_of()
+            }
+
+            fn is_copy_struct() -> bool {
+                <#inner as ::rust_lms::types::StagedType>::is_copy_struct()
+            }
+
+            fn leaves() -> ::core::option::Option<::rust_lms::types::Leaves> {
+                <#inner as ::rust_lms::types::StagedType>::leaves()
+            }
+        }
+
+        // SAFETY: a copy of the one field is a copy of the struct.
+        unsafe impl #impl_generics ::rust_lms::types::CopyType for #name #ty_generics where #(#copy_preds),* {}
+
+        // SAFETY: passed and returned as the Rust value itself.
+        unsafe impl #impl_generics ::rust_lms::types::RuntimeParam for #name #ty_generics where #(#copy_preds),* {
+            type Arg<'call> = #name #ty_generics;
+        }
+
+        // SAFETY: as above.
+        unsafe impl #impl_generics ::rust_lms::types::RuntimeResult for #name #ty_generics where #(#copy_preds),* {
+            type Output<'call> = #name #ty_generics;
+        }
+    }
+}
+
 /// Derive macro for generating StagedType implementation for structs.
 ///
 /// Requirements:
@@ -82,6 +264,16 @@ fn is_marker_runtime_value(field_ty: &Type, staged_ty: &Type) -> bool {
 /// - By-value `RuntimeParam` and `RuntimeResult` impls
 /// - `CopyType` impl
 ///
+/// # Opaque and transparent types
+///
+/// Two struct-level modes cover types kernels do not read field by field:
+///
+/// - `#[staged(opaque)]` (any struct or enum): a value held only by its address. Its
+///   layout is the Rust type's own (`std::mem`), it has no leaves, and it is `CopyType`
+///   when it is `Copy`. Its contents are reached through `unsafe` casts or field tokens.
+/// - `#[staged(transparent)]` (a `#[repr(transparent)]` struct): every layout answer is
+///   its one non-`PhantomData` field's, checked at compile time.
+///
 /// # Borrowed structs
 ///
 /// A struct with exactly one lifetime may hold `&'a [E]` fields staged as
@@ -104,6 +296,13 @@ fn is_marker_runtime_value(field_ty: &Type, staged_ty: &Type) -> bool {
 #[proc_macro_derive(StagedType, attributes(staged))]
 pub fn derive_staged_type(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
+
+    match struct_mode(&input) {
+        Err(err) => return err.to_compile_error().into(),
+        Ok(Some(mode)) if mode == "opaque" => return derive_opaque(&input).into(),
+        Ok(Some(_)) => return derive_transparent(&input).into(),
+        Ok(None) => {}
+    }
 
     // Check for repr(C)
     let has_repr_c = input.attrs.iter().any(|attr| {

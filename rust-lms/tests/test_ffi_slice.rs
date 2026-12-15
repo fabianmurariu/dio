@@ -8,10 +8,7 @@
 
 use std::mem::{align_of, size_of};
 
-use rust_lms::{
-    prelude::*,
-    types::{Leaves, ScalarType},
-};
+use rust_lms::prelude::*;
 
 mod common;
 use common::for_each_backend;
@@ -55,39 +52,9 @@ pub struct Wide {
 /// One descriptor of any of the types above, in a fixed-size slot: what a batch holds
 /// per column. Kernels never read a slot; they cast it to the descriptor it holds.
 #[repr(C, align(8))]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, StagedType)]
+#[staged(opaque)]
 pub struct SlotBytes([u8; 72]);
-
-#[derive(Clone, Copy)]
-pub struct Slot;
-
-// SAFETY: a 72-byte, 8-aligned value held by a pointer to its storage (no leaves), as a
-// struct is; its runtime value is exactly that.
-unsafe impl StagedType for Slot {
-    type RuntimeValue = SlotBytes;
-
-    fn scalar_type() -> ScalarType {
-        ScalarType::Ptr
-    }
-
-    fn size_of() -> usize {
-        size_of::<SlotBytes>()
-    }
-
-    fn align_of() -> usize {
-        align_of::<SlotBytes>()
-    }
-
-    fn is_copy_struct() -> bool {
-        true
-    }
-
-    fn leaves() -> Option<Leaves> {
-        None
-    }
-}
-
-unsafe impl CopyType for Slot {}
 
 const _: () = {
     assert!(size_of::<Column<i64>>() == 24);
@@ -198,17 +165,17 @@ fn a_slice_of_descriptors() {
 #[test]
 fn slots_cast_to_the_descriptor_each_holds() {
     for_each_backend(|mut compiler| {
-        let f = compiler.fun1("sum", |ctx, slots: Var<SRef<FfiSlice<Slot>>>| {
+        let f = compiler.fun1("sum", |ctx, slots: Var<SRef<FfiSlice<SlotBytes>>>| {
             // SAFETY: the test keeps the slots and everything they point to alive.
-            let slots = ctx.bind(unsafe { slots.into_raw_slice::<Slot>().assume_shared() });
+            let slots = ctx.bind(unsafe { slots.into_raw_slice::<SlotBytes>().assume_shared() });
             // SAFETY (each cast): the test puts these descriptor types at these indices.
             let at = |i: u64| unsafe { slots.get_ptr_unchecked(i) };
             let longs = ctx.bind(unsafe {
-                ptr_as_ref::<Column<i64>, _>(ptr_cast::<Column<i64>, Slot, _>(at(0)))
+                ptr_as_ref::<Column<i64>, _>(ptr_cast::<Column<i64>, SlotBytes, _>(at(0)))
             });
-            let wide = unsafe { ptr_as_ref::<Wide, _>(ptr_cast::<Wide, Slot, _>(at(1))) };
+            let wide = unsafe { ptr_as_ref::<Wide, _>(ptr_cast::<Wide, SlotBytes, _>(at(1))) };
             let bytes = ctx.bind(unsafe {
-                ptr_as_ref::<Column<u8>, _>(ptr_cast::<Column<u8>, Slot, _>(at(2)))
+                ptr_as_ref::<Column<u8>, _>(ptr_cast::<Column<u8>, SlotBytes, _>(at(2)))
             });
             let wide = ctx.bind(wide);
             // SAFETY: as above.

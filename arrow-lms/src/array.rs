@@ -23,10 +23,7 @@ use arrow::{
     },
     datatypes::{ArrowNativeType, ByteViewType, DataType},
 };
-use rust_lms::{
-    prelude::*,
-    types::{Leaves, ScalarType},
-};
+use rust_lms::prelude::*;
 
 use crate::{
     byte_view::{ArrowByteKind, FfiByteViewArray},
@@ -427,7 +424,8 @@ impl<K: ArrowByteKind> ArrowArray for FfiByteViewArray<K> {
 /// `repr(C, u8)`: a tag, then the arrays overlaid as a union, so every array starts at
 /// the same offset (8 bytes in).
 #[repr(C, u8)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, StagedType)]
+#[staged(opaque)]
 pub enum FfiArray {
     Int8(FfiPrimArray<i8>),
     Int16(FfiPrimArray<i16>),
@@ -567,34 +565,6 @@ const _: () = {
     assert!(std::mem::size_of::<FfiArray>() == PAYLOAD + 72);
     assert!(std::mem::align_of::<FfiArray>() == 8);
 };
-
-// SAFETY: an 80-byte, 8-aligned value a kernel holds by its address (no leaves), as a
-// struct is; it is only read through `downcast`, at `PAYLOAD`, as the array it holds.
-unsafe impl StagedType for FfiArray {
-    type RuntimeValue = FfiArray;
-
-    fn scalar_type() -> ScalarType {
-        ScalarType::Ptr
-    }
-
-    fn size_of() -> usize {
-        std::mem::size_of::<FfiArray>()
-    }
-
-    fn align_of() -> usize {
-        std::mem::align_of::<FfiArray>()
-    }
-
-    fn is_copy_struct() -> bool {
-        true
-    }
-
-    fn leaves() -> Option<Leaves> {
-        None
-    }
-}
-
-unsafe impl CopyType for FfiArray {}
 
 /// Staged reads of a `&FfiArray`.
 pub trait FfiArrayOps: Staged<Out = SRef<FfiArray>> + Clone + 'static {
