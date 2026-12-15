@@ -246,6 +246,12 @@ regression tests added in M0 still passing, and the `unsafe` count recorded in �
 
 ### M0: Close the holes (no API redesign)
 
+**Status: done** (branch `ref-unsafe-plan`, 2026-12-15). H1–H6, H9–H11 and the
+`ptr_offset_const` truncation are fixed, each with a regression test that fails (or
+segfaults) on the old code where the hole was observable. H7 and H8 need the API changes
+of M4 and are fixed there. The count rose slightly: M0 adds checks and tests, not
+removals.
+
 Goal: nothing safe can cause UB. Small, local fixes; public signatures change only where
 the hole is.
 
@@ -422,11 +428,11 @@ tokens in code (not comments).
 
 | | today | after M0 | M1 | M2 | M3 | M4 | M5 | target |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| rust-lms src | 513 | | | | | | | ≤ 90 |
-| rust-lms-derive (templates) | 21 | | | | | | | ≤ 20 |
-| rust-lms-std src | 82 | | | | | | | ≤ 15 |
-| arrow-lms src | 61 | | | | | | | ≤ 10 |
-| all tests + benches | 360 | | | | | | | ≤ 20 |
+| rust-lms src | 513 | 516 | | | | | | ≤ 90 |
+| rust-lms-derive (templates) | 21 | 22 | | | | | | ≤ 20 |
+| rust-lms-std src | 82 | 82 | | | | | | ≤ 15 |
+| arrow-lms src | 61 | 61 | | | | | | ≤ 10 |
+| all tests + benches | 360 | 370 | | | | | | ≤ 20 |
 
 What legitimately remains:
 
