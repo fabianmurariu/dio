@@ -924,6 +924,31 @@ fn test_iter_rev_slice() {
     });
 }
 
+/// `rev` reads the source once. Storing a shorter slice into the variable it was
+/// built from, mid-loop, must not change what it indexes: the length was taken from
+/// the original, so indexing the new one would read past its end.
+#[test]
+fn test_iter_rev_reads_its_source_once() {
+    for_each_backend(|mut compiler| {
+        let f = compiler.fun2(
+            "rev_rebind",
+            |ctx, long: Var<SRef<Slice<i64>>>, short: Var<SRef<Slice<i64>>>| {
+                let s = ctx.var(long);
+                let acc = ctx.var(0i64);
+                s.staged_iter().rev().for_each(ctx, move |ctx, x| {
+                    ctx.store(s, short);
+                    ctx.store(acc, acc * 10i64 + x);
+                });
+                acc
+            },
+        );
+        let compiled = compiler.compile(f).expect("compile failed");
+        let long: [i64; 4] = [1, 2, 3, 4];
+        let short: [i64; 1] = [9];
+        assert_eq!(compiled.call(&long[..], &short[..]), 4321);
+    });
+}
+
 // =============================================================================
 // Terminal closures that emit statements: loops inside predicates and folds
 // =============================================================================

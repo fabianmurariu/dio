@@ -39,13 +39,16 @@ where
     I: IndexedSource,
 {
     type Item = I::Item;
-    type Cursor = RevCursor<I>;
+    type Cursor = RevCursor<I::Bound>;
 
-    fn open(self, ctx: &Ctx) -> RevCursor<I> {
-        let len = ctx.bind(self.iter.count());
+    fn open(self, ctx: &Ctx) -> RevCursor<I::Bound> {
+        // Bound once: the length and every later index read the same source, whatever
+        // the loop body assigns to the variables `self.iter` was built from.
+        let src = self.iter.bind(ctx);
+        let len = ctx.bind(src.count());
         let remaining = ctx.var(len);
         RevCursor {
-            src: self.iter,
+            src,
             len,
             remaining,
         }

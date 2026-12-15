@@ -190,13 +190,19 @@ where
     <S as Staged>::Out: TrustedSliceType<Elem = T>,
     VarUse<<S as Staged>::Out>: LifetimeErased<Out = <S as Staged>::Out>,
     <VarUse<<S as Staged>::Out> as LifetimeErased>::ErasedOut: TrustedSliceType<Elem = T>,
+    <S as Staged>::Out: CopyType + 'static,
 {
     type Item = T;
     type LenExpr = SliceLen<S>;
     type GetExpr = SliceGetUnchecked<S, Var<u64>>;
+    type Bound = Var<<S as Staged>::Out>;
 
     fn count(&self) -> Self::LenExpr {
         self.slice.clone().len()
+    }
+
+    fn bind(self, ctx: &Ctx) -> Self::Bound {
+        ctx.bind(self.slice)
     }
 
     unsafe fn get_at(self, index: Var<u64>) -> Self::GetExpr {
@@ -220,9 +226,15 @@ where
     type Item = T;
     type LenExpr = SliceLen<Self>;
     type GetExpr = SliceGetUnchecked<Self, Var<u64>>;
+    type Bound = Self;
 
     fn count(&self) -> Self::LenExpr {
         SliceOps::len(*self)
+    }
+
+    /// A copy in a fresh variable: the caller's `Var` may be reassigned in the loop.
+    fn bind(self, ctx: &Ctx) -> Self {
+        ctx.bind(self)
     }
 
     unsafe fn get_at(self, index: Var<u64>) -> Self::GetExpr {

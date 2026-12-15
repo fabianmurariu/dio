@@ -377,12 +377,17 @@ where
     type Item = ZipItem<<I as IndexedSource>::Item, <S as IndexedSource>::Item>;
     type LenExpr = ZipLen<<I as IndexedSource>::LenExpr, <S as IndexedSource>::LenExpr>;
     type GetExpr = ZipGetAt<I, S>;
+    type Bound = Zip<I::Bound, S::Bound>;
 
     fn count(&self) -> Self::LenExpr {
         ZipLen::new(
             IndexedSource::count(&self.iter),
             IndexedSource::count(&self.other),
         )
+    }
+
+    fn bind(self, ctx: &Ctx) -> Self::Bound {
+        Zip::new(self.iter.bind(ctx), self.other.bind(ctx))
     }
 
     unsafe fn get_at(self, index: Var<u64>) -> Self::GetExpr {

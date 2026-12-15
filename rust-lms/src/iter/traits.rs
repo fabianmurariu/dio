@@ -822,7 +822,18 @@ pub trait IndexedSource: Clone + 'static {
     type LenExpr: Staged<Out = u64> + Clone + 'static;
     type GetExpr: Staged<Out = Self::Item> + 'static;
 
+    /// The source with every expression it re-evaluates per element evaluated once.
+    type Bound: IndexedSource<Item = Self::Item>;
+
     fn count(&self) -> Self::LenExpr;
+
+    /// Evaluate the source once, into variables only this iteration can see. A consumer
+    /// that reads `count` and then `get_at` many times must index the bound source:
+    /// indexing `self` re-evaluates its expression per element, and a loop body that
+    /// stores a shorter slice into a `Var` the source reads would make every later index
+    /// out of bounds.
+    fn bind(self, ctx: &Ctx) -> Self::Bound;
+
     /// Return an expression that reads the item at `index` without checking it.
     ///
     /// # Safety

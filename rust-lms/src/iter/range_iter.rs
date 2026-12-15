@@ -242,9 +242,19 @@ where
     type Item = u64;
     type LenExpr = RangeLen<Start, End, Step>;
     type GetExpr = Add<Start, Mul<Var<u64>, Step>>;
+    type Bound = RangeIter<u64, Var<u64>, Var<u64>, Var<u64>>;
 
     fn count(&self) -> Self::LenExpr {
         IndexedStagedIterator::len(self)
+    }
+
+    fn bind(self, ctx: &Ctx) -> Self::Bound {
+        RangeIter {
+            start: ctx.bind(self.start),
+            end: ctx.bind(self.end),
+            step: ctx.bind(self.step),
+            _phantom: PhantomData,
+        }
     }
 
     unsafe fn get_at(self, index: Var<u64>) -> Self::GetExpr {
