@@ -27,7 +27,7 @@ use rust_lms::prelude::*;
 
 use crate::{
     byte_view::{ArrowByteKind, FfiByteViewArray},
-    validity::{BitmapView, FfiBitmap, FfiValidity, ValidityView},
+    validity::{BitmapView, FfiBitmap, FfiValidity, ValidityView, element},
 };
 
 // =============================================================================
@@ -76,7 +76,8 @@ pub trait ArrowArray:
         I::Staged: Clone;
 }
 
-/// [`ArrowArray`]'s reads, as methods of a staged reference to the array.
+/// [`ArrowArray`]'s reads, as methods of a staged reference to the array. Its rows are
+/// read at the indices of a row range, through a [`Column`](crate::Column).
 #[expect(
     clippy::len_without_is_empty,
     reason = "a staged length is compared in the kernel; `is_empty` would only wrap it"
@@ -89,20 +90,6 @@ pub trait ArrowArrayOps<A: ArrowArray>: Staged<Out = SRef<A>> + Clone + 'static 
 
     fn validity(self) -> ValidityView<impl Staged<Out = SPtr<FfiValidity>> + Clone> {
         A::validity_of(ref_as_ptr(self))
-    }
-
-    /// Row `index`'s value.
-    ///
-    /// # Safety
-    ///
-    /// As [`ArrowArray::value_of`].
-    unsafe fn value_unchecked<I>(self, index: I) -> impl Staged<Out = A::Value> + Clone
-    where
-        I: IntoStaged<u64>,
-        I::Staged: Clone,
-    {
-        // SAFETY: forwarded from the caller.
-        unsafe { A::value_of(ref_as_ptr(self), index) }
     }
 }
 
@@ -247,8 +234,8 @@ impl<T: ArrowNative> ArrowArray for FfiPrimArray<T> {
         I: IntoStaged<u64>,
         I::Staged: Clone,
     {
-        // SAFETY: `index` is a row (the caller).
-        unsafe { values::<T, P>(array).get_unchecked(index) }
+        // SAFETY: `index` is a row (the caller), and there is a value per row.
+        unsafe { element(values::<T, P>(array), index.into_staged()) }
     }
 }
 
@@ -598,27 +585,20 @@ where
 }
 
 /// Staged reads of a batch's columns, a slice of [`FfiArray`].
-pub trait ArrayBatchOps: Staged + Clone + Sized + 'static
-where
-    Self::Out: SliceType<Elem = FfiArray>,
-{
+pub trait ArrayBatchOps: Staged<Out = SRef<Slice<FfiArray>>> + Clone + Sized + 'static {
     /// Column `index`, read as an `A`.
     ///
     /// # Safety
     ///
     /// `index` is a column of every batch the kernel reads, and holds an `A` in each.
     unsafe fn column<A: ArrowArray>(self, index: usize) -> impl Staged<Out = SRef<A>> + Clone {
-        // SAFETY: forwarded from the caller.
-        unsafe { downcast_ptr(self.get_ptr_unchecked(index as u64)) }
+        let at = ptr_offset(self.into_ptr(), Const::<i64>::new(index as i64));
+        // SAFETY: `at` is column `index`, which holds an `A` (the caller).
+        unsafe { downcast_ptr(at) }
     }
 }
 
-impl<B> ArrayBatchOps for B
-where
-    B: Staged + Clone + Sized + 'static,
-    B::Out: SliceType<Elem = FfiArray>,
-{
-}
+impl<B> ArrayBatchOps for B where B: Staged<Out = SRef<Slice<FfiArray>>> + Clone + Sized + 'static {}
 
 #[cfg(test)]
 mod tests {

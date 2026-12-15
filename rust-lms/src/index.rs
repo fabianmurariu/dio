@@ -139,28 +139,39 @@ impl Idx<'_, '_> {
     }
 }
 
-/// A slice and its length, bound once, whose indices are [`Idx<'s, '_>`](Idx). Lent to
-/// the closure of [`with_indices`](SliceIndexOps::with_indices) or
-/// [`adopt`](Self::adopt). See the [module docs](self).
-pub struct Branded<'s, R: StagedType> {
-    slice: Var<R>,
+/// A length, bound once, whose indices are [`Idx<'s, '_>`](Idx): what a loop over them
+/// or a check of one yields. Every [`Branded`] slice view is one (by `Deref`); on its own
+/// it is the row range a crate builds its own typed views on (see [`with_len`]). See the
+/// [module docs](self).
+pub struct Indices<'s> {
     len: Var<u64>,
     _brand: Brand<'s>,
 }
 
-impl<'s, R> Branded<'s, R>
+/// Bind `len` once and run `body` with the [`Indices`] below it.
+///
+/// For a crate whose own staged values have a length a slice view cannot express (an
+/// Arrow array, a batch's rows): it puts them under the brand by comparing their length
+/// with [`Indices::len`], and reads them at an [`Idx`] with its own `unsafe` access,
+/// justified by that comparison.
+pub fn with_len<L, F, X>(ctx: &Ctx, len: L, body: F) -> X
 where
-    R: TrustedSliceType + 'static,
+    L: IntoStaged<u64>,
+    L::Staged: 'static,
+    F: for<'s> FnOnce(&Ctx, &Indices<'s>) -> X,
 {
-    fn slice_use(&self) -> VarUse<R> {
-        self.slice.use_once()
-    }
+    let len = ctx.bind(len.into_staged());
+    body(
+        ctx,
+        &Indices {
+            len,
+            _brand: PhantomData,
+        },
+    )
+}
 
-    fn at(i: Idx<'s, '_>) -> Fixed<u64> {
-        i.value()
-    }
-
-    /// The number of elements.
+impl<'s> Indices<'s> {
+    /// The number of indices.
     pub fn len(&self) -> Fixed<u64> {
         Fixed::of(&self.len)
     }
@@ -220,32 +231,20 @@ where
         );
     }
 
-    /// Element `i`, with no bounds check.
-    pub fn get(&self, i: Idx<'s, '_>) -> SliceGetUnchecked<VarUse<R>, Fixed<u64>>
+    /// Run `body` with `index` as an [`Idx`], with no check.
+    ///
+    /// # Safety
+    ///
+    /// At execution, `index` is below [`len`](Self::len): a position a crate's own data
+    /// guarantees, such as a set bit of a bitmap of `len` bits.
+    pub unsafe fn assume<I, F>(&self, ctx: &Ctx, index: I, body: F)
     where
-        R::Elem: CopyType,
+        I: IntoStaged<u64>,
+        I::Staged: 'static,
+        F: for<'i> FnOnce(&Ctx, Idx<'s, 'i>),
     {
-        // SAFETY: `i` is below this view's length (`Idx`), which is the slice's.
-        unsafe { self.slice_use().get_unchecked(Self::at(i)) }
-    }
-
-    /// A reference to element `i`, with no bounds check. Shared slices only: two
-    /// references to one element of a unique slice would alias.
-    pub fn get_ref(&self, i: Idx<'s, '_>) -> SliceGetRefUnchecked<VarUse<R>, Fixed<u64>>
-    where
-        R: CopyType,
-    {
-        // SAFETY: in bounds (`Idx`); a shared slice's elements may be referenced twice.
-        unsafe { self.slice_use().get_ref_unchecked(Self::at(i)) }
-    }
-
-    /// The slice itself, to iterate or pass on. Shared slices only, so it cannot be used
-    /// to write behind this view.
-    pub fn slice(&self) -> VarUse<R>
-    where
-        R: CopyType,
-    {
-        self.slice_use()
+        let at = ctx.bind(index.into_staged());
+        body(ctx, Idx::of(at));
     }
 
     /// Run `body` with `other` as a view under this brand, when it is at least as long:
@@ -271,20 +270,79 @@ where
         let slice: Var<S::ErasedOut> = ctx.bind(other.erase_lifetime());
         let other_len = ctx.bind(slice.use_once().len());
         let len = self.len.use_once();
-        let fits = ge(other_len, self.len());
         ctx.if_then_else(
-            fits,
+            ge(other_len, self.len()),
             move |ctx| {
                 // The adopted view's length is this one's: its indices are this brand's.
                 let view = Branded {
                     slice,
-                    len: ctx.bind(len),
-                    _brand: PhantomData,
+                    indices: Indices {
+                        len: ctx.bind(len),
+                        _brand: PhantomData,
+                    },
                 };
                 body(ctx, &view);
             },
             otherwise,
         );
+    }
+}
+
+/// A slice and its length, bound once, whose indices are [`Idx<'s, '_>`](Idx): its
+/// [`Indices`] (by `Deref`) plus element access at them. Lent to the closure of
+/// [`with_indices`](SliceIndexOps::with_indices) or [`Indices::adopt`]. See the
+/// [module docs](self).
+pub struct Branded<'s, R: StagedType> {
+    slice: Var<R>,
+    indices: Indices<'s>,
+}
+
+impl<'s, R: StagedType> std::ops::Deref for Branded<'s, R> {
+    type Target = Indices<'s>;
+
+    fn deref(&self) -> &Indices<'s> {
+        &self.indices
+    }
+}
+
+impl<'s, R> Branded<'s, R>
+where
+    R: TrustedSliceType + 'static,
+{
+    fn slice_use(&self) -> VarUse<R> {
+        self.slice.use_once()
+    }
+
+    fn at(i: Idx<'s, '_>) -> Fixed<u64> {
+        i.value()
+    }
+
+    /// Element `i`, with no bounds check.
+    pub fn get(&self, i: Idx<'s, '_>) -> SliceGetUnchecked<VarUse<R>, Fixed<u64>>
+    where
+        R::Elem: CopyType,
+    {
+        // SAFETY: `i` is below this view's length (`Idx`), which is at most the slice's.
+        unsafe { self.slice_use().get_unchecked(Self::at(i)) }
+    }
+
+    /// A reference to element `i`, with no bounds check. Shared slices only: two
+    /// references to one element of a unique slice would alias.
+    pub fn get_ref(&self, i: Idx<'s, '_>) -> SliceGetRefUnchecked<VarUse<R>, Fixed<u64>>
+    where
+        R: CopyType,
+    {
+        // SAFETY: in bounds (`Idx`); a shared slice's elements may be referenced twice.
+        unsafe { self.slice_use().get_ref_unchecked(Self::at(i)) }
+    }
+
+    /// The slice itself, to iterate or pass on. Shared slices only, so it cannot be used
+    /// to write behind this view.
+    pub fn slice(&self) -> VarUse<R>
+    where
+        R: CopyType,
+    {
+        self.slice_use()
     }
 }
 
@@ -336,8 +394,10 @@ where
             ctx,
             &Branded {
                 slice,
-                len,
-                _brand: PhantomData,
+                indices: Indices {
+                    len,
+                    _brand: PhantomData,
+                },
             },
         )
     }

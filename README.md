@@ -85,18 +85,18 @@ let f = compiler.compile(sum_pos_sq).expect("compile");
 assert_eq!(f.as_fn().call(&[-2i64, 3, -1, 4][..]), 25); // 3² + 4²
 ```
 
-**Slices** — `&mut [T]` is a 16-byte fat pointer; reads/writes are unchecked and
-in-place, with `len()` register-resident in the loop.
+**Slices** — `&mut [T]` is a 16-byte fat pointer. Iterators and *branded indices*
+read and write it in place with no bounds check and no `unsafe`: an index from
+`for_each_index` (or one `check`) is below the length by construction.
 
 ```rust
 // Double every element of a mutable slice in place.
-let double = compiler.fun1("double", |ctx, mut xs: Var<SRefMut<Slice<i64>>>| {
-    let i = ctx.var(0u64);
-    ctx.while_loop(lt(i, xs.len()), move |ctx| {
-        // SAFETY: the loop condition proves `i < xs.len()`.
-        let v = ctx.bind(unsafe { xs.get_unchecked(i) });
-        ctx.emit(unsafe { xs.set_unchecked(i, v * 2i64) });
-        ctx.store(i, i + 1u64);
+let double = compiler.fun1("double", |ctx, xs: Var<SRefMut<Slice<i64>>>| {
+    xs.with_indices(ctx, |ctx, xs| {
+        xs.for_each_index(ctx, |ctx, i| {
+            let v = ctx.bind(xs.get(i));
+            ctx.emit(xs.set(i, v * 2i64));
+        });
     });
     unit()
 });

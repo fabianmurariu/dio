@@ -89,7 +89,7 @@ pub mod _internal {
 
 /// Commonly used types and traits
 pub mod prelude {
-    pub use crate::index::{Branded, Fixed, Idx, SliceIndexOps};
+    pub use crate::index::{Branded, Fixed, Idx, Indices, SliceIndexOps, with_len};
     pub use crate::{
         byte_view::{
             Bin, Binary, ByteBuffer, ByteKind, ByteView, MAX_INLINE_LEN, MakeByteView, RawByteView,

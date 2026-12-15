@@ -74,22 +74,30 @@ fn a_kernel_reads_columns_of_three_types() {
         let fun = compiler.fun1("sum_n", |ctx, b: Var<SRef<FfiBatch>>| {
             // SAFETY: every batch passed is an `FfiRecordBatch` of `schema()`.
             let batch = unsafe { SchemaBatch::new(b, schema()) };
-            let n = ctx.bind(batch.column::<FfiPrimArray<i64>>(0));
-            let flag = ctx.bind(batch.column::<FfiBoolArray>(1));
-            let s = ctx.bind(batch.column::<FfiByteViewArray<Utf8>>(2));
             let sum = ctx.var(0i64);
-            range(0u64, batch.num_rows()).for_each(ctx, |ctx, i| {
-                // SAFETY: `i` is a row; each value is read only when its row is valid.
-                let flagged = ctx.bind(unsafe { flag.validity().is_valid(i) });
-                ctx.if_then(flagged, |ctx| {
-                    ctx.if_then(unsafe { flag.value_unchecked(i) }, |ctx| {
-                        ctx.if_then(unsafe { s.validity().is_valid(i) }, |ctx| {
-                            let value = ctx.bind(unsafe { s.value_unchecked(i) });
-                            ctx.if_then(gt(value.byte_len(), 12u64), |ctx| {
-                                ctx.store(sum, sum + unsafe { n.value_unchecked(i) });
+            // One row index reads every column: no check per row or per column.
+            batch.rows(ctx, |ctx, rows| {
+                let n = rows.column::<FfiPrimArray<i64>>(ctx, 0);
+                let flag = rows.column::<FfiBoolArray>(ctx, 1);
+                let s = rows.column::<FfiByteViewArray<Utf8>>(ctx, 2);
+                rows.for_each_index(ctx, |ctx, i| {
+                    flag.get(i).eliminate(
+                        ctx,
+                        |ctx, flagged| {
+                            ctx.if_then(flagged, |ctx| {
+                                s.get(i).eliminate(
+                                    ctx,
+                                    |ctx, value| {
+                                        ctx.if_then(gt(value.byte_len(), 12u64), |ctx| {
+                                            ctx.store(sum, sum + n.value(i));
+                                        });
+                                    },
+                                    |_| {},
+                                );
                             });
-                        });
-                    });
+                        },
+                        |_| {},
+                    );
                 });
             });
             sum

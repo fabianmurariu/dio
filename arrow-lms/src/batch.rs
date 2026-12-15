@@ -75,7 +75,11 @@ impl<B: FfiBatchOps> SchemaBatch<B> {
     /// # Safety
     ///
     /// At execution, every batch `batch` holds has as many columns as `schema`, each of
-    /// its field's data type.
+    /// its field's data type and with the batch's row count. [`FfiRecordBatch::new`] and
+    /// [`PreparedFfiBatch`] check both on the host.
+    ///
+    /// [`FfiRecordBatch::new`]: crate::FfiRecordBatch::new
+    /// [`PreparedFfiBatch`]: crate::PreparedFfiBatch
     pub unsafe fn new(batch: B, schema: SchemaRef) -> Self {
         Self { batch, schema }
     }
@@ -88,6 +92,17 @@ impl<B: FfiBatchOps> SchemaBatch<B> {
     /// The row count.
     pub fn num_rows(&self) -> impl Staged<Out = u64> + Clone + use<B> {
         self.batch.clone().num_rows()
+    }
+
+    /// Run `body` with the batch's rows: their indices, and its columns under them with
+    /// no check ([`BatchRows::column`](crate::BatchRows::column)).
+    pub fn rows<F, X>(&self, ctx: &Ctx, body: F) -> X
+    where
+        F: for<'s> FnOnce(&Ctx, &crate::BatchRows<'s, '_, B>) -> X,
+    {
+        with_len(ctx, self.num_rows(), |ctx, rows| {
+            body(ctx, &crate::BatchRows { rows, batch: self })
+        })
     }
 
     /// Column `index`, read as an `A`.

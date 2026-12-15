@@ -223,6 +223,7 @@ where
 }
 
 /// Load a value through an immutable raw pointer.
+#[derive(Clone)]
 pub struct LoadPtr<P> {
     ptr: P,
 }

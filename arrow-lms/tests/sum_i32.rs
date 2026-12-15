@@ -1,5 +1,5 @@
-//! Primitive columns read in kernels through `FfiPrimArray<T>` (`values`,
-//! `value_unchecked`, `validity`, `len`), against Arrow.
+//! Primitive columns read in kernels through `FfiPrimArray<T>` (`values`, `len`, and
+//! rows through a `Column`: `value`, `is_valid`), against Arrow.
 
 use std::sync::Arc;
 
@@ -11,8 +11,8 @@ use arrow::{
 };
 
 use arrow_lms::{
-    ArrayBatchOps, ArrowArrayOps, FfiArray, FfiPrimArray, FfiPrimArrayOps, prepare_dyn_arrays,
-    prepare_record_batch,
+    ArrayBatchOps, ArrowArrayOps, ColumnOps, FfiArray, FfiPrimArray, FfiPrimArrayOps,
+    prepare_dyn_arrays, prepare_record_batch,
 };
 use rust_lms::prelude::*;
 
@@ -86,16 +86,14 @@ fn sum_skips_nulls_via_is_valid() {
             // SAFETY: the batch is one Int32 column.
             let col = ctx.bind(unsafe { batch.column::<FfiPrimArray<i32>>(0) });
             let acc = ctx.var(0i32);
-            col.values()
-                .staged_iter()
-                .enumerate()
-                .for_each(ctx, move |ctx, pair| {
-                    let i = ctx.bind(pair.first());
-                    let v = ctx.bind(pair.second());
-                    // SAFETY: `i` is a position the iterator produced, so a row.
-                    let valid = ctx.bind(unsafe { col.validity().is_valid(i) });
-                    ctx.if_then(valid, move |ctx| ctx.store(acc, add(acc, v)));
+            with_len(ctx, col.len(), |ctx, rows| {
+                rows.column(ctx, col, |ctx, col| {
+                    rows.for_each_index(ctx, |ctx, i| {
+                        col.get(i)
+                            .eliminate(ctx, |ctx, v| ctx.store(acc, add(acc, v)), |_| {});
+                    });
                 });
+            });
             acc
         });
         let compiled = compiler.compile(f).unwrap();
@@ -116,12 +114,16 @@ fn is_valid_respects_sliced_bitmap_offset() {
         let f = compiler.fun1("count_valid", |ctx, batch: Var<SRef<Slice<FfiArray>>>| {
             // SAFETY: the batch is one Int32 column.
             let col = ctx.bind(unsafe { batch.column::<FfiPrimArray<i32>>(0) });
-            // Only the bitmap is read, so a range over positions drives this one.
-            let valid = range(0u64, col.len()).count_if(ctx, move |_, i| {
-                // SAFETY: `i < col.len()`, the range's bound.
-                unsafe { col.validity().is_valid(i) }
+            // Only the bitmap is read.
+            let valid = ctx.var(0i64);
+            with_len(ctx, col.len(), |ctx, rows| {
+                rows.column(ctx, col, |ctx, col| {
+                    rows.for_each_index(ctx, |ctx, i| {
+                        ctx.if_then(col.is_valid(i), |ctx| ctx.store(valid, valid + 1i64));
+                    });
+                });
             });
-            int_cast::<i64, u64, _>(valid)
+            valid
         });
         let compiled = compiler.compile(f).unwrap();
         assert_eq!(compiled.as_fn().call(prepared.arrays()), 1);
@@ -137,10 +139,12 @@ fn read_i16_by_row() {
             // SAFETY: the batch is one Int16 column.
             let col = ctx.bind(unsafe { batch.column::<FfiPrimArray<i16>>(0) });
             let acc = ctx.var(0i64);
-            range(0u64, col.len()).for_each(ctx, |ctx, i| {
-                // SAFETY: `i < len`.
-                let v = int_cast::<i64, i16, _>(unsafe { col.value_unchecked(i) });
-                ctx.store(acc, add(acc, v));
+            with_len(ctx, col.len(), |ctx, rows| {
+                rows.column(ctx, col, |ctx, col| {
+                    rows.for_each_index(ctx, |ctx, i| {
+                        ctx.store(acc, add(acc, int_cast::<i64, i16, _>(col.value(i))));
+                    });
+                });
             });
             acc
         });

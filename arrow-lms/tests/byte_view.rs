@@ -5,7 +5,9 @@
 //! backend.
 
 use arrow::array::{Array, BinaryViewArray, BinaryViewBuilder, StringViewArray, StringViewBuilder};
-use arrow_lms::{ArrowArrayOps, ByteViewDescriptors, FfiByteViewArray};
+use arrow_lms::{
+    ArrowArrayOps, ArrowByteKind, ByteViewDescriptors, Column, ColumnOps, FfiByteViewArray,
+};
 use rust_lms::prelude::*;
 
 mod common;
@@ -42,6 +44,42 @@ fn columns() -> Vec<Option<StringViewArray>> {
     ]
 }
 
+/// Run `body` with row `i` of array `a` when both exist: one check each.
+fn at_row<K: ArrowByteKind>(
+    ctx: &Ctx,
+    arrays: Var<SRef<Slice<FfiByteViewArray<K>>>>,
+    a: Var<u64>,
+    i: Var<u64>,
+    body: impl for<'s, 'i> FnOnce(&Ctx, &Column<'s, FfiByteViewArray<K>>, Idx<'s, 'i>),
+) {
+    arrays.with_indices(ctx, |ctx, arrays| {
+        arrays.check(ctx, a, |ctx, a| {
+            let array = ctx.bind(arrays.get_ref(a));
+            with_len(ctx, array.len(), |ctx, rows| {
+                rows.column(ctx, array, |ctx, column| {
+                    rows.check(ctx, i, |ctx, i| body(ctx, column, i));
+                });
+            });
+        });
+    });
+}
+
+/// Row `i` of array `a`: its value, or the empty view when it is null or missing.
+fn row_value<K: ArrowByteKind>(
+    ctx: &Ctx,
+    arrays: Var<SRef<Slice<FfiByteViewArray<K>>>>,
+    a: Var<u64>,
+    i: Var<u64>,
+) -> Var<ByteView<K>> {
+    let out = ctx.var(Const::<ByteView<K>>::new(RawByteView::default()));
+    at_row(ctx, arrays, a, i, |ctx, column, i| {
+        column
+            .get(i)
+            .eliminate(ctx, |ctx, v| ctx.store(out, v), |_| {});
+    });
+    out
+}
+
 /// Row `(a, i)`, read in a kernel: its value, or `None` when the row is null.
 fn read_rows(
     backend: JitBackend,
@@ -53,8 +91,7 @@ fn read_rows(
     let value = compiler.fun3(
         "value",
         |ctx, arrays: Var<SRef<Slice<FfiByteViewArray<Utf8>>>>, a: Var<u64>, i: Var<u64>| {
-            // SAFETY: the host passes an array index and a valid row inside it.
-            ctx.bind(unsafe { arrays.get_ref_unchecked(a).value_unchecked(i) })
+            row_value(ctx, arrays, a, i)
         },
     );
     let compiled = compiler.compile(value).expect("compile");
@@ -62,8 +99,11 @@ fn read_rows(
     let valid = compiler.fun3(
         "valid",
         |ctx, arrays: Var<SRef<Slice<FfiByteViewArray<Utf8>>>>, a: Var<u64>, i: Var<u64>| {
-            // SAFETY: the host passes an array index and a row inside it.
-            ctx.bind(unsafe { arrays.get_ref_unchecked(a).validity().is_valid(i) })
+            let valid = ctx.var(false);
+            at_row(ctx, arrays, a, i, |ctx, column, i| {
+                ctx.store(valid, column.is_valid(i))
+            });
+            valid
         },
     );
     let valid = compiler.compile(valid).expect("compile");
@@ -120,8 +160,14 @@ fn a_missing_column_has_no_rows() {
         let len = compiler.fun1(
             "len",
             |ctx, arrays: Var<SRef<Slice<FfiByteViewArray<Utf8>>>>| {
-                // SAFETY: one array.
-                ctx.bind(unsafe { arrays.get_ref_unchecked(0u64).len() })
+                let len = ctx.var(u64::MAX);
+                arrays.with_indices(ctx, |ctx, arrays| {
+                    arrays.check(ctx, 0u64, |ctx, a| {
+                        let array = ctx.bind(arrays.get_ref(a));
+                        ctx.store(len, array.len());
+                    });
+                });
+                len
             },
         );
         let compiled = compiler.compile(len).expect("compile");
@@ -145,13 +191,8 @@ fn rows_of_different_arrays_compare_by_bytes() {
              i: Var<u64>,
              b: Var<u64>,
              j: Var<u64>| {
-                // SAFETY: the host passes valid rows of existing arrays.
-                let (x, y) = unsafe {
-                    (
-                        ctx.bind(arrays.get_ref_unchecked(a).value_unchecked(i)),
-                        ctx.bind(arrays.get_ref_unchecked(b).value_unchecked(j)),
-                    )
-                };
+                let x = row_value(ctx, arrays, a, i);
+                let y = row_value(ctx, arrays, b, j);
                 x.compare(ctx, y)
             },
         );
@@ -198,8 +239,7 @@ fn binary_rows_are_the_arrays_values() {
         let value = compiler.fun2(
             "value",
             |ctx, arrays: Var<SRef<Slice<FfiByteViewArray<Binary>>>>, i: Var<u64>| {
-                // SAFETY: the host passes a valid row of the one array.
-                ctx.bind(unsafe { arrays.get_ref_unchecked(0u64).value_unchecked(i) })
+                row_value(ctx, arrays, ctx.var(0u64), i)
             },
         );
         let compiled = compiler.compile(value).expect("compile");

@@ -649,8 +649,9 @@ gone after staging — only the emitted instructions remain.
 | | `ptr_offset(p,i)` · `array_index(p,i)` | ptr · `T` | scaled `iadd` · `iadd`+`load` |
 | | `ptr_is_null(p)` | `bool` | `icmp eq 0` |
 | **Slices** | `SRef<Slice<T>>` / `SRefMut<Slice<T>>` | `&[T]` / `&mut [T]` | descriptor storage; `(ptr,len)` cached in vars on function entry |
-| | `.len()` · `.get_unchecked(i)` · `.set_unchecked(i,v)` | `u64` · `T` · `()` | reg/`load @+8` · `load` · `store` |
-| | `.slice_unchecked(a,b)` | same slice type | materialize `(ptr+a, b−a)` on a stack slot |
+| | `.len()` · `.get_or(i,d)` · `.set(i,v)` | `u64` · `T` · `bool` | reg/`load @+8` · `icmp`+`load` · `icmp`+`store` |
+| | `.with_indices(ctx, \|ctx, s\| ..)`: `s.for_each_index` / `s.check(i)` → `Idx`; `s.get(i)` · `s.set(i,v)` | `T` · `()` | the loop test or one `icmp`, then `load` · `store` with no check (`src/index.rs`) |
+| | `.get_range(a,b)` | `StagedOpt` of the same slice type | one branchless range test, then `(ptr+a, b−a)` |
 | **Structs** | `#[derive(StagedType)]` struct | the struct | `I64` pointer to exact aggregate storage (§10) |
 | | field `get` / `get_ref` / `field_mut` / `store` | `T` / `&field` / — / `()` | `load` / offset / offset / `store` |
 | | `split_fields_mut(s, f1, f2)` | two disjoint `&mut` | two field offsets (distinct fields only — else a compile error) |

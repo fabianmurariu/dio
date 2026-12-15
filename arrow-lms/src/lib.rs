@@ -14,8 +14,10 @@
 //! - [`FfiByteViewArray<K>`]: `Utf8View` and `BinaryView`, read as `ByteView<K>` rows
 //!   against a buffer table ([`ByteViewDescriptors`]).
 //!
-//! Generic code is generic in [`ArrowArray`] (`len`, `validity`, `value_unchecked`, via
-//! [`ArrowArrayOps`]). A batch holds [`FfiArray`]s, an enum of the arrays. Validity is a
+//! Generic code is generic in [`ArrowArray`] (`len`, `validity`, via [`ArrowArrayOps`]).
+//! Rows are read through a [`Column`]: an array under a row range's branded indices
+//! (`rows.column(..)`, or a batch's [`SchemaBatch::rows`]), so a row read needs no
+//! `unsafe` and no per-row check. A batch holds [`FfiArray`]s, an enum of the arrays. Validity is a
 //! bitmap ([`FfiBitmap`]) and a null count ([`FfiValidity`]). Kernels that work on a
 //! bitmap of their own, such as db4's sets of positions, read it as a [`Bitmap`]: a bit,
 //! a word, or the set bits of a union in a range.
@@ -27,6 +29,7 @@
 mod array;
 mod batch;
 mod byte_view;
+mod column;
 pub mod ffi;
 mod validity;
 
@@ -36,6 +39,7 @@ pub use array::{
 };
 pub use batch::{FfiBatch, FfiBatchOps, FfiBatchType, SchemaBatch};
 pub use byte_view::{ArrowByteKind, ByteViewDescriptors, FfiByteViewArray};
+pub use column::{BatchRows, Column, ColumnOps, DenseArray};
 pub use ffi::{
     FfiError, FfiRecordBatch, PreparedFfiBatch, prepare_arrays, prepare_dyn_arrays,
     prepare_record_batch,

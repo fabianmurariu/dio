@@ -3,7 +3,9 @@
 
 use arrow::array::BooleanArray;
 
-use arrow_lms::{ArrayBatchOps, ArrowArrayOps, FfiArray, FfiBoolArray, prepare_dyn_arrays};
+use arrow_lms::{
+    ArrayBatchOps, ArrowArrayOps, ColumnOps, FfiArray, FfiBoolArray, prepare_dyn_arrays,
+};
 use rust_lms::prelude::*;
 
 mod common;
@@ -17,18 +19,20 @@ fn count_true(mut compiler: Compiler) -> impl Fn(&[FfiArray]) -> (u64, u64) {
             // SAFETY: every batch passed is one Boolean column.
             let col = ctx.bind(unsafe { batch.column::<FfiBoolArray>(0) });
             let len = ctx.bind(col.len());
-            let count = range(0u64, len).count_if(ctx, move |_, i| {
-                // SAFETY: `i < len`, the row count and the validity's length.
-                if_then_else(
-                    unsafe { col.validity().is_valid(i) },
-                    unsafe { col.value_unchecked(i) },
-                    Const::<bool>::new(false),
-                )
+            let count = ctx.var(0u64);
+            with_len(ctx, len, |ctx, rows| {
+                rows.column(ctx, col, |ctx, col| {
+                    rows.for_each_index(ctx, |ctx, i| {
+                        let hit =
+                            if_then_else(col.is_valid(i), col.value(i), Const::<bool>::new(false));
+                        ctx.if_then(hit, |ctx| ctx.store(count, count + 1u64));
+                    });
+                });
             });
-            let mut out = out;
-            // SAFETY: the host passes two `u64`s.
-            ctx.emit(unsafe { out.reborrow().set_unchecked(0u64, count) });
-            ctx.emit(unsafe { out.set_unchecked(1u64, len) });
+            out.with_indices(ctx, |ctx, out| {
+                out.check(ctx, 0u64, |ctx, at| ctx.emit(out.set(at, count)));
+                out.check(ctx, 1u64, |ctx, at| ctx.emit(out.set(at, len)));
+            });
             unit()
         },
     );

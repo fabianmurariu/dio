@@ -15,6 +15,25 @@ use std::fmt;
 use arrow::buffer::NullBuffer;
 use rust_lms::prelude::*;
 
+/// Element `index` of `slice`, with no bounds check: the crate's one unchecked read
+/// (a typed pointer offset and a load), for the positions its own data guarantees, such
+/// as a row of an array or a word of a bitmap's run.
+///
+/// # Safety
+///
+/// At execution, `index` is less than `slice`'s length.
+pub(crate) unsafe fn element<T, S, I>(slice: S, index: I) -> impl Staged<Out = T> + Clone
+where
+    T: StagedType,
+    S: Staged<Out = SRef<Slice<T>>> + Clone,
+    I: Staged<Out = u64> + Clone,
+{
+    let at = ptr_offset(slice.into_ptr(), int_cast::<i64, u64, _>(index));
+    // SAFETY: `at` is element `index` of a live, trusted slice of `T`s, and `index` is
+    // below its length (the caller).
+    unsafe { load(at) }
+}
+
 mod word {
     /// What only this crate reads of a word.
     pub trait Sealed: Sized {
@@ -175,8 +194,10 @@ impl FfiValidity {
 /// `i % W::BITS` of the run's word `i / W::BITS`, wherever the run starts in its words;
 /// bits past the run are not set.
 pub struct Bitmap<W: BitmapWord> {
-    /// From the word the run starts in.
+    /// The descriptor's words.
     words: Var<SRef<Slice<W>>>,
+    /// The word the run starts in: `bit_offset / W::BITS`.
+    first: Var<u64>,
     /// Where the run starts in its first word: `bit_offset % W::BITS`.
     shift: Var<u64>,
     len: Var<u64>,
@@ -211,13 +232,9 @@ impl<W: BitmapWord> Bitmap<W> {
             )
         };
         let offset = ctx.bind(offset);
-        let words = ctx.bind(words);
         Self {
-            // SAFETY: the run is inside its words (`FfiBitmap::new`), so the word it
-            // starts in is too.
-            words: ctx.bind(unsafe {
-                words.subslice_unchecked(shr::<u64, _, _>(offset, W::SHIFT), words.len())
-            }),
+            words: ctx.bind(words),
+            first: ctx.bind(shr::<u64, _, _>(offset, W::SHIFT)),
             shift: ctx.bind(bitand::<u64, _, _>(offset, Self::BITS - 1)),
             len: ctx.bind(len),
         }
@@ -233,8 +250,10 @@ impl<W: BitmapWord> Bitmap<W> {
         let set = ctx.var(false);
         ctx.if_then(lt(i, self.len), |ctx| {
             let bit = ctx.bind(add::<u64, _, _>(i, self.shift));
-            // SAFETY: `i < len`, so `shift + i` is a bit of the run, inside `words`.
-            let word = unsafe { self.words.get_unchecked(shr::<u64, _, _>(bit, W::SHIFT)) };
+            let at = add::<u64, _, _>(self.first, shr::<u64, _, _>(bit, W::SHIFT));
+            // SAFETY: `i < len`, so `shift + i` is a bit of the run, which is inside
+            // `words` (`FfiBitmap::new`).
+            let word = unsafe { element(self.words, at) };
             let in_word = int_cast::<W, u64, _>(bitand::<u64, _, _>(bit, Self::BITS - 1));
             // Shifted down to bit 0 in the word's own width, then the low byte.
             let low = int_cast::<u8, W, _>(shr::<W, _, _>(word, in_word));
@@ -249,15 +268,15 @@ impl<W: BitmapWord> Bitmap<W> {
         let start = ctx.bind(shl::<u64, _, _>(w, W::SHIFT));
         ctx.if_then(lt(start, self.len), |ctx| {
             // SAFETY: `start < len`, so bit `shift + start` is in the run and its word,
-            // at or after word `w`, is in `words`.
-            let low = unsafe { self.words.get_unchecked(w) };
+            // at or after the run's word `w`, is in `words`.
+            let low = unsafe { element(self.words, add::<u64, _, _>(self.first, w)) };
             ctx.store(word, shr::<W, _, _>(low, int_cast::<W, u64, _>(self.shift)));
             // A run that starts mid-word takes its word's high bits from the next.
-            let next = ctx.bind(add::<u64, _, _>(w, 1u64));
+            let next = ctx.bind(add::<u64, _, _>(self.first, add::<u64, _, _>(w, 1u64)));
             ctx.if_then(ne(self.shift, 0u64), |ctx| {
                 ctx.if_then(lt(next, self.words.len()), |ctx| {
                     // SAFETY: `next < words.len()`.
-                    let high = unsafe { self.words.get_unchecked(next) };
+                    let high = unsafe { element(self.words, next) };
                     let up = int_cast::<W, u64, _>(sub::<u64, _, _>(Self::BITS, self.shift));
                     ctx.store(word, bitor::<W, _, _>(word, shl::<W, _, _>(high, up)));
                 });
@@ -392,10 +411,12 @@ where
         // shared, and `bit_offset + index` is inside the run (the caller's bound), which
         // is inside `words` (`FfiBitmap::new`).
         let word = unsafe {
-            field_addr(self.bitmap.clone(), FfiBitmapType::words::<W>())
-                .into_raw_slice::<W>()
-                .assume_shared()
-                .get_unchecked(word_index)
+            element(
+                field_addr(self.bitmap.clone(), FfiBitmapType::words::<W>())
+                    .into_raw_slice::<W>()
+                    .assume_shared(),
+                word_index,
+            )
         };
         // The bit's place in its word, shifted down to bit 0 in the word's own width,
         // then the low byte.
@@ -436,7 +457,7 @@ where
     /// # Safety
     ///
     /// At execution, `index` is less than the array's row count.
-    pub unsafe fn is_valid<I>(&self, index: I) -> impl Staged<Out = bool> + Clone + use<V, I>
+    pub(crate) unsafe fn is_valid<I>(&self, index: I) -> impl Staged<Out = bool> + Clone + use<V, I>
     where
         I: IntoStaged<u64>,
         I::Staged: Clone,

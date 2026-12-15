@@ -7,7 +7,9 @@ use arrow::{
     buffer::NullBuffer,
 };
 
-use arrow_lms::{ArrayBatchOps, ArrowArrayOps, FfiArray, FfiPrimArray, prepare_dyn_arrays};
+use arrow_lms::{
+    ArrayBatchOps, ArrowArrayOps, ColumnOps, FfiArray, FfiPrimArray, prepare_dyn_arrays,
+};
 use rust_lms::prelude::*;
 
 mod common;
@@ -23,19 +25,21 @@ fn validity_kernel(mut compiler: Compiler) -> Compiled<ValidityFn> {
         |ctx, batch: Var<SRef<Slice<FfiArray>>>, out: Var<SRefMut<Slice<u64>>>| {
             // SAFETY: every batch the test passes is one Int32 column.
             let column = ctx.bind(unsafe { batch.column::<FfiPrimArray<i32>>(0) });
-            let validity = column.validity();
-            let len = ctx.bind(column.len());
+            let nulls = ctx.bind(column.validity().null_count());
             let mask = ctx.var(0u64);
-            range(0u64, len).for_each(ctx, |ctx, i| {
-                // SAFETY: `i` is a row.
-                let valid = unsafe { validity.is_valid(i) };
-                let bit = shl::<u64, _, _>(Const::<u64>::new(1), i);
-                ctx.store(mask, bitor::<u64, _, _>(mask, select(valid, bit, 0u64)));
+            with_len(ctx, column.len(), |ctx, rows| {
+                rows.column(ctx, column, |ctx, column| {
+                    rows.for_each_index(ctx, |ctx, i| {
+                        let bit = shl::<u64, _, _>(Const::<u64>::new(1), i.value());
+                        let set = select(column.is_valid(i), bit, 0u64);
+                        ctx.store(mask, bitor::<u64, _, _>(mask, set));
+                    });
+                });
             });
-            let mut out = out;
-            // SAFETY: the test passes two `u64`s.
-            ctx.emit(unsafe { out.reborrow().set_unchecked(0u64, mask) });
-            ctx.emit(unsafe { out.set_unchecked(1u64, validity.null_count()) });
+            out.with_indices(ctx, |ctx, out| {
+                out.check(ctx, 0u64, |ctx, at| ctx.emit(out.set(at, mask)));
+                out.check(ctx, 1u64, |ctx, at| ctx.emit(out.set(at, nulls)));
+            });
             unit()
         },
     );

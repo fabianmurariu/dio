@@ -21,7 +21,7 @@ use rust_lms::prelude::*;
 
 use crate::{
     array::FfiArray,
-    validity::{FfiValidity, ValidityView},
+    validity::{FfiValidity, ValidityView, element},
 };
 
 /// A byte kind with its Arrow array type: `Utf8` reads `StringViewArray`, `Binary`
@@ -243,6 +243,8 @@ impl<K: ByteKind> FfiByteViewArray<K> {
         };
         // SAFETY: the row is in bounds and valid (the caller), so its view is one Arrow
         // validated against this array's data buffers, which `buffers` is.
-        unsafe { ByteView::<K>::from_parts(Self::views(array).get_unchecked(index), buffers) }
+        unsafe {
+            ByteView::<K>::from_parts(element(Self::views(array), index.into_staged()), buffers)
+        }
     }
 }
