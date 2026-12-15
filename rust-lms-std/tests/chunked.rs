@@ -351,8 +351,8 @@ fn a_close_drops_once_and_ends_the_iteration() {
             ctx.iterate(move |ctx, done| {
                 let (x, close) = cursor.next(ctx, done);
                 ctx.store(acc, add(acc, x));
-                close.clone().close(ctx);
                 close.close(ctx);
+                close.close(ctx); // again: a Close is Copy
             });
             acc
         });

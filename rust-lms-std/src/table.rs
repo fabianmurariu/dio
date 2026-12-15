@@ -156,8 +156,8 @@ pub struct ChainedTable {
     /// One chunk's allocation: `CHUNK_ENTRIES` entries, aligned for the layout.
     chunk: Layout,
     stride: usize,
-    next: usize,
-    hash: usize,
+    next: FieldId<SMutPtr<Record>>,
+    hash: FieldId<u64>,
     /// The most entries the table holds; an insert into a full table spills it first.
     cap: usize,
     /// The entries spilled so far.
@@ -193,8 +193,8 @@ impl ChainedTable {
         let mut table = Self {
             chunk,
             stride,
-            next: layout.next.offset(),
-            hash: layout.hash.offset(),
+            next: layout.next,
+            hash: layout.hash,
             cap,
             spilled: Spilled::new(layout),
             head: Box::new(TableHead {
@@ -250,8 +250,8 @@ impl ChainedTable {
         // SAFETY: entry `len` lies in an allocated chunk (made room for above), and
         // `hash` and `next` are fields of it, aligned for their types.
         unsafe {
-            Self::field::<u64>(entry, self.hash).write(hash);
-            Self::field::<*mut Record>(entry, self.next).write(*slot);
+            self.hash.host_ptr(entry).write(hash);
+            self.next.host_ptr(entry).write(*slot);
         }
         *slot = entry;
         self.head.len += 1;
@@ -283,7 +283,7 @@ impl ChainedTable {
             // SAFETY: entry `k` is below `len`: `stride` initialised bytes, its `hash`
             // written by `insert`. Then nothing reads them until they are zeroed.
             unsafe {
-                let hash = Self::field::<u64>(entry, self.hash).read();
+                let hash = self.hash.host_ptr(entry).read();
                 let bytes = std::slice::from_raw_parts(entry.cast::<u8>(), self.stride);
                 self.spilled.push(partition(hash), bytes);
                 entry.cast::<u8>().write_bytes(0, self.stride);
@@ -301,8 +301,8 @@ impl ChainedTable {
             let entry = self.entry(k);
             // SAFETY: entry `k` is below `len`, so its `hash` was written by `insert`.
             unsafe {
-                let slot = &mut dir[(Self::field::<u64>(entry, self.hash).read() & mask) as usize];
-                Self::field::<*mut Record>(entry, self.next).write(*slot);
+                let slot = &mut dir[(self.hash.host_ptr(entry).read() & mask) as usize];
+                self.next.host_ptr(entry).write(*slot);
                 *slot = entry;
             }
         }
@@ -321,16 +321,6 @@ impl ChainedTable {
                 .add(k % CHUNK_ENTRIES * self.stride)
                 .cast()
         }
-    }
-
-    /// The field at `offset` in `entry`.
-    ///
-    /// # Safety
-    ///
-    /// `entry` is an entry of a table and `offset` the offset of a `T` in it.
-    unsafe fn field<T>(entry: *mut Record, offset: usize) -> *mut T {
-        // SAFETY: forwarded from this function's contract.
-        unsafe { entry.cast::<u8>().add(offset).cast() }
     }
 }
 
@@ -593,18 +583,12 @@ impl<'l> StagedTable<'l> {
         chunks: Var<SPtr<SMutPtr<Record>>>,
         k: Var<u64>,
     ) -> Var<SMutPtr<Record>> {
-        let stride = self.layout.record.stride() as u64;
-        // SAFETY: `k < len`, so chunk `k / 256` exists, and slot `k % 256` is an entry
-        // inside it.
-        unsafe {
-            let chunk = ctx.bind(load(ptr_offset(
-                chunks,
-                int_cast::<i64, u64, _>(shr(k, CHUNK_SHIFT)),
-            )));
-            let offset = int_cast::<i64, u64, _>(mul(bitand(k, SLOT_MASK), stride));
-            let bytes = ptr_offset_mut(ptr_cast_mut::<u8, Record, _>(chunk), offset);
-            ctx.bind(ptr_cast_mut::<Record, u8, _>(bytes))
-        }
+        let at = ptr_offset(chunks, int_cast::<i64, u64, _>(shr(k, CHUNK_SHIFT)));
+        // SAFETY: `k < len`, so chunk `k / 256` exists.
+        let chunk = ctx.bind(unsafe { load(at) });
+        // Slot `k % 256` of a chunk is an entry inside it.
+        let slot = ctx.bind(bitand(k, SLOT_MASK));
+        self.layout.record.record_ptr(ctx, chunk, slot)
     }
 
     fn entry_at(&self, at: Var<SMutPtr<Record>>) -> DynamicRecord {
@@ -633,8 +617,8 @@ mod tests {
         while !at.is_null() {
             // SAFETY: `at` is one of the table's entries.
             unsafe {
-                hashes.push(ChainedTable::field::<u64>(at, table.hash).read());
-                at = ChainedTable::field::<*mut Record>(at, table.next).read();
+                hashes.push(table.hash.host_ptr(at).read());
+                at = table.next.host_ptr(at).read();
             }
         }
         hashes
@@ -664,19 +648,16 @@ mod tests {
 
     /// Each partition's hashes, as the records spilled there hold them.
     fn partition_hashes(spilled: &mut Spilled) -> Vec<Vec<u64>> {
-        let stride = spilled.stride;
+        let (stride, hash) = (spilled.stride, EntryLayout::new().hash);
         spilled
             .runs()
             .iter()
             .map(|run| {
                 (0..run.len())
                     .map(|k| {
-                        // SAFETY: record `k` of the run, whose hash sits where the
-                        // table's does (`EntryLayout::new`'s second field).
-                        unsafe {
-                            let at = run.records.cast::<u8>().add(k * stride);
-                            ChainedTable::field::<u64>(at.cast(), 8).read()
-                        }
+                        // SAFETY: record `k` of the run, an entry whose hash sits where
+                        // every entry layout's does.
+                        unsafe { hash.host_ptr(run.records.byte_add(k * stride)).read() }
                     })
                     .collect()
             })
@@ -718,7 +699,7 @@ mod tests {
         for h in 0..300u64 {
             let entry = table.insert(h);
             // SAFETY: `payload` is a `u64` field of the entry.
-            unsafe { ChainedTable::field::<u64>(entry, payload.offset()).write(!h) };
+            unsafe { payload.host_ptr(entry).write(!h) };
         }
         let (chunks, dir) = (table.chunks.len(), table.dir.len());
         let first = table.entry(0);
@@ -730,10 +711,7 @@ mod tests {
             assert_eq!(chain(&table, h), vec![], "nothing left in {h}'s chain");
         }
         // SAFETY: as above.
-        assert_eq!(
-            unsafe { ChainedTable::field::<u64>(first, payload.offset()).read() },
-            0
-        );
+        assert_eq!(unsafe { payload.host_ptr(first).read() }, 0);
         assert_eq!(
             table
                 .into_spilled()

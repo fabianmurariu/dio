@@ -361,25 +361,30 @@ fn byte_at(ptr: Var<SPtr<u8>>, i: Var<u64>) -> impl Staged<Out = SPtr<u8>> {
     ptr_offset(ptr, int_cast::<i64, u64, _>(i))
 }
 
+/// The `T` at byte `i` of a value's data `ptr`, read unaligned: every read of a value's
+/// bytes. `ptr` is a value's [`data`](Var::data) (or a position in it), and every caller
+/// reads inside the value: `i + size_of::<T>() <= len`, or within the zero-padded
+/// inline slot.
+fn read_at<T: crate::num::Int + 'static>(ctx: &Ctx, ptr: Var<SPtr<u8>>, i: Var<u64>) -> Var<T> {
+    // SAFETY: the bytes are the value's own (`ByteView::from_parts`), and the callers
+    // stay inside them (above).
+    ctx.bind(unsafe { read_unaligned::<T, _>(byte_at(ptr, i)) })
+}
+
 /// The word of 8 bytes at `ptr + i`, big-endian: its first byte most significant, so
 /// words order as their bytes.
 fn word_be(ctx: &Ctx, ptr: Var<SPtr<u8>>, i: Var<u64>) -> Var<u64> {
-    // SAFETY: callers read words inside the value: `i + 8 <= len`.
-    ctx.bind(swap_bytes(unsafe {
-        read_unaligned::<u64, _>(byte_at(ptr, i))
-    }))
+    ctx.bind(swap_bytes(read_at::<u64>(ctx, ptr, i)))
 }
 
 /// The word of 8 bytes at `ptr + i`, little-endian, as a view's inline bytes are.
 fn word_le(ctx: &Ctx, ptr: Var<SPtr<u8>>, i: Var<u64>) -> Var<u64> {
-    // SAFETY: callers read words inside the value: `i + 8 <= len`.
-    ctx.bind(unsafe { read_unaligned::<u64, _>(byte_at(ptr, i)) })
+    read_at(ctx, ptr, i)
 }
 
 /// The byte at `ptr + i`.
 fn byte(ctx: &Ctx, ptr: Var<SPtr<u8>>, i: Var<u64>) -> Var<u8> {
-    // SAFETY: callers read bytes inside the value: `i < len`.
-    ctx.bind(unsafe { read_unaligned::<u8, _>(byte_at(ptr, i)) })
+    read_at(ctx, ptr, i)
 }
 
 /// The first index in `start..end` where the bytes at `a` and `b` differ, `end` if none

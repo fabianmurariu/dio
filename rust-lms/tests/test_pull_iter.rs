@@ -847,8 +847,8 @@ fn an_opaque_close_frees_once_and_ends_the_iteration() {
             ctx.iterate(move |ctx, done| {
                 let (x, close) = cursor.next(ctx, done);
                 ctx.store(acc, acc * 10u64 + x);
-                close.clone().close(ctx);
                 close.close(ctx);
+                close.close(ctx); // again: a Close is Copy
             });
             acc
         });
@@ -862,6 +862,10 @@ fn an_opaque_close_frees_once_and_ends_the_iteration() {
 }
 
 /// A node iterator for a reused slot that reports its drop back to the graph.
+///
+/// # Safety
+///
+/// `slot` is the traversal's reserved slot, and `g` outlives the kernel call.
 #[extern_fn]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn emplace_graph_nodes(g: &Graph, slot: *mut ()) {
@@ -891,8 +895,8 @@ fn a_reused_slot_close_frees_once_and_ends_the_iteration() {
             ctx.iterate(move |ctx, done| {
                 let (x, close) = cursor.next(ctx, done);
                 ctx.store(acc, acc * 10u64 + x);
-                close.clone().close(ctx);
                 close.close(ctx);
+                close.close(ctx); // again: a Close is Copy
             });
             acc
         });

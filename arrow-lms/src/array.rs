@@ -11,6 +11,8 @@
 //! column's type says it is ([`FfiArrayOps::downcast`]), a claim that is `unsafe`. A
 //! batch makes it once, against its schema ([`SchemaBatch`](crate::SchemaBatch)).
 
+use std::marker::PhantomData;
+
 use arrow::{
     array::{
         Array, BooleanArray, PrimitiveArray,
@@ -534,20 +536,29 @@ impl FfiArray {
     }
 }
 
-/// Where every array starts in an [`FfiArray`]: after the tag, at the arrays' alignment.
-pub(crate) const PAYLOAD: usize = {
-    let array = FfiArray::Boolean(FfiBoolArray::empty());
-    let start = (&raw const array).cast::<u8>();
-    match &array {
-        // SAFETY: both pointers are into `array`.
-        FfiArray::Boolean(inner) => unsafe {
-            (inner as *const FfiBoolArray)
-                .cast::<u8>()
-                .offset_from(start) as usize
-        },
-        _ => unreachable!(),
-    }
-};
+/// Where every array starts in an [`FfiArray`]. `repr(C, u8)` lays the enum out as a
+/// `u8` tag followed by a union of the variants, at the union's alignment, which is the
+/// enum's (the tag's is 1).
+pub(crate) const PAYLOAD: usize = std::mem::align_of::<FfiArray>();
+
+/// The array an [`FfiArray`] holds, as a field of it: an `A` at [`PAYLOAD`]. Reading it
+/// is valid only when the enum holds an `A` (see [`downcast_ptr`]), so only that unsafe
+/// fn makes one.
+#[derive(Clone, Copy)]
+struct Payload<A>(PhantomData<fn() -> A>);
+
+// SAFETY: every variant's array starts at `PAYLOAD` (see there), inside the enum, and is
+// aligned there: the checks below. That it is an `A` is `downcast_ptr`'s contract.
+unsafe impl<A: ArrowArray> Field for Payload<A> {
+    type Parent = FfiArray;
+    type Out = A;
+    const OFFSET: usize = {
+        assert!(PAYLOAD + std::mem::size_of::<A>() <= std::mem::size_of::<FfiArray>());
+        assert!(PAYLOAD.is_multiple_of(std::mem::align_of::<A>()));
+        PAYLOAD
+    };
+    const INDEX: usize = 0;
+}
 
 const _: () = {
     // `repr(C, u8)` overlays the arrays, so every one starts at `PAYLOAD`; the largest
@@ -610,16 +621,10 @@ pub(crate) unsafe fn downcast_ptr<A: ArrowArray, P>(array: P) -> impl Staged<Out
 where
     P: Staged<Out = SPtr<FfiArray>> + Clone + 'static,
 {
-    const _: () = assert!(PAYLOAD.is_multiple_of(8));
-    let words = ptr_cast::<u64, FfiArray, _>(array);
-    // SAFETY: `PAYLOAD` is inside the `FfiArray`, where its array starts, and the array
-    // there is an `A` (the caller).
-    unsafe {
-        ptr_as_ref(ptr_cast::<A, u64, _>(ptr_offset(
-            words,
-            Const::<i64>::new((PAYLOAD / 8) as i64),
-        )))
-    }
+    let payload = field_addr(array, Payload::<A>(PhantomData));
+    // SAFETY: the payload is the array the `FfiArray` holds, an `A` (the caller), live
+    // and unwritten while the reference is used (the caller).
+    unsafe { ptr_as_ref(payload) }
 }
 
 /// Staged reads of a batch's columns, a slice of [`FfiArray`].

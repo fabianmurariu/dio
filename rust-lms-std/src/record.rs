@@ -117,6 +117,21 @@ impl RecordLayout {
         self.count
     }
 
+    /// The address of record `index` in a packed array based at `base`:
+    /// `base + index * stride`. Address arithmetic only (wrapping, like `ptr_offset`), so
+    /// safe; a record at `base` aligned for this layout gives one aligned too.
+    pub fn record_ptr<B>(&self, ctx: &Ctx, base: B, index: Var<u64>) -> Var<SMutPtr<Record>>
+    where
+        B: Staged<Out = SMutPtr<Record>> + 'static,
+    {
+        let stride = self.stride() as i64;
+        let byte_off = ctx.bind(mul(int_cast::<i64, u64, _>(index), stride));
+        ctx.bind(ptr_cast_mut::<Record, u8, _>(ptr_offset_mut(
+            ptr_cast_mut::<u8, Record, _>(base),
+            byte_off,
+        )))
+    }
+
     /// A [`DynamicRecord`] for record `index` in a packed array based at `base`
     /// (`base + index * stride`). Use in an emit loop that walks records by index.
     ///
@@ -129,12 +144,7 @@ impl RecordLayout {
     where
         B: Staged<Out = SMutPtr<Record>> + 'static,
     {
-        let stride = self.stride() as i64;
-        let byte_off = ctx.bind(mul(int_cast::<i64, u64, _>(index), stride));
-        let ptr = ctx.bind(ptr_cast_mut::<Record, u8, _>(ptr_offset_mut(
-            ptr_cast_mut::<u8, Record, _>(base),
-            byte_off,
-        )));
+        let ptr = self.record_ptr(ctx, base, index);
         // SAFETY: required by this method's contract.
         unsafe { self.wrap(ptr) }
     }
@@ -240,6 +250,20 @@ impl<T> FieldId<T> {
     /// This field's position in the layout (0-based, reservation order).
     pub fn index(&self) -> usize {
         self.index
+    }
+}
+
+impl<T: StagedType> FieldId<T> {
+    /// This field of the host record at `record`: the host's typed projection, as
+    /// [`DynamicRecord`] is the kernel's.
+    ///
+    /// # Safety
+    ///
+    /// `record` points to a record of this field's layout, aligned for the layout. The
+    /// result is then in the record and aligned for `T`'s runtime type.
+    pub unsafe fn host_ptr(self, record: *mut Record) -> *mut T::RuntimeValue {
+        // SAFETY: forwarded from this function's contract.
+        unsafe { record.byte_add(self.offset).cast() }
     }
 }
 
