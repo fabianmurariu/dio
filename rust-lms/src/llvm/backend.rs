@@ -875,7 +875,15 @@ impl<'c> Backend for MlirBackend<'c> {
         )
     }
     fn ptr_offset_const(&mut self, ptr: ValueId, bytes: i64) -> ValueId {
-        self.offset_ptr_const(ptr, bytes as i32)
+        // A GEP's constant index is an `i32`: a wider offset goes through the dynamic
+        // form rather than being truncated to a different address.
+        match i32::try_from(bytes) {
+            Ok(bytes) => self.offset_ptr_const(ptr, bytes),
+            Err(_) => {
+                let offset = self.iconst(ScalarType::I64, bytes);
+                self.ptr_offset_bytes(ptr, offset)
+            }
+        }
     }
     fn addr_to_ptr(&mut self, addr: ValueId) -> ValueId {
         // `inttoptr` — no melior builder, so build the op directly.
