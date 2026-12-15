@@ -63,6 +63,7 @@ pub mod ffi;
 pub mod func;
 pub(crate) mod func_def;
 pub(crate) mod func_impl;
+pub mod index;
 pub mod iter;
 pub mod label;
 /// LLVM/MLIR backend (docs/llvm.md, Phase 1+). Compiled only with `--features llvm`.
@@ -88,6 +89,7 @@ pub mod _internal {
 
 /// Commonly used types and traits
 pub mod prelude {
+    pub use crate::index::{Branded, Fixed, Idx, SliceIndexOps};
     pub use crate::{
         byte_view::{
             Bin, Binary, ByteBuffer, ByteKind, ByteView, MAX_INLINE_LEN, MakeByteView, RawByteView,

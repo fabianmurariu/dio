@@ -38,7 +38,6 @@
 use crate::{
     ctx::Ctx,
     ffi::{RawSlice, RawSliceMut},
-    num::{add, lt},
     refer::{SMutPtr, SPtr, SRef, SRefMut},
     staged::{CompilationContext, DynStaged, IntoStaged, Staged, Value, ValueId, Var, VarUse},
     staged_opt::StagedOpt,
@@ -1533,23 +1532,19 @@ where
     /// non-`Clone` — origin works.
     fn map_in_place<F, E>(self, ctx: &Ctx, f: F)
     where
-        Self: crate::staged::LifetimeErased<Out = <Self as Staged>::Out>,
-        VarUse<<Self as Staged>::Out>: crate::staged::LifetimeErased<Out = <Self as Staged>::Out>,
-        <VarUse<<Self as Staged>::Out> as crate::staged::LifetimeErased>::ErasedOut:
-            MutSliceType<Elem = ElemOf<Self>>,
+        Self: crate::staged::LifetimeErased,
+        <Self as crate::staged::LifetimeErased>::ErasedOut:
+            MutSliceType<Elem = ElemOf<Self>> + 'static,
         ElemOf<Self>: CopyType + 'static,
         F: Fn(Var<ElemOf<Self>>) -> E,
         E: Staged<Out = ElemOf<Self>> + 'static,
     {
-        let mut slice = ctx.bind_lt(self);
-        let n = ctx.bind_lt(slice.reborrow().len());
-        let i = ctx.var(0u64);
-        ctx.while_loop(lt(i, n), move |ctx| {
-            // SAFETY: the loop condition proves `i < len`.
-            let elem = ctx.bind_lt(unsafe { slice.reborrow().get_unchecked(i) });
-            // SAFETY: as above.
-            ctx.emit_lt(unsafe { slice.reborrow().set_unchecked(i, f(elem)) });
-            ctx.store(i, add(i, 1u64));
+        use crate::index::SliceIndexOps;
+        self.with_indices(ctx, |ctx, s| {
+            s.for_each_index(ctx, |ctx, i| {
+                let elem = ctx.bind(s.get(i));
+                ctx.emit(s.set(i, f(elem)));
+            });
         });
     }
 
@@ -1560,21 +1555,17 @@ where
     /// result is never used, and the frontend does not remove it.
     fn fill<V>(self, ctx: &Ctx, value: V)
     where
-        Self: crate::staged::LifetimeErased<Out = <Self as Staged>::Out>,
-        VarUse<<Self as Staged>::Out>: crate::staged::LifetimeErased<Out = <Self as Staged>::Out>,
-        <VarUse<<Self as Staged>::Out> as crate::staged::LifetimeErased>::ErasedOut:
-            MutSliceType<Elem = ElemOf<Self>>,
+        Self: crate::staged::LifetimeErased,
+        <Self as crate::staged::LifetimeErased>::ErasedOut:
+            MutSliceType<Elem = ElemOf<Self>> + 'static,
         ElemOf<Self>: CopyType + 'static,
-        V: IntoStaged<ElemOf<Self>> + Clone,
+        V: IntoStaged<ElemOf<Self>>,
         V::Staged: 'static,
     {
-        let mut slice = ctx.bind_lt(self);
-        let n = ctx.bind_lt(slice.reborrow().len());
-        let i = ctx.var(0u64);
-        ctx.while_loop(lt(i, n), move |ctx| {
-            // SAFETY: the loop condition proves `i < len`.
-            ctx.emit_lt(unsafe { slice.reborrow().set_unchecked(i, value.clone()) });
-            ctx.store(i, add(i, 1u64));
+        use crate::index::SliceIndexOps;
+        let value = value.into_staged();
+        self.with_indices(ctx, |ctx, s| {
+            s.for_each_index(ctx, |ctx, i| ctx.emit(s.set(i, value)));
         });
     }
 }

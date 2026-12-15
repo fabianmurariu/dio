@@ -1278,7 +1278,10 @@ macro_rules! impl_bit_ops_for {
 // Carriers: Var<T>, Const<T>, and the op structs themselves.
 impl_num_ops_for!([T: StagedType] Var<T>);
 impl_rem_op_for!([T: StagedType] Var<T>);
+impl_num_ops_for!([T: StagedType] crate::index::Fixed<T>);
+impl_rem_op_for!([T: StagedType] crate::index::Fixed<T>);
 impl_bit_ops_for!([T: StagedType] Var<T>);
+impl_bit_ops_for!([T: StagedType] crate::index::Fixed<T>);
 
 impl_num_ops_for!([T: crate::types::ConstantType] Const<T>);
 impl_rem_op_for!([T: crate::types::ConstantType] Const<T>);
