@@ -17,7 +17,7 @@
 //! field access, but this is transparent to the user.
 
 use proc_macro::TokenStream;
-use quote::{format_ident, quote};
+use quote::{ToTokens, format_ident, quote};
 use syn::{
     Data, DeriveInput, Fields, FnArg, ItemFn, Meta, ReturnType, Token, Type, parse_macro_input,
     parse_quote, punctuated::Punctuated,
@@ -950,6 +950,42 @@ fn rust_type_to_staged_type(ty: &Type) -> Result<proc_macro2::TokenStream, Strin
 /// // let sum_fn = compiler.extern_fn::<SumArrayExtern>();
 /// // let result = call_extern1(sum_fn, slice_arg);
 /// ```
+/// The first lifetime other than `'_` that a fn signature names: in its generics, its
+/// parameter types or its return type.
+fn named_lifetime(sig: &syn::Signature) -> Option<syn::Lifetime> {
+    fn scan(tokens: proc_macro2::TokenStream) -> Option<syn::Lifetime> {
+        let mut tokens = tokens.into_iter().peekable();
+        while let Some(token) = tokens.next() {
+            match token {
+                proc_macro2::TokenTree::Group(group) => {
+                    if let Some(lt) = scan(group.stream()) {
+                        return Some(lt);
+                    }
+                }
+                proc_macro2::TokenTree::Punct(p) if p.as_char() == '\'' => {
+                    if let Some(proc_macro2::TokenTree::Ident(ident)) = tokens.peek()
+                        && ident != "_"
+                    {
+                        return Some(syn::Lifetime {
+                            apostrophe: p.span(),
+                            ident: ident.clone(),
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+    if let Some(lt) = sig.generics.lifetimes().next() {
+        return Some(lt.lifetime.clone());
+    }
+    sig.inputs
+        .iter()
+        .find_map(|arg| scan(arg.to_token_stream()))
+        .or_else(|| scan(sig.output.to_token_stream()))
+}
+
 #[proc_macro_attribute]
 pub fn extern_fn(_attr: TokenStream, item: TokenStream) -> TokenStream {
     let input = parse_macro_input!(item as ItemFn);
@@ -967,6 +1003,19 @@ pub fn extern_fn(_attr: TokenStream, item: TokenStream) -> TokenStream {
         return syn::Error::new_spanned(
             &input.sig.abi,
             "#[extern_fn] can only be used on extern \"C\" functions",
+        )
+        .to_compile_error()
+        .into();
+    }
+
+    // A named lifetime (`&'static T`, `fn f<'a>`) would let a per-call staged borrow be
+    // typed as one that outlives the call: the fn could stash it. Only elided (`&T`,
+    // `'_`) lifetimes, which the call bounds, are accepted.
+    if let Some(lt) = named_lifetime(&input.sig) {
+        return syn::Error::new_spanned(
+            lt,
+            "#[extern_fn] signatures may not name lifetimes: a staged argument lives only \
+             for the call, so write `&T` (or `'_`)",
         )
         .to_compile_error()
         .into();

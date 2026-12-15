@@ -647,6 +647,23 @@ pub unsafe trait ExternFn {
 /// Unsafe `extern "C"` functions intentionally do not implement this trait and
 /// must be staged through a `call_externN_unchecked` constructor.
 ///
+/// A staged reference argument lives only for the call, so `#[extern_fn]` refuses a
+/// signature that names a lifetime: `&'static i64` would let the fn keep it.
+///
+/// ```compile_fail
+/// use rust_lms::prelude::*;
+///
+/// #[extern_fn]
+/// pub extern "C" fn stash(x: &'static i64) -> i64 { *x }
+/// ```
+///
+/// ```
+/// use rust_lms::prelude::*;
+///
+/// #[extern_fn]
+/// pub extern "C" fn read(x: &i64) -> i64 { *x }
+/// ```
+///
 /// # Safety
 ///
 /// `FN_PTR` must point to a safe `extern "C"` function with the exact `Args` and
