@@ -360,7 +360,11 @@ fn a_close_drops_once_and_ends_the_iteration() {
         let f = compiled.as_fn();
 
         let g = Graph::new(vec![(10..10 + 2 * CHUNK as u64 + 3).collect()]);
-        assert_eq!(f.call(&g, 0), 10, "only the first item, then the close ends it");
+        assert_eq!(
+            f.call(&g, 0),
+            10,
+            "only the first item, then the close ends it"
+        );
         assert_eq!(g.live.get(), 0, "dropped exactly once");
         assert_eq!(g.polls_after_end.get(), 0);
     });

@@ -4,8 +4,8 @@ use crate::{
     ffi::ExternFn,
     func,
     func::{
-        CodeMap, Compiled, Executable, ExternFnDef, FrozenExecutable, FunDef, FunRef0, FunRef1, FunRef2,
-        FunRef3, FunRef4, FunRef5, FunRef6, FunRef7, FunRef8, TypeInfo,
+        CodeMap, Compiled, Executable, ExternFnDef, FrozenExecutable, FunDef, FunRef0, FunRef1,
+        FunRef2, FunRef3, FunRef4, FunRef5, FunRef6, FunRef7, FunRef8, TypeInfo,
     },
     prelude::{CompilationContext, ScalarType, Staged, StagedType, ValueId, Var},
     staged::LoadKind,

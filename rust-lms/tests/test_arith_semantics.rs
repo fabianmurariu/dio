@@ -62,7 +62,10 @@ fn assert_aborts(test_name: &str, case: impl FnOnce()) {
         .stderr(std::process::Stdio::null())
         .status()
         .unwrap();
-    assert!(!status.success(), "{test_name}: the kernel returned instead of trapping");
+    assert!(
+        !status.success(),
+        "{test_name}: the kernel returned instead of trapping"
+    );
     // A panic (say, a failed compile) exits with a code; a trap or `abort` is a signal.
     #[cfg(unix)]
     {

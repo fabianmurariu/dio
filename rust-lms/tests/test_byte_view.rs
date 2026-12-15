@@ -325,7 +325,9 @@ fn words(bytes: &[u8]) -> Vec<u64> {
 
 /// A fold that depends on the order of its words and on every bit of each.
 fn mix(acc: u64, word: u64) -> u64 {
-    (acc ^ word).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(17)
+    (acc ^ word)
+        .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        .rotate_left(17)
 }
 
 /// `words` yields the words of a value, wherever its bytes are stored, in order.
