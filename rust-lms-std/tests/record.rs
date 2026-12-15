@@ -98,6 +98,22 @@ fn cross_layout_token_panics() {
     });
 }
 
+/// A field reserved after a stack record was made is past the record's slot: using it
+/// on that record panics while staging, instead of writing past the slot.
+#[test]
+#[should_panic(expected = "reserved after this record was made")]
+fn a_field_reserved_after_the_record_panics() {
+    let mut layout = RecordLayout::new();
+    let _first = layout.field::<u64>();
+    let mut compiler = Compiler::new();
+    let _ = compiler.fun0("late_field", move |ctx| {
+        let rec = layout.stack_record(ctx); // a one-word slot
+        let late = layout.field::<u128>(); // past the slot
+        rec.set(ctx, late, ctx.bind(Const::<u128>::new(7)));
+        Const::<u64>::new(0)
+    });
+}
+
 /// A stack record starts zeroed and keeps its fields across loops: for each `b` in
 /// `0..n`, an inner loop over `0..b` gathers a count and a sum into it, which the
 /// outer loop folds into a total and resets, as a group-by gathers a binding's states.

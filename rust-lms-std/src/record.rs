@@ -17,7 +17,7 @@
 
 use std::{
     marker::PhantomData,
-    sync::atomic::{AtomicU32, Ordering},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use rust_lms::prelude::*;
@@ -47,7 +47,7 @@ fn align_up(offset: usize, align: usize) -> usize {
 
 /// Brands each [`RecordLayout`] with a unique id, so a [`FieldId`] can only be used
 /// on a record built from the layout that issued it.
-static LAYOUT_SEQ: AtomicU32 = AtomicU32::new(1);
+static LAYOUT_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// A record layout being built up field by field. Tracks the running size and the
 /// max field alignment, so [`stride`](Self::stride) pads to pack records in an
@@ -57,7 +57,7 @@ static LAYOUT_SEQ: AtomicU32 = AtomicU32::new(1);
 /// counters), so it rides freely into codegen closures.
 #[derive(Clone, Copy, Debug)]
 pub struct RecordLayout {
-    id: u32,
+    id: u64,
     size: usize,
     align: usize,
     count: usize,
@@ -149,6 +149,7 @@ impl RecordLayout {
     pub unsafe fn wrap(&self, ptr: Var<SMutPtr<Record>>) -> DynamicRecord {
         DynamicRecord {
             layout_id: self.id,
+            size: self.size,
             ptr,
         }
     }
@@ -180,6 +181,7 @@ impl RecordLayout {
         }
         DynamicRecord {
             layout_id: self.id,
+            size: self.size,
             ptr,
         }
     }
@@ -194,6 +196,7 @@ impl RecordLayout {
     pub unsafe fn wrap_ref(&self, ptr: Var<SPtr<Record>>) -> RecordRef {
         RecordRef {
             layout_id: self.id,
+            size: self.size,
             ptr,
         }
     }
@@ -214,7 +217,7 @@ impl Default for RecordLayout {
 /// field's token among them): a layout can be shared by threads that each fill a
 /// record of it.
 pub struct FieldId<T> {
-    layout: u32,
+    layout: u64,
     index: usize,
     offset: usize,
     _t: PhantomData<fn() -> T>,
@@ -246,14 +249,17 @@ impl<T> FieldId<T> {
 /// nor address a field the record doesn't have. `Copy` — a brand + a pointer `Var`.
 #[derive(Clone, Copy)]
 pub struct DynamicRecord {
-    layout_id: u32,
+    layout_id: u64,
+    /// The layout's size when this record was made: a field reserved afterwards is
+    /// beyond the record's storage (see `check`).
+    size: usize,
     ptr: Var<SMutPtr<Record>>,
 }
 
 impl DynamicRecord {
     /// Load field `field` (its type is inferred from the token).
     pub fn get<T: StagedType + CopyType + 'static>(&self, ctx: &Ctx, field: FieldId<T>) -> Var<T> {
-        self.check(field.layout, field.index);
+        check_field(self.layout_id, self.size, &field);
         // SAFETY: `DynamicRecord`'s construction contract keeps the record
         // live, while the branded field token proves the offset and type.
         ctx.bind(unsafe { load_mut(self.field_ptr::<T>(field.offset)) })
@@ -261,7 +267,7 @@ impl DynamicRecord {
 
     /// Store `v` into field `field`.
     pub fn set<T: StagedType + CopyType + 'static>(&self, ctx: &Ctx, field: FieldId<T>, v: Var<T>) {
-        self.check(field.layout, field.index);
+        check_field(self.layout_id, self.size, &field);
         // SAFETY: `DynamicRecord`'s construction contract keeps the record
         // writable, while the branded field token proves the offset and type.
         ctx.emit(unsafe { store(self.field_ptr::<T>(field.offset), v) });
@@ -280,32 +286,39 @@ impl DynamicRecord {
             )
         })
     }
+}
 
-    #[track_caller]
-    fn check(&self, field_layout: u32, field_index: usize) {
-        assert_eq!(
-            field_layout, self.layout_id,
-            "FieldId (field #{field_index}) is from a different RecordLayout than this record",
-        );
-    }
+/// The field is one of this record's: from its layout, and reserved before the record
+/// was made, so it lies inside the record's storage. Both are stage-0 facts, checked
+/// while staging at no run-time cost.
+#[track_caller]
+fn check_field<T: StagedType>(layout_id: u64, size: usize, field: &FieldId<T>) {
+    assert_eq!(
+        field.layout, layout_id,
+        "FieldId (field #{}) is from a different RecordLayout than this record",
+        field.index
+    );
+    assert!(
+        field.offset + T::size_of() <= size,
+        "FieldId (field #{}) was reserved after this record was made: it is past its end",
+        field.index
+    );
 }
 
 /// A read-only [`DynamicRecord`]: the same typed, layout-bound field reads over a
 /// `*const Record`, and no writes.
 #[derive(Clone, Copy)]
 pub struct RecordRef {
-    layout_id: u32,
+    layout_id: u64,
+    /// As [`DynamicRecord`]'s.
+    size: usize,
     ptr: Var<SPtr<Record>>,
 }
 
 impl RecordRef {
     /// Load field `field` (its type is inferred from the token).
     pub fn get<T: StagedType + CopyType + 'static>(&self, ctx: &Ctx, field: FieldId<T>) -> Var<T> {
-        assert_eq!(
-            field.layout, self.layout_id,
-            "FieldId (field #{}) is from a different RecordLayout than this record",
-            field.index
-        );
+        check_field(self.layout_id, self.size, &field);
         // SAFETY: `RecordRef`'s construction contract keeps the record live, while the
         // branded field token proves the offset (within the record) and the type.
         let at = unsafe {
