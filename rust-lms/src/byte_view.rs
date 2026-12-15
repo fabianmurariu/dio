@@ -676,7 +676,9 @@ impl Var<Str> {
 /// For a [`Str`] longer than [`MAX_INLINE_LEN`]; see [`Var::len`].
 #[extern_fn]
 #[unsafe(no_mangle)]
-pub extern "C" fn utf8_len(bytes: FatSlice<u8>) -> u64 {
+// Not `pub`: a safe host call with a stale `FatSlice` would read freed bytes. Staged
+// code reaches it through `Utf8LenExtern`.
+extern "C" fn utf8_len(bytes: FatSlice<u8>) -> u64 {
     // SAFETY: `bytes` is a valid `(ptr, len)` produced by staged code for the call.
     let bytes = unsafe { bytes.as_slice() };
     bytes.iter().filter(|&&b| (b as i8) >= -0x40).count() as u64
@@ -701,10 +703,7 @@ mod tests {
     #[test]
     fn utf8_len_counts_characters() {
         for s in ["", "abc", "café", "日本語のテキスト", "a😀b"] {
-            let bytes = FatSlice {
-                ptr: s.as_ptr(),
-                len: s.len(),
-            };
+            let bytes = FatSlice::from_slice(s.as_bytes());
             assert_eq!(utf8_len(bytes), s.chars().count() as u64, "{s}");
         }
     }

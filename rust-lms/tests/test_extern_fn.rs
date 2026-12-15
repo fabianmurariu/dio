@@ -85,7 +85,7 @@ pub extern "C" fn ext_sum_slice(data: FatSlice<i64>) -> i64 {
 #[extern_fn]
 #[unsafe(no_mangle)]
 pub extern "C" fn ext_slice_len(data: FatSlice<i64>) -> i64 {
-    data.len as i64
+    data.len() as i64
 }
 
 #[extern_fn]
@@ -340,7 +340,10 @@ fn test_extern_call_preserves_fat_slice_return() {
     for_each_backend(|mut compiler| {
         let identity = compiler.extern_fn::<ExtIdentitySliceExtern>();
         let test_fn = compiler.fun1("identity_len", |ctx, data: Var<RawSlice<i64>>| {
-            let returned: Var<RawSlice<i64>> = ctx.bind(call_extern1(identity, data));
+            // A returned `FatSlice` is a borrow staged code cannot track, so the
+            // extern is not `SafeExternFn`: `data` is live for this call.
+            let returned: Var<RawSlice<i64>> =
+                ctx.bind(unsafe { call_extern1_unchecked(identity, data) });
             returned.len()
         });
 

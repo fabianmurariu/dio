@@ -1053,9 +1053,16 @@ pub fn extern_fn(_attr: TokenStream, item: TokenStream) -> TokenStream {
         quote! { (#(#param_staged_types,)*) }
     };
 
+    // A returned `FatSlice`/`FatSliceMut` is a borrow too: staged code could hold it
+    // past a later call that frees its buffer and hand it to a safe slice parameter.
+    let returns_fat_slice = |ty: &Type| {
+        matches!(ty, Type::Path(p) if p.path.segments.last().is_some_and(|s| {
+            s.ident == "FatSlice" || s.ident == "FatSliceMut"
+        }))
+    };
     let has_reference_return = matches!(
         &input.sig.output,
-        ReturnType::Type(_, ty) if matches!(&**ty, Type::Reference(_))
+        ReturnType::Type(_, ty) if matches!(&**ty, Type::Reference(_)) || returns_fat_slice(ty)
     );
     let has_slice_reference_param = input.sig.inputs.iter().any(|arg| {
         matches!(

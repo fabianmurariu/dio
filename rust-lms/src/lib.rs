@@ -91,7 +91,7 @@ pub mod prelude {
     pub use crate::{
         byte_view::{
             Bin, Binary, ByteBuffer, ByteKind, ByteView, MAX_INLINE_LEN, MakeByteView, RawByteView,
-            Str, Utf8, Utf8LenExtern, make_view, relocate_view, utf8_len, view_len,
+            Str, Utf8, Utf8LenExtern, make_view, relocate_view, view_len,
         },
         control::{IfThen, IfThenElse, Not, While, if_then, if_then_else, not, while_loop},
         ffi::{

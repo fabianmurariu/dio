@@ -48,13 +48,34 @@ use rust_lms_derive::StagedType;
 ///     data.as_slice().iter().sum()
 /// }
 /// ```
+///
+/// Its fields are private, so safe code cannot forge one from an arbitrary address:
+///
+/// ```compile_fail
+/// use rust_lms::ffi::FatSlice;
+/// let _forged = FatSlice::<u8> { ptr: 8 as *const u8, len: 1 << 30 };
+/// ```
+///
+/// An extern that *returns* one hands staged code a borrow it cannot track, so it is not
+/// a [`SafeExternFn`] and needs `call_externN_unchecked`:
+///
+/// ```compile_fail
+/// use rust_lms::prelude::*;
+///
+/// #[extern_fn]
+/// pub extern "C" fn first_half(data: FatSlice<i64>) -> FatSlice<i64> { data }
+///
+/// fn stage(ctx: &Ctx, f: ExternRef<FirstHalfExtern>, d: Var<RawSlice<i64>>) {
+///     let _ = ctx.bind(call_extern1(f, d));
+/// }
+/// ```
 #[repr(C)]
 #[derive(Debug)]
 pub struct FatSlice<T> {
-    /// Pointer to the first element
-    pub ptr: *const T,
-    /// Number of elements
-    pub len: usize,
+    // Private: a `FatSlice` is only ever made from a real `&[T]`, so the pair names
+    // `len` initialized `T`s (see `as_slice`).
+    ptr: *const T,
+    len: usize,
 }
 
 impl<T> Clone for FatSlice<T> {
@@ -66,14 +87,6 @@ impl<T> Clone for FatSlice<T> {
 impl<T> Copy for FatSlice<T> {}
 
 impl<T> FatSlice<T> {
-    /// Create a new FatSlice from a pointer and length.
-    ///
-    /// # Safety
-    /// The pointer must be valid for `len` elements of type `T`.
-    pub const unsafe fn from_raw_parts(ptr: *const T, len: usize) -> Self {
-        FatSlice { ptr, len }
-    }
-
     /// Create a FatSlice from a Rust slice.
     pub fn from_slice(slice: &[T]) -> Self {
         FatSlice {
@@ -89,6 +102,16 @@ impl<T> FatSlice<T> {
     /// in a way that violates Rust's aliasing rules.
     pub unsafe fn as_slice(&self) -> &[T] {
         unsafe { slice::from_raw_parts(self.ptr, self.len) }
+    }
+
+    /// The number of elements.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// The address of the first element.
+    pub fn as_ptr(&self) -> *const T {
+        self.ptr
     }
 
     /// Returns true if the slice is empty.
@@ -114,21 +137,12 @@ impl<T> From<&[T]> for FatSlice<T> {
 #[repr(C)]
 #[derive(Debug)]
 pub struct FatSliceMut<T> {
-    /// Pointer to the first element
-    pub ptr: *mut T,
-    /// Number of elements
-    pub len: usize,
+    // Private, as in `FatSlice`: only ever made from a real `&mut [T]`.
+    ptr: *mut T,
+    len: usize,
 }
 
 impl<T> FatSliceMut<T> {
-    /// Create a new FatSliceMut from a pointer and length.
-    ///
-    /// # Safety
-    /// The pointer must be valid for `len` elements of type `T`.
-    pub const unsafe fn from_raw_parts(ptr: *mut T, len: usize) -> Self {
-        FatSliceMut { ptr, len }
-    }
-
     /// Create a FatSliceMut from a Rust mutable slice.
     pub fn from_slice(slice: &mut [T]) -> Self {
         FatSliceMut {
@@ -152,6 +166,11 @@ impl<T> FatSliceMut<T> {
     /// Same requirements as `as_slice_mut`.
     pub unsafe fn as_slice(&self) -> &[T] {
         unsafe { slice::from_raw_parts(self.ptr, self.len) }
+    }
+
+    /// The number of elements.
+    pub fn len(&self) -> usize {
+        self.len
     }
 
     /// Returns true if the slice is empty.
@@ -1320,8 +1339,8 @@ mod tests {
         let data = [1i64, 2, 3, 4, 5];
         let fat = FatSlice::from_slice(&data);
 
-        assert_eq!(fat.len, 5);
-        assert_eq!(fat.ptr, data.as_ptr());
+        assert_eq!(fat.len(), 5);
+        assert_eq!(fat.as_ptr(), data.as_ptr());
         assert!(!fat.is_empty());
 
         unsafe {
@@ -1334,7 +1353,7 @@ mod tests {
         let data: [i64; 0] = [];
         let fat = FatSlice::from_slice(&data);
 
-        assert_eq!(fat.len, 0);
+        assert_eq!(fat.len(), 0);
         assert!(fat.is_empty());
     }
 

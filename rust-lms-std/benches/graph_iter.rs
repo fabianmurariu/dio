@@ -256,14 +256,16 @@ struct SliceFfi {
 
 impl Nbrs for SliceFfi {
     fn nbrs(&self, ctx: &Ctx, n: Var<u64>) -> impl StagedIterator<Item = u64> + '_ {
-        let s = ctx.bind(call_extern2(self.nbrs, self.g, n));
+        // SAFETY: the returned slice points into the graph, which outlives the call.
+        let s = ctx.bind(unsafe { call_extern2_unchecked(self.nbrs, self.g, n) });
         // SAFETY: `j < s.len()`, and the slice points into the live graph.
         range(0u64, s.len()).map(move |_, j| unsafe { s.get_unchecked(j) })
     }
 
     fn window_nbrs(&self, ctx: &Ctx, n: Var<u64>) -> impl StagedIterator<Item = u64> + '_ {
-        let s = ctx.bind(call_extern2(self.nbrs, self.g, n));
-        let t = ctx.bind(call_extern2(self.ts, self.g, n));
+        // SAFETY: both slices point into the graph, which outlives the call.
+        let s = ctx.bind(unsafe { call_extern2_unchecked(self.nbrs, self.g, n) });
+        let t = ctx.bind(unsafe { call_extern2_unchecked(self.ts, self.g, n) });
         // SAFETY: both slices have the node's degree as length, into the live graph.
         range(0u64, s.len())
             .filter(move |_, j| lt(unsafe { t.get_unchecked(j) }, WINDOW))
