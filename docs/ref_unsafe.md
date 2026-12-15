@@ -327,7 +327,12 @@ Exit: `rg 'unsafe impl.*Staged for'` returns only the primitives (target ≤ 15)
    `Heap::push`; `values.len == keys.len` is checked; rows are borrowed. Then the fn is
    safe. `kmerge`'s `heads[j]` becomes a fixed-size staged array with a stage-0-checked
    constant index.
-7. Rewrite tests and benches: euler, p99, test_slices, slice_characterization,
+7. **Batch-scoped row brand** (needed by sql-gen, §8). `SchemaBatch` checks at entry that
+   every column's length equals `num_rows`. `batch.rows(ctx, |ctx, row: Idx<'batch>| …)`
+   then yields one index that is valid for **all** columns of that batch, so a row loop
+   reads N columns with no checks. Indices that come from data (join locators, positions
+   stored in a hash table) use `check(i) -> StagedOpt<Idx<'s>>`: one compare.
+8. Rewrite tests and benches: euler, p99, test_slices, slice_characterization,
    test_structs (CSR rows via `get_range`), test_kmerge, graph_iter, group_count,
    svec/table tests, and the arrow tests.
 
@@ -354,6 +359,33 @@ pattern in tests or benches.
 6. Opaque iterators: `OwnedIter<'a, K>`, safe `iter`, sealed kinds; `SlotInit<'a, T>` and
    `ChunkStart<'a, R>` make `emplace_iter`/`start_borrowed` safe and
    `ReusedOpaqueIterKind` a safe trait.
+7. **Argument structs whose shape depends on the plan** (needed by sql-gen, §8). A kernel
+   whose set of host states depends on the query plan takes **one** borrowed
+   `#[derive(StagedType)]` argument struct:
+   ```rust
+   struct QueryArgs<'a> {
+       inputs: &'a mut Inputs,
+       group:  Option<&'a mut GroupState>,
+       join:   Option<&'a mut JoinState>,
+       out:    &'a mut OutCols,
+   }
+   ```
+   The derive accepts `&'a mut Opaque` and `Option<&'a mut _>` fields (`OptMutRefType`
+   exists), and `field_mut` projects such a field to an `SRefMut<Opaque<_>>` / an optional
+   one. Which fields are `Some` is known at stage 0, so the `Option` is matched once at
+   entry.
+8. **Lent references** (needed by sql-gen, §8). Some extern results are valid only until
+   the next `&mut` call on their owner: a scan's current batch until the next
+   `scan_next`, and an upserted record until the next upsert if the record storage moves.
+   There are two tools, and both are in scope:
+   - **Stable host storage.** Owners whose rows other code points into keep them in
+     storage that never moves for the duration of a call (append-only chunks, as in the
+     H11 fix). The extern can then return an ordinary `SRef`/`SRefMut`/`RecordRef` that is
+     valid for the whole call. Use this for group records.
+   - **A branded lend scope.** `ctx.lend(call, |ctx, b: Lent<'b, T>| …)` hands out a
+     reference whose brand `'b` (invariant, fresh per closure, like `Label<'_>`) keeps it
+     from being stored in an outer `Var` or used after the closure. Use this for streamed
+     batches, so that streaming does not keep every batch alive.
 
 Exit: no `unsafe fn new` in rust-lms-std or arrow-lms; no lifetime-free `Copy` descriptor
 with a by-value `RuntimeParam`.
@@ -365,6 +397,13 @@ with a by-value `RuntimeParam`.
    exported).
 2. `&[T]`/`&mut [T]` params via `FatSlice` in the thunk; such fns are `SafeExternFn`.
 3. Replace `static mut` counters in test_extern_fn with atomics.
+4. **Externs that return slices** (needed by sql-gen, §8). An `#[extern_fn]` may return
+   `&'call [T]` (as `SRef<Slice<T>>`) and `Option<&'call T>` (as `OptRefType`; null is
+   `None`). Then a "base pointer + count from two calls" pair (sql-gen's join locators,
+   group records) becomes one slice or one record array, and a null-sentinel pointer
+   becomes an `Option`.
+5. Out-parameters (`out: *mut u128` + `store`/`load_mut` of a stack slot) become plain
+   return values.
 
 Exit: `call_externN_unchecked` is used only with `unsafe fn` targets.
 
@@ -419,3 +458,60 @@ M0 ──► M1 ──► M2 ──► M3
   their final shape.
 - M3 and M4 can run in parallel after M2. M4 relies on M1's typed projections.
 - M6 last.
+
+## 8. sql-gen implications
+
+sql-gen is out of the workspace for now, but it will come back, so every milestone must
+leave it **implementable**, and ideally implementable without `unsafe`. Audit as of
+2026-12-15:
+
+- sql-gen has about 60 `unsafe` sites.
+- It does not build on master (8 errors from earlier API drift: `HostVec::as_raw_control_ptr`
+  was removed, plus a record `ptr_cast` type mismatch). That breakage is not caused by this
+  plan.
+
+**Nothing in this plan makes sql-gen impossible to implement.** Every escape hatch
+remains as an `unsafe` primitive: `ptr_as_ref`, `call_externN_unchecked`,
+`slice_from_raw_parts`, `assume_shared`, `Value::from_raw`. A revived sql-gen can always
+fall back to them in the same places it uses them today.
+
+What already fits:
+
+- The query kernel is `fun1("query", Var<SRefMut<Opaque<Inputs>>>)`, which is the R5 shape.
+- sql-gen has no `impl Staged` and never touches `CompilationContext`, so M2 does not affect
+  it.
+- It never drives the pull protocol (`open`/`next`/`close`) by hand, so the H5 sealing does
+  not affect it.
+- Record layouts are fully built before any record is wrapped, and every record field is
+  `i64`/`f64`/`u64`, so H9/H10 (frozen layouts, `ZeroValid`) do not affect it.
+- Byte literals owned by the executable (M4) and plain `fn` `#[extern_fn]` targets (M5)
+  only remove code.
+
+What it needs, and where the plan now provides it:
+
+| sql-gen pattern today | `unsafe` it forces | plan item |
+|---|---|---|
+| `GroupState`/`JoinState`/output columns baked as `*mut` (`group_ref`/`group_mut`, `SVec::from_raw_unchecked`); how many exist depends on the plan | `call_externN_unchecked` on every state call, `from_raw_unchecked` | M4.7 one borrowed argument struct with `Option<&'a mut _>` fields |
+| `scan_next` returns `*const FfiBatch`, valid until the next `scan_next`; null = end | `batch_ref` (`ptr_as_ref` + `SchemaBatch::new`) | M4.8 `Lent<'b, FfiBatch>` scope; M5.4 `Option<&T>` return; M4.5 entry tag check |
+| `group_upsert*` return `*mut u8` records, valid until the next upsert (the records buffer grows) | `layout.wrap(rec_ptr)` | M4.8 stable record storage; extern returns a `RecordRef` |
+| row loop: `array.value_unchecked(i)` + `validity().is_valid(i)` per column at the same `i` | 4 per column read | M3.7 batch-scoped `Idx<'batch>` |
+| join locators: count extern + base extern + `ptr_offset(base, i)` + `load_field_unchecked` | 5 | M5.4 extern returns `&[Locator]`; `staged_iter` + typed field `get` |
+| `group_records_base` + `group_len` (pointer and length from separate calls) | `layout.record(ctx, base, g)` | M5.4 extern returns a record array (ptr, len, layout) |
+| `group_strings` returns a bare `*const ByteBuffer` (breaks G2) | `ByteView::from_parts` | M4.4 buffer table as a slice; checked `long_data` |
+| `group_intern(…, out: *mut u128)` + stack slot `store`/`load_mut` | 3 | M5.5 return value |
+| `#[unsafe(no_mangle)] pub extern "C"` on 15 externs | 15 | M5.1 |
+
+One invariant must **stay** an `unsafe` claim: `runtime.rs` calls
+`std::str::from_utf8_unchecked` on `ByteView<Utf8>` bytes. That is sound only because
+`ByteView::<Utf8>::from_parts` (and anything else that mints a `Utf8` view) is `unsafe`,
+or validates. M4 must keep the UTF-8 claim on the type and must not make `from_parts`
+safe for `Utf8`.
+
+Expected sql-gen `unsafe` after M5: about 5:
+
+- the host-side `&[u64]` ↔ `&[u8]` casts in `group.rs` (or zero with `bytemuck`);
+- the UTF-8 assumption;
+- the `unsafe fn` string extern(s) whose targets really are unsafe.
+
+The sql-gen port is not a milestone of this plan. Each milestone's PR description should
+say which rows of the table above it unblocks.
