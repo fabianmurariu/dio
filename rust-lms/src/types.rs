@@ -604,7 +604,8 @@ pub trait DirectValue: ConstantType + CopyType + direct_value_sealed::Sealed {}
 /// # Safety
 ///
 /// `Arg<'call>` must have the same calling-convention representation as
-/// [`StagedType::RuntimeValue`]. Every safe `Arg<'call>` value must satisfy the
+/// [`StagedType::RuntimeValue`] and the same layout in memory (a slice of
+/// them is read as a slice of runtime values). Every safe `Arg<'call>` value must satisfy the
 /// validity and aliasing requirements that generated code assumes for this
 /// staged type for the duration of the call.
 pub unsafe trait RuntimeParam: StagedType {
@@ -617,7 +618,8 @@ pub unsafe trait RuntimeParam: StagedType {
 /// # Safety
 ///
 /// `Output<'call>` must have the same calling-convention representation as
-/// [`StagedType::RuntimeValue`]. Generated code must only produce values valid
+/// [`StagedType::RuntimeValue`] and the same layout in memory (a slice of
+/// them is read as a slice of runtime values). Generated code must only produce values valid
 /// for `Output<'call>`; any borrow in the output must remain valid for the
 /// invocation lifetime selected by the safe entry point.
 pub unsafe trait RuntimeResult: StagedType {

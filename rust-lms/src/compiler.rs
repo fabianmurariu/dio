@@ -620,14 +620,14 @@ impl Compiler {
     #[cfg(feature = "llvm")]
     fn compile_llvm<S: Staged>(self, expr: S) -> Result<Compiled<S::Out>, CompileError> {
         let return_info = TypeInfo::from_staged_type::<S::Out>();
-        let (executable, main_ptr) = crate::llvm::assemble(
+        let (executable, main_ptr, kept) = crate::llvm::assemble(
             self.functions,
             &self.extern_functions,
             &return_info,
             move |ctx| Value::into_raw(expr.codegen(ctx)),
         )?;
         Ok(Compiled::new(
-            Arc::new(FrozenExecutable::new(Executable::Mlir(executable))),
+            Arc::new(FrozenExecutable::new(Executable::Mlir(executable)).keeping(kept)),
             // SAFETY: MLIR emitted `__main__` with this exact storage-pointer ABI.
             unsafe { std::mem::transmute::<*const u8, unsafe extern "C" fn(*mut u8)>(main_ptr) },
             Vec::new(),
@@ -639,6 +639,7 @@ impl Compiler {
     }
 
     fn compile_cranelift<S: Staged>(self, expr: S) -> Result<Compiled<S::Out>, CompileError> {
+        let mut kept = Vec::new();
         let mut sizes = Vec::new();
         let debug_ir_source = self.debug_ir_source();
         // Only the environment variable prints; the builder flag just keeps the text.
@@ -829,6 +830,7 @@ impl Compiler {
                             load_kind: LoadKind::Plain,
                             declared: Vec::new(),
                             scope_depth: 0,
+                            kept: Vec::new(),
                             hoist_depth: None,
                         };
                         func::emit_function_body(
@@ -839,6 +841,7 @@ impl Compiler {
                             func_def.body,
                             &func_def.return_info,
                         );
+                        kept.append(&mut ctx.kept);
                     }
 
                     // The driver's own return: no instruction id.
@@ -921,6 +924,7 @@ impl Compiler {
                         load_kind: LoadKind::Plain,
                         declared: Vec::new(),
                         scope_depth: 0,
+                        kept: Vec::new(),
                         hoist_depth: None,
                     };
                     func::emit_function_body(
@@ -931,6 +935,7 @@ impl Compiler {
                         |ctx| Value::into_raw(expr.codegen(ctx)),
                         &return_info,
                     );
+                    kept.append(&mut ctx.kept);
                 }
 
                 // The driver's own return: no instruction id.
@@ -1001,7 +1006,7 @@ impl Compiler {
         );
 
         Ok(Compiled::new(
-            Arc::new(executable),
+            Arc::new(executable.keeping(kept)),
             // SAFETY: Cranelift emitted `__main__` with this exact storage-pointer ABI.
             unsafe { std::mem::transmute::<*const u8, unsafe extern "C" fn(*mut u8)>(main_ptr) },
             sizes,

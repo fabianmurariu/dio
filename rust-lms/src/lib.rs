@@ -92,8 +92,9 @@ pub mod prelude {
     pub use crate::index::{Branded, Fixed, Idx, Indices, SliceIndexOps, with_len};
     pub use crate::{
         byte_view::{
-            Bin, Binary, ByteBuffer, ByteKind, ByteView, MAX_INLINE_LEN, MakeByteView, RawByteView,
-            Str, Utf8, Utf8LenExtern, make_view, relocate_view, view_len,
+            Bin, Binary, ByteBuffer, ByteKind, ByteLiteral, ByteView, MAX_INLINE_LEN, MakeByteView,
+            RawByteView, Str, Utf8, Utf8LenExtern, byte_literal, make_view, relocate_view,
+            str_literal, view_len,
         },
         control::{
             Assert, IfThen, IfThenElse, Not, While, assert, if_then, if_then_else, not, while_loop,
@@ -136,10 +137,7 @@ pub mod prelude {
             match_opt_mut_ref, match_opt_ref, opt_mut_ref_none, opt_mut_ref_some, opt_ref_none,
             opt_ref_some, unwrap_or,
         },
-        pool::{
-            ByteLiterals, BytesPool, BytesPoolNewBlockExtern, PoolReader, PoolRef, StagedPool,
-            StagedPoolReader, bytes_pool_new_block,
-        },
+        pool::{BytesPool, BytesPoolNewBlockExtern, StagedPool, bytes_pool_new_block},
         refer::{
             ArrayIndex, ConstPtr, IntoMutRef, LoadMutPtr, LoadMutRef, LoadPtr, LoadRef, PtrCast,
             PtrEq, PtrIsNull, PtrOffset, PtrOffsetMut, ReadUnaligned, SMutPtr, SPtr, SRef, SRefMut,

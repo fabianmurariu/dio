@@ -143,6 +143,9 @@ pub(crate) struct FrozenExecutable {
     /// Its functions' debug info, as a debugger knows it; see [`Compiled::source_dir`].
     #[cfg(not(feature = "llvm"))]
     registered: Vec<crate::cranelift::jit_debug::Registration>,
+    /// Host data the code refers to by address. A field, so it is dropped after `drop`
+    /// has freed the code.
+    kept: Vec<crate::staged::Kept>,
 }
 
 impl FrozenExecutable {
@@ -156,7 +159,17 @@ impl FrozenExecutable {
             executable: Some(executable),
             #[cfg(not(feature = "llvm"))]
             registered,
+            kept: Vec::new(),
         }
+    }
+
+    /// The executable, owning `kept` (see [`CompilationContext`]'s `kept`) for as long as
+    /// its code lives.
+    ///
+    /// [`CompilationContext`]: crate::staged::CompilationContext
+    pub(crate) fn keeping(mut self, kept: Vec<crate::staged::Kept>) -> Self {
+        self.kept = kept;
+        self
     }
 }
 

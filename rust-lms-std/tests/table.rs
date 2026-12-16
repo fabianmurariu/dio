@@ -282,37 +282,30 @@ fn string_keys_live_in_a_pool() {
     let rows: Vec<&str> = (0..400).map(|i| words[(i * 13) % 40].as_str()).collect();
     let mut source = BytesPool::new();
     let views: Vec<u128> = rows.iter().map(|r| source.append(r.as_bytes())).collect();
-    let source_table = source.buffers().as_ptr();
-
     let mut layout = EntryLayout::new();
     let text = layout.field::<u128>();
     let count = layout.field::<u64>();
     for_each_backend(|mut compiler| {
         let insert = compiler.extern_fn::<ChainedTableInsertExtern>();
         let new_block = compiler.extern_fn::<BytesPoolNewBlockExtern>();
-        let kernel = compiler.fun4(
+        let kernel = compiler.fun5(
             "words",
             move |ctx,
                   rows: Var<SRef<Slice<u128>>>,
+                  source: Var<SRef<Slice<ByteBuffer>>>,
                   mut out: Var<SRefMut<Slice<u128>>>,
                   table: Var<SRefMut<Opaque<ChainedTable>>>,
-                  pool: Var<SRef<PoolRef>>| {
+                  pool: Var<SRefMut<Opaque<BytesPool>>>| {
                 let table = StagedTable::new(ctx, &layout, table, insert);
-                // SAFETY: the test's table and pool, each used by this call only.
-                let pool = unsafe { StagedPool::new(ctx, pool, new_block) };
-                let source_table = ctx.bind(const_ptr::<ByteBuffer>(source_table));
+                let pool = StagedPool::new(ctx, pool, new_block);
                 rows.staged_iter().for_each(ctx, |ctx, view| {
-                    // SAFETY: a view of `source`, alive for the call.
-                    let s = ctx.bind(unsafe { ByteView::<Utf8>::from_parts(view, source_table) });
+                    let s = ctx.bind(ByteView::<Binary>::from_parts(view, source));
                     // The length and first four bytes: long keys collide on purpose.
                     let hash = hash_word(ctx, SEED, int_cast::<u64, u128, _>(view));
                     let e = table.find_or_insert(
                         ctx,
                         hash,
-                        // SAFETY: an entry's view was copied into `pool`.
-                        |ctx, e| {
-                            unsafe { pool.value::<Utf8>(ctx, e.get(ctx, text)) }.bytes_eq(ctx, s)
-                        },
+                        |ctx, e| pool.value(ctx, e.get(ctx, text)).bytes_eq(ctx, s),
                         |ctx, e| {
                             e.set(ctx, text, pool.copy_in(ctx, s));
                             e.set(ctx, count, ctx.var(0u64));
@@ -334,11 +327,9 @@ fn string_keys_live_in_a_pool() {
         let mut table = ChainedTable::new(&layout);
         let mut pool = BytesPool::with_block_size(128);
         let mut out = vec![0u128; 2 * rows.len()];
-        let pool_ref = pool.pool_ref();
         let len = compiled
             .as_fn()
-            .call(&views, &mut out, &mut table, &pool_ref);
-        pool.settle();
+            .call(&views, source.buffers(), &mut out, &mut table, &mut pool);
 
         let mut counts: HashMap<&str, u64> = HashMap::new();
         for r in &rows {
@@ -346,10 +337,9 @@ fn string_keys_live_in_a_pool() {
         }
         assert_eq!(len as usize, counts.len());
         for pair in out[..2 * counts.len()].chunks(2) {
-            // SAFETY: a view of `pool`, settled and not appended to while read.
-            let key = unsafe { pool.value(pair[0]).bytes().to_vec() };
-            let key = String::from_utf8(key).unwrap();
-            assert_eq!(pair[1] as u64, counts[key.as_str()], "{key}");
+            let key = pool.value::<Utf8>(pair[0]).expect("a string of the pool");
+            let key = key.as_str();
+            assert_eq!(pair[1] as u64, counts[key], "{key}");
         }
     });
 }
@@ -429,9 +419,12 @@ fn a_table_of_another_layout_stops_the_kernel() {
         let mut compiler = Compiler::new();
         let insert = compiler.extern_fn::<ChainedTableInsertExtern>();
         let layout = Counts::new().layout;
-        let f = compiler.fun1("len", move |ctx, table: Var<SRefMut<Opaque<ChainedTable>>>| {
-            StagedTable::new(ctx, &layout, table, insert).len(ctx)
-        });
+        let f = compiler.fun1(
+            "len",
+            move |ctx, table: Var<SRefMut<Opaque<ChainedTable>>>| {
+                StagedTable::new(ctx, &layout, table, insert).len(ctx)
+            },
+        );
         let compiled = compiler.compile(f).expect("compile");
         let mut table = ChainedTable::new(table_layout);
         compiled.as_fn().call(&mut table)
@@ -444,7 +437,11 @@ fn a_table_of_another_layout_stops_the_kernel() {
     }
     // The right layout passes the same check in every other test here.
     let status = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "a_table_of_another_layout_stops_the_kernel", "--nocapture"])
+        .args([
+            "--exact",
+            "a_table_of_another_layout_stops_the_kernel",
+            "--nocapture",
+        ])
         .env("WRONG_LAYOUT", "1")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())

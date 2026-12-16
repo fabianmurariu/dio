@@ -52,7 +52,7 @@ use std::collections::HashMap;
 use crate::{
     compiler::CompileError,
     func::{ExternFnDef, FunDef, TypeInfo},
-    staged::{CompilationContext, LoadKind, RawValue, ValueId},
+    staged::{CompilationContext, Kept, LoadKind, RawValue, ValueId},
     types::ScalarType,
 };
 
@@ -159,7 +159,7 @@ pub(crate) fn assemble(
     externs: &[ExternFnDef],
     main_return_info: &TypeInfo,
     main_body: impl FnOnce(&mut CompilationContext) -> RawValue,
-) -> Result<(MlirExecutable, *const u8), CompileError> {
+) -> Result<(MlirExecutable, *const u8, Vec<Kept>), CompileError> {
     let context = make_context();
 
     // Id-aligned metadata so a body's `declare_func(id)`/`declare_extern_func(id)` resolves to
@@ -174,6 +174,7 @@ pub(crate) fn assemble(
         .collect();
 
     let mut ops = Vec::new();
+    let mut kept = Vec::new();
     for def in functions.into_iter().flatten() {
         let (op, _) = build_function(
             &context,
@@ -184,6 +185,7 @@ pub(crate) fn assemble(
             &def.return_info,
             &internal_meta,
             &extern_meta,
+            &mut kept,
         );
         ops.push(op);
     }
@@ -198,6 +200,7 @@ pub(crate) fn assemble(
         main_return_info,
         &internal_meta,
         &extern_meta,
+        &mut kept,
     );
     ops.push(main_op);
 
@@ -207,7 +210,11 @@ pub(crate) fn assemble(
         .map(|e| (e.name.as_str(), e.fn_ptr))
         .collect();
     let (engine, pointer) = jit_lookup(&context, module, "__main__", &symbols);
-    Ok((MlirExecutable { _engine: engine }, pointer as *const u8))
+    Ok((
+        MlirExecutable { _engine: engine },
+        pointer as *const u8,
+        kept,
+    ))
 }
 
 /// Build one function body (`name`) into a `func.func` op under the storage-pointer ABI:
@@ -224,6 +231,7 @@ fn build_function<'c>(
     return_info: &TypeInfo,
     internal_meta: &[Option<(String, usize)>],
     extern_meta: &[(String, usize)],
+    kept: &mut Vec<Kept>,
 ) -> (Operation<'c>, Vec<backend::FuncDecl>) {
     let num_params = param_infos.len();
     let mut mlir = MlirBackend::new(context, vec![ScalarType::Ptr; num_params + 1]);
@@ -258,6 +266,7 @@ fn build_function<'c>(
             load_kind: LoadKind::Plain,
             declared: Vec::new(),
             scope_depth: 0,
+            kept: Vec::new(),
             hoist_depth: None,
         };
         crate::func::emit_function_body(
@@ -268,6 +277,7 @@ fn build_function<'c>(
             body,
             return_info,
         );
+        kept.append(&mut ctx.kept);
     }
     mlir.ret(None);
     mlir.into_function_op(name, &[])

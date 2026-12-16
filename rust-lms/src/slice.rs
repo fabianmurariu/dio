@@ -310,20 +310,26 @@ unsafe impl<T: StagedType> StagedType for SRef<Slice<T>> {
 
 unsafe impl<T: StagedType> CopyType for SRef<Slice<T>> {}
 
+// SAFETY: an element's `Arg<'call>` has its runtime value's layout (`RuntimeParam`), so
+// a slice of them is the `(ptr, len)` the kernel reads; each element is valid for the
+// call, as its own `Arg` is.
 unsafe impl<T> RuntimeParam for SRef<Slice<T>>
 where
-    T: StagedType,
-    T::RuntimeValue: 'static,
+    T: RuntimeParam,
+    for<'c> T::Arg<'c>: 'c,
 {
-    type Arg<'call> = &'call [T::RuntimeValue];
+    type Arg<'call> = &'call [T::Arg<'call>];
 }
 
+// SAFETY: an element's `Output<'call>` has its runtime value's layout (`RuntimeResult`), so
+// a slice of them is the `(ptr, len)` the kernel reads; each element is valid for the
+// call, as its own `Output` is.
 unsafe impl<T> RuntimeResult for SRef<Slice<T>>
 where
-    T: StagedType,
-    T::RuntimeValue: 'static,
+    T: RuntimeResult,
+    for<'c> T::Output<'c>: 'c,
 {
-    type Output<'call> = &'call [T::RuntimeValue];
+    type Output<'call> = &'call [T::Output<'call>];
 }
 
 // =============================================================================
@@ -350,20 +356,26 @@ unsafe impl<T: StagedType> StagedType for SRefMut<Slice<T>> {
     }
 }
 
+// SAFETY: an element's `Arg<'call>` has its runtime value's layout (`RuntimeParam`), so
+// a slice of them is the `(ptr, len)` the kernel reads; each element is valid for the
+// call, as its own `Arg` is.
 unsafe impl<T> RuntimeParam for SRefMut<Slice<T>>
 where
-    T: StagedType,
-    T::RuntimeValue: 'static,
+    T: RuntimeParam,
+    for<'c> T::Arg<'c>: 'c,
 {
-    type Arg<'call> = &'call mut [T::RuntimeValue];
+    type Arg<'call> = &'call mut [T::Arg<'call>];
 }
 
+// SAFETY: an element's `Output<'call>` has its runtime value's layout (`RuntimeResult`), so
+// a slice of them is the `(ptr, len)` the kernel reads; each element is valid for the
+// call, as its own `Output` is.
 unsafe impl<T> RuntimeResult for SRefMut<Slice<T>>
 where
-    T: StagedType,
-    T::RuntimeValue: 'static,
+    T: RuntimeResult,
+    for<'c> T::Output<'c>: 'c,
 {
-    type Output<'call> = &'call mut [T::RuntimeValue];
+    type Output<'call> = &'call mut [T::Output<'call>];
 }
 
 // =============================================================================

@@ -107,14 +107,13 @@ fn read_rows(
         },
     );
     let valid = compiler.compile(valid).expect("compile");
+    let (value, valid) = (compiled.as_fn(), valid.as_fn());
     (0..rows)
         .map(|i| {
             let args = (descriptors.arrays(), a as u64, i as u64);
-            valid.as_fn().call(args.0, args.1, args.2).then(|| {
-                let view = compiled.as_fn().call(args.0, args.1, args.2);
-                // SAFETY: the arrays and the descriptors are alive.
-                unsafe { view.bytes().to_vec() }
-            })
+            valid
+                .call(args.0, args.1, args.2)
+                .then(|| value.call(args.0, args.1, args.2).bytes().to_vec())
         })
         .collect()
 }
@@ -243,11 +242,11 @@ fn binary_rows_are_the_arrays_values() {
             },
         );
         let compiled = compiler.compile(value).expect("compile");
+        let value = compiled.as_fn();
         for (i, want) in values.iter().enumerate() {
             if let Some(want) = want {
-                let view = compiled.as_fn().call(descriptors.arrays(), i as u64);
-                // SAFETY: the array and the descriptors are alive.
-                assert_eq!(unsafe { view.bytes() }, want.as_slice(), "row {i}");
+                let view = value.call(descriptors.arrays(), i as u64);
+                assert_eq!(view.bytes(), want.as_slice(), "row {i}");
             }
         }
     }

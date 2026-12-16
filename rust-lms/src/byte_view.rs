@@ -27,6 +27,7 @@ use std::marker::PhantomData;
 use rust_lms_derive::{StagedType, extern_fn};
 
 use crate::{
+    control::assert as check,
     ctx::Ctx,
     ffi::{ExternRef, FatSlice, RawSlice, call_extern1, slice_from_raw_parts, stack_array},
     iter::{StagedIterator, range},
@@ -35,8 +36,10 @@ use crate::{
         swap_bytes,
     },
     refer::{
-        SPtr, const_ptr, ptr_as_const, ptr_cast, ptr_offset, ptr_offset_mut, read_unaligned, store,
+        SPtr, SRef, const_ptr, ptr_as_const, ptr_cast, ptr_offset, ptr_offset_mut, read_unaligned,
+        store,
     },
+    slice::{Slice, SliceOps},
     staged::{CompilationContext, Const, IntoStaged, RawValue, Staged, Value, Var},
     r#struct::{Field, load_field_unchecked},
     types::{
@@ -52,8 +55,21 @@ pub const MAX_INLINE_LEN: usize = 12;
 // =============================================================================
 
 /// One entry of a buffer table: a block of bytes that long views point into.
+///
+/// Not `Clone`: an entry is made by the owner of its bytes (a [`BytesPool`], an Arrow
+/// array's descriptors) and stays inside it, so the host sees entries only through a
+/// borrowed table, `&[ByteBuffer]`, whose every entry is alive for the borrow. That is
+/// what makes a table a safe kernel argument (`SRef<Slice<ByteBuffer>>`), and
+/// [`ByteView::from_parts`] safe over it.
+///
+/// [`BytesPool`]: crate::pool::BytesPool
+///
+/// A table reaches a kernel as `&[ByteBuffer]` (`#[staged(param)]`): a kernel reads its
+/// entries, and cannot write one (its fields are private to this module, and it is not
+/// `CopyType`) or return one.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, StagedType)]
+#[derive(Debug, PartialEq, Eq, StagedType)]
+#[staged(param)]
 pub struct ByteBuffer {
     #[staged(SPtr<u8>)]
     ptr: *const u8,
@@ -61,9 +77,17 @@ pub struct ByteBuffer {
     len: u64,
 }
 
+// SAFETY: a shared view of bytes that are not changed while it lives (`new`).
+unsafe impl Send for ByteBuffer {}
+unsafe impl Sync for ByteBuffer {}
+
 impl ByteBuffer {
-    /// The entry for `bytes`; whoever builds the table keeps them alive and in place.
-    pub fn new(bytes: &[u8]) -> Self {
+    /// The entry for `bytes`.
+    ///
+    /// # Safety
+    ///
+    /// The bytes stay alive, in place and unchanged for as long as the entry does.
+    pub unsafe fn new(bytes: &[u8]) -> Self {
         Self {
             ptr: bytes.as_ptr(),
             len: bytes.len() as u64,
@@ -71,16 +95,33 @@ impl ByteBuffer {
     }
 
     /// The bytes it describes.
-    ///
-    /// # Safety
-    ///
-    /// The bytes it was built from are alive and unchanged.
-    pub unsafe fn as_slice<'a>(&self) -> &'a [u8] {
+    pub fn as_slice(&self) -> &[u8] {
         if self.len == 0 {
             return &[];
         }
-        // SAFETY: forwarded from this function's contract.
+        // SAFETY: alive and unchanged while `self` is (`new`'s contract).
         unsafe { std::slice::from_raw_parts(self.ptr, self.len as usize) }
+    }
+
+    /// The entry for the `len` bytes at `ptr`.
+    ///
+    /// # Safety
+    ///
+    /// As [`new`](Self::new): the bytes stay alive and in place for as long as the entry
+    /// does, and are written only while its owner is borrowed mutably.
+    pub(crate) unsafe fn from_raw_parts(ptr: *const u8, len: usize) -> Self {
+        Self {
+            ptr,
+            len: len as u64,
+        }
+    }
+
+    /// A second entry for the same bytes, for the owner that keeps both.
+    pub(crate) fn duplicate(&self) -> Self {
+        Self {
+            ptr: self.ptr,
+            len: self.len,
+        }
     }
 }
 
@@ -122,76 +163,123 @@ pub fn view_len(view: u128) -> usize {
     view as u32 as usize
 }
 
-/// The runtime value of a [`ByteView<K>`]: an Arrow view and the table it indexes.
-///
-/// Kernels read a long value's bytes through its table without a check, and a
-/// `RawByteView` reaches them safely (a [`Const`], a kernel argument). So only an inline
-/// value, which never reads its table, is built safely; a long one comes from
-/// [`new`](Self::new), whose caller vouches for the table.
+/// The layout of a [`RawByteView`], lifetime-free: what a kernel reads by field.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, StagedType)]
-pub struct RawByteView {
+#[derive(Clone, Copy, StagedType)]
+pub(crate) struct ViewRepr {
     #[staged(u128)]
     view: u128,
+    /// The table: `nbuf` entries.
     #[staged(SPtr<ByteBuffer>)]
     buffers: *const ByteBuffer,
+    #[staged(u64)]
+    nbuf: u64,
+}
+
+/// The runtime value of a [`ByteView<K>`]: an Arrow view of kind `K` and the table it
+/// indexes, borrowed for `'a`. A kernel argument or result is a `RawByteView<'call, K>`,
+/// so a value a kernel returns cannot outlive the arguments it was read from.
+///
+/// Built safely, a long view names bytes inside its table, and its bytes are of its kind
+/// (UTF-8 for [`Utf8`]): [`inline`](Self::inline) and [`in_table`](Self::in_table)
+/// check both. Kernels check the first again before they read ([`ByteView`]'s
+/// `long_data`).
+#[repr(transparent)]
+pub struct RawByteView<'a, K: ByteKind = Binary> {
+    repr: ViewRepr,
+    _table: PhantomData<(&'a [ByteBuffer], fn() -> K)>,
+}
+
+impl<K: ByteKind> Clone for RawByteView<'_, K> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<K: ByteKind> Copy for RawByteView<'_, K> {}
+
+impl<K: ByteKind> std::fmt::Debug for RawByteView<'_, K> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RawByteView")
+            .field("view", &self.repr.view)
+            .finish()
+    }
 }
 
 /// The empty string: an inline view of no bytes, with no table.
-impl Default for RawByteView {
+impl<K: ByteKind> Default for RawByteView<'static, K> {
     fn default() -> Self {
-        Self {
-            view: 0,
-            buffers: std::ptr::null(),
-        }
+        Self::from_repr(0, std::ptr::null(), 0)
     }
 }
 
-impl RawByteView {
-    /// A view and the table it indexes (null for an inline view).
-    ///
-    /// # Safety
-    ///
-    /// For a long view, `buffers[buf_idx]` and the bytes the view names inside it stay
-    /// alive and unchanged while this value, or any copy of it (a kernel it is baked
-    /// into or passed to), is read; an inline view's data past its length is zero.
-    pub unsafe fn new(view: u128, buffers: *const ByteBuffer) -> Self {
-        Self { view, buffers }
+impl<'a, K: ByteKind> RawByteView<'a, K> {
+    fn from_repr(view: u128, buffers: *const ByteBuffer, nbuf: u64) -> Self {
+        Self {
+            repr: ViewRepr {
+                view,
+                buffers,
+                nbuf,
+            },
+            _table: PhantomData,
+        }
     }
 
-    /// An inline value, with no table. `None` when `bytes` is too long to be one.
-    pub fn inline(bytes: &[u8]) -> Option<Self> {
-        (bytes.len() <= MAX_INLINE_LEN).then(|| Self {
-            view: make_view(bytes, 0, 0),
-            buffers: std::ptr::null(),
-        })
+    /// An inline value, with no table. `None` when `bytes` is too long to be one, or not
+    /// of kind `K`.
+    pub fn inline(bytes: &[u8]) -> Option<RawByteView<'static, K>> {
+        (bytes.len() <= MAX_INLINE_LEN && K::holds(bytes))
+            .then(|| RawByteView::from_repr(make_view(bytes, 0, 0), std::ptr::null(), 0))
+    }
+
+    /// `view` read against `table`. `None` when it is not a value of kind `K` there: a long
+    /// view naming bytes outside the table (a `buf_idx` past it, or an `offset + len` past
+    /// its entry), an inline view whose padding is not zero, or bytes not of kind `K`.
+    pub fn in_table(view: u128, table: &'a [ByteBuffer]) -> Option<Self> {
+        let len = view_len(view);
+        let value = Self::from_repr(view, table.as_ptr(), table.len() as u64);
+        if len > MAX_INLINE_LEN {
+            let buffer = table.get((view >> 64) as u32 as usize)?;
+            let offset = (view >> 96) as u32 as usize;
+            if offset + len > buffer.as_slice().len() {
+                return None;
+            }
+        } else if len < MAX_INLINE_LEN && view >> (32 + 8 * len) != 0 {
+            return None;
+        }
+        K::holds(value.bytes()).then_some(value)
     }
 
     /// The Arrow view.
     pub fn view(&self) -> u128 {
-        self.view
+        self.repr.view
     }
 
-    /// The bytes it stands for.
-    ///
-    /// # Safety
-    ///
-    /// For a long view, the table it was built with is still alive (see [`new`](Self::new)).
-    pub unsafe fn bytes(&self) -> &[u8] {
-        let len = view_len(self.view);
+    /// The bytes it stands for: in the view itself when inline, so borrowed from `self`.
+    pub fn bytes(&self) -> &[u8] {
+        let len = view_len(self.repr.view);
         if len <= MAX_INLINE_LEN {
-            // SAFETY: `view` is 16 bytes of `self`; the data starts at byte 4, and
-            // `len <= 12` of them are the value.
-            let data = unsafe { (&raw const self.view as *const u8).add(4) };
+            // SAFETY: `view` is 16 bytes of `self`, little-endian; the data starts at byte
+            // 4, and `len <= 12` of them are the value.
+            let data = unsafe { (&raw const self.repr.view as *const u8).add(4) };
             return unsafe { std::slice::from_raw_parts(data, len) };
         }
-        let buf_idx = (self.view >> 64) as u32 as usize;
-        let offset = (self.view >> 96) as u32 as usize;
-        // SAFETY: forwarded from this function's contract.
-        unsafe {
-            let buffer = &*self.buffers.add(buf_idx);
-            &buffer.as_slice()[offset..offset + len]
-        }
+        let buf_idx = (self.repr.view >> 64) as u32 as usize;
+        let offset = (self.repr.view >> 96) as u32 as usize;
+        // SAFETY: the table has `nbuf` entries alive for `'a`, and a long view names
+        // bytes inside entry `buf_idx` (every constructor).
+        let table =
+            unsafe { std::slice::from_raw_parts(self.repr.buffers, self.repr.nbuf as usize) };
+        &table[buf_idx].as_slice()[offset..offset + len]
+    }
+}
+
+impl RawByteView<'_, Utf8> {
+    /// The string it stands for.
+    pub fn as_str(&self) -> &str {
+        // SAFETY: a `Utf8` value's bytes are UTF-8: every safe constructor checks, and
+        // every unsafe one requires it.
+        unsafe { std::str::from_utf8_unchecked(self.bytes()) }
     }
 }
 
@@ -200,7 +288,10 @@ impl RawByteView {
 // =============================================================================
 
 mod sealed {
-    pub trait Sealed {}
+    pub trait Sealed {
+        /// Whether `bytes` are a value of this kind.
+        fn holds(bytes: &[u8]) -> bool;
+    }
 }
 
 /// What a view's bytes are, as Arrow's `ByteViewType`. `Copy`, like every kind marker,
@@ -215,8 +306,16 @@ pub enum Utf8 {}
 #[derive(Clone, Copy, Debug)]
 pub enum Binary {}
 
-impl sealed::Sealed for Utf8 {}
-impl sealed::Sealed for Binary {}
+impl sealed::Sealed for Utf8 {
+    fn holds(bytes: &[u8]) -> bool {
+        std::str::from_utf8(bytes).is_ok()
+    }
+}
+impl sealed::Sealed for Binary {
+    fn holds(_: &[u8]) -> bool {
+        true
+    }
+}
 impl ByteKind for Utf8 {}
 impl ByteKind for Binary {}
 
@@ -236,20 +335,21 @@ pub type Str = ByteView<Utf8>;
 /// A staged `&[u8]`.
 pub type Bin = ByteView<Binary>;
 
-// SAFETY: every layout question is answered by `RawByteView`, its runtime value.
+// SAFETY: every layout question is answered by `ViewRepr`, the layout of `RawByteView`,
+// its runtime value (`repr(transparent)` over it).
 unsafe impl<K: ByteKind> StagedType for ByteView<K> {
-    type RuntimeValue = RawByteView;
+    type RuntimeValue = RawByteView<'static, K>;
 
     fn scalar_type() -> ScalarType {
-        RawByteView::scalar_type()
+        ViewRepr::scalar_type()
     }
 
     fn size_of() -> usize {
-        RawByteView::size_of()
+        ViewRepr::size_of()
     }
 
     fn align_of() -> usize {
-        RawByteView::align_of()
+        ViewRepr::align_of()
     }
 
     fn is_copy_struct() -> bool {
@@ -257,93 +357,224 @@ unsafe impl<K: ByteKind> StagedType for ByteView<K> {
     }
 
     fn leaves() -> Option<Leaves> {
-        RawByteView::leaves()
+        ViewRepr::leaves()
     }
 }
 
 unsafe impl<K: ByteKind> CopyType for ByteView<K> {}
 
+// SAFETY: a `RawByteView<'call, K>` is the runtime value with its table borrowed for the
+// call; its every constructor keeps a long view inside the table, and its bytes of kind `K`.
 unsafe impl<K: ByteKind> RuntimeParam for ByteView<K> {
-    type Arg<'call> = RawByteView;
+    type Arg<'call> = RawByteView<'call, K>;
 }
 
+// SAFETY: a kernel's result is built from its arguments (borrowed for the call) or its
+// constants (alive while the executable is), so it lives for the call.
 unsafe impl<K: ByteKind> RuntimeResult for ByteView<K> {
-    type Output<'call> = RawByteView;
+    type Output<'call> = RawByteView<'call, K>;
 }
 
-// SAFETY: the view and the table's address, as `RawByteView` lays them out. A long
-// value's table outlives the kernel: `RawByteView::new`'s contract.
+// SAFETY: the view and the table's address and length, as `RawByteView` lays them out. A
+// constant's table lives as long as the program: `'static`.
 impl<K: ByteKind> crate::types::constant_sealed::Sealed for ByteView<K> {}
 impl<K: ByteKind> ConstantType for ByteView<K> {
-    fn codegen_constant(value: &RawByteView, ctx: &mut CompilationContext<'_>) -> RawValue {
-        let view = u128::codegen_constant(&value.view, ctx);
-        let buffers = const_ptr::<ByteBuffer>(value.buffers).codegen(ctx);
-        view_value(ctx, view, Value::into_raw(buffers))
+    fn codegen_constant(
+        value: &RawByteView<'static, K>,
+        ctx: &mut CompilationContext<'_>,
+    ) -> RawValue {
+        let view = u128::codegen_constant(&value.repr.view, ctx);
+        let buffers = const_ptr::<ByteBuffer>(value.repr.buffers).codegen(ctx);
+        let nbuf = u64::codegen_constant(&value.repr.nbuf, ctx);
+        view_value(ctx, view, Value::into_raw(buffers), nbuf)
     }
 }
 
-/// A `ByteView` from its two fields' values.
-fn view_value(ctx: &mut CompilationContext, view: RawValue, buffers: RawValue) -> RawValue {
-    ctx.struct_value::<RawByteView>(&[
+/// A `ByteView` from its three fields' values.
+fn view_value(
+    ctx: &mut CompilationContext,
+    view: RawValue,
+    buffers: RawValue,
+    nbuf: RawValue,
+) -> RawValue {
+    ctx.struct_value::<ViewRepr>(&[
         (
             Shape::of::<u128>(),
-            RawByteViewType::__field_view::OFFSET,
+            ViewReprType::__field_view::OFFSET,
             view,
         ),
         (
             Shape::of::<SPtr<ByteBuffer>>(),
-            RawByteViewType::__field_buffers::OFFSET,
+            ViewReprType::__field_buffers::OFFSET,
             buffers,
         ),
+        (Shape::of::<u64>(), ViewReprType::__field_nbuf::OFFSET, nbuf),
     ])
 }
 
 /// A [`ByteView`] from a view and the table it indexes. See [`ByteView::from_parts`].
 #[derive(Clone, Copy)]
-pub struct MakeByteView<V, B, K> {
+pub struct MakeByteView<V, B, N, K> {
     view: V,
     buffers: B,
+    nbuf: N,
     _k: PhantomData<fn() -> K>,
 }
 
-impl<V, B, K> Staged for MakeByteView<V, B, K>
+impl<V, B, N, K> Staged for MakeByteView<V, B, N, K>
 where
     V: Staged<Out = u128>,
     B: Staged<Out = SPtr<ByteBuffer>>,
+    N: Staged<Out = u64>,
     K: ByteKind,
 {
     type Out = ByteView<K>;
 
     fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
-        let view = self.view.codegen(ctx);
-        let buffers = self.buffers.codegen(ctx);
-        Value::from_raw(view_value(
-            ctx,
-            Value::into_raw(view),
-            Value::into_raw(buffers),
-        ))
+        let view = Value::into_raw(self.view.codegen(ctx));
+        let buffers = Value::into_raw(self.buffers.codegen(ctx));
+        let nbuf = Value::into_raw(self.nbuf.codegen(ctx));
+        Value::from_raw(view_value(ctx, view, buffers, nbuf))
+    }
+}
+
+/// `view` against `table`, unchecked here: [`ByteView::from_parts`] for each kind.
+fn parts<V, K>(
+    view: V,
+    table: Var<SRef<Slice<ByteBuffer>>>,
+) -> MakeByteView<V::Staged, impl Staged<Out = SPtr<ByteBuffer>>, impl Staged<Out = u64>, K>
+where
+    V: IntoStaged<u128>,
+{
+    MakeByteView {
+        view: view.into_staged(),
+        buffers: table.into_ptr(),
+        nbuf: table.len(),
+        _k: PhantomData,
+    }
+}
+
+impl ByteView<Binary> {
+    /// The value of `view` against `table`, the table its `buf_idx` indexes: an Arrow
+    /// array's buffers, or a pool's. Safe: a table is borrowed from the owner of its
+    /// bytes (see [`ByteBuffer`]), and a long view is checked against it before its
+    /// bytes are read (a view outside its table stops the program).
+    pub fn from_parts<V>(
+        view: V,
+        table: Var<SRef<Slice<ByteBuffer>>>,
+    ) -> MakeByteView<V::Staged, impl Staged<Out = SPtr<ByteBuffer>>, impl Staged<Out = u64>, Binary>
+    where
+        V: IntoStaged<u128>,
+    {
+        parts(view, table)
+    }
+}
+
+impl ByteView<Utf8> {
+    /// [`ByteView::<Binary>::from_parts`], as a string.
+    ///
+    /// # Safety
+    ///
+    /// At execution, the value's bytes are UTF-8: a [`Str`] promises it to whoever reads
+    /// it as `&str` ([`RawByteView::as_str`]). Its memory is checked as a [`Bin`]'s.
+    pub unsafe fn from_parts<V>(
+        view: V,
+        table: Var<SRef<Slice<ByteBuffer>>>,
+    ) -> MakeByteView<V::Staged, impl Staged<Out = SPtr<ByteBuffer>>, impl Staged<Out = u64>, Utf8>
+    where
+        V: IntoStaged<u128>,
+    {
+        parts(view, table)
     }
 }
 
 impl<K: ByteKind> ByteView<K> {
-    /// The value of `view` against `buffers`, the table its `buf_idx` indexes: an
-    /// Arrow array's row and its array's data buffers, or a pool's view and its table.
+    /// [`from_parts`](ByteView::<Binary>::from_parts) over a table by address and
+    /// length, as a raw descriptor (an Arrow array's) holds it.
     ///
     /// # Safety
     ///
-    /// At execution, a long `view` names bytes inside `buffers[buf_idx]`, which the host
-    /// keeps alive and unchanged while the kernel runs, and for `Utf8` they are valid
-    /// UTF-8; an inline view's data past its length is zero, as Arrow requires.
-    pub unsafe fn from_parts<V, B>(view: V, buffers: B) -> MakeByteView<V::Staged, B::Staged, K>
+    /// At execution, the `nbuf` entries at `buffers` are alive for the kernel call, and
+    /// for `Utf8` the value's bytes are UTF-8.
+    pub unsafe fn from_raw_parts<V, B, N>(
+        view: V,
+        buffers: B,
+        nbuf: N,
+    ) -> MakeByteView<V::Staged, B::Staged, N::Staged, K>
     where
         V: IntoStaged<u128>,
         B: IntoStaged<SPtr<ByteBuffer>>,
+        N: IntoStaged<u64>,
     {
         MakeByteView {
             view: view.into_staged(),
             buffers: buffers.into_staged(),
+            nbuf: nbuf.into_staged(),
             _k: PhantomData,
         }
+    }
+}
+
+impl Var<Bin> {
+    /// The same value as a string.
+    ///
+    /// # Safety
+    ///
+    /// At execution, its bytes are UTF-8 (see [`ByteView::<Utf8>::from_parts`]).
+    pub unsafe fn assume_utf8(
+        self,
+    ) -> MakeByteView<
+        impl Staged<Out = u128>,
+        impl Staged<Out = SPtr<ByteBuffer>>,
+        impl Staged<Out = u64>,
+        Utf8,
+    > {
+        // SAFETY: the table is the value's own, alive for the call; UTF-8 is the caller's.
+        unsafe { ByteView::from_raw_parts(self.view(), self.buffers(), self.buffer_count()) }
+    }
+}
+
+/// A byte string baked into a kernel: [`byte_literal`] or [`str_literal`].
+pub struct ByteLiteral<K> {
+    bytes: Vec<u8>,
+    _k: PhantomData<fn() -> K>,
+}
+
+/// `bytes` as a constant. A short value is its view; a long one is copied into the
+/// executable, with a one-entry table of its own, and freed with its code.
+pub fn byte_literal(bytes: &[u8]) -> ByteLiteral<Binary> {
+    ByteLiteral {
+        bytes: bytes.to_vec(),
+        _k: PhantomData,
+    }
+}
+
+/// `text` as a constant: [`byte_literal`], as a string.
+pub fn str_literal(text: &str) -> ByteLiteral<Utf8> {
+    ByteLiteral {
+        bytes: text.as_bytes().to_vec(),
+        _k: PhantomData,
+    }
+}
+
+impl<K: ByteKind> Staged for ByteLiteral<K> {
+    type Out = ByteView<K>;
+
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
+        if let Some(inline) = RawByteView::<K>::inline(&self.bytes) {
+            return Const::<ByteView<K>>::new(inline).codegen(ctx);
+        }
+        let view = make_view(&self.bytes, 0, 0);
+        // SAFETY: the bytes are kept with the table below, by the executable, unchanged
+        // until after its code is freed. A `Vec`'s buffer does not move with the `Vec`.
+        // They are of kind `K`: `str_literal` took them from a `&str`.
+        let table = vec![unsafe { ByteBuffer::new(&self.bytes) }];
+        let buffers = table.as_ptr();
+        ctx.kept.push(Box::new((self.bytes, table)));
+        let view = u128::codegen_constant(&view, ctx);
+        let buffers = Value::into_raw(const_ptr::<ByteBuffer>(buffers).codegen(ctx));
+        let nbuf = u64::codegen_constant(&1, ctx);
+        Value::from_raw(view_value(ctx, view, buffers, nbuf))
     }
 }
 
@@ -453,14 +684,20 @@ fn bytes_eq(
 impl<K: ByteKind> Var<ByteView<K>> {
     /// The Arrow view.
     pub fn view(self) -> impl Staged<Out = u128> {
-        // SAFETY: a `ByteView`'s value is a `RawByteView`.
-        unsafe { load_field_unchecked(self, RawByteViewType::view()) }
+        // SAFETY: a `ByteView`'s value is a `ViewRepr`.
+        unsafe { load_field_unchecked(self, ViewReprType::view()) }
     }
 
     /// The buffer table the view's `buf_idx` indexes.
     pub fn buffers(self) -> impl Staged<Out = SPtr<ByteBuffer>> {
-        // SAFETY: a `ByteView`'s value is a `RawByteView`.
-        unsafe { load_field_unchecked(self, RawByteViewType::buffers()) }
+        // SAFETY: a `ByteView`'s value is a `ViewRepr`.
+        unsafe { load_field_unchecked(self, ViewReprType::buffers()) }
+    }
+
+    /// The number of entries in the table.
+    pub fn buffer_count(self) -> impl Staged<Out = u64> {
+        // SAFETY: a `ByteView`'s value is a `ViewRepr`.
+        unsafe { load_field_unchecked(self, ViewReprType::nbuf()) }
     }
 
     /// The length in bytes.
@@ -496,26 +733,36 @@ impl<K: ByteKind> Var<ByteView<K>> {
                 // The data starts 4 bytes into the 16-byte slot.
                 ctx.goto(out, ptr_offset(bytes, Const::new(4i64)));
             });
-            // SAFETY: the value is not inline.
-            unsafe { self.long_data(ctx) }
+            self.long_data(ctx)
         })
     }
 
     /// The address of a long value's bytes: `offset` into entry `buf_idx` of its table.
-    ///
-    /// # Safety
-    ///
-    /// At execution, the value is longer than [`MAX_INLINE_LEN`]: an inline view has no
-    /// table entry.
-    pub unsafe fn long_data(self, ctx: &Ctx) -> Var<SPtr<u8>> {
+    /// Checked: a `buf_idx` past the table, or bytes past the end of their entry, stop the
+    /// program (a trap). An inline view has no table entry, so it stops too.
+    pub fn long_data(self, ctx: &Ctx) -> Var<SPtr<u8>> {
         let view = ctx.bind(self.view());
-        let buf_idx = int_cast::<i64, u32, _>(low_u32(view >> 64u128));
-        let offset = int_cast::<i64, u32, _>(low_u32(view >> 96u128));
-        let buffer = ptr_offset(self.buffers(), buf_idx);
-        // SAFETY: a long view's `buf_idx` is an entry of its table (`ByteView::from_parts`).
-        let base = unsafe { load_field_unchecked(buffer, ByteBufferType::ptr()) };
-        // Its `offset` lies inside that entry's bytes (`ByteView::from_parts`).
-        ctx.bind(ptr_offset(base, offset))
+        let buf_idx = ctx.bind(int_cast::<u64, u32, _>(low_u32(view >> 64u128)));
+        let offset = ctx.bind(int_cast::<u64, u32, _>(low_u32(view >> 96u128)));
+        ctx.emit(check(
+            lt(buf_idx, self.buffer_count()),
+            "a byte view's buffer is outside its table",
+        ));
+        let buffer = ctx.bind(ptr_offset(self.buffers(), int_cast::<i64, u64, _>(buf_idx)));
+        // SAFETY: entry `buf_idx` is one of the table's `nbuf`, which the value's table
+        // keeps alive for the call (`ByteView::from_parts`).
+        let (base, len) = unsafe {
+            (
+                ctx.bind(load_field_unchecked(buffer, ByteBufferType::ptr())),
+                ctx.bind(load_field_unchecked(buffer, ByteBufferType::len())),
+            )
+        };
+        // Both are below 2^32, so the sum does not wrap.
+        ctx.emit(check(
+            le(offset + self.byte_len(), len),
+            "a byte view's bytes are outside its buffer",
+        ));
+        ctx.bind(ptr_offset(base, int_cast::<i64, u64, _>(offset)))
     }
 
     /// Its bytes, for an extern that reads them during the call. An inline value's
@@ -564,7 +811,7 @@ impl<K: ByteKind> Var<ByteView<K>> {
             // Both long, of one length: the bytes after the prefix.
             let len = ctx.bind(self.byte_len());
             // SAFETY: neither is inline: they have one length, and not an inline one.
-            let (da, db) = unsafe { (self.long_data(ctx), other.long_data(ctx)) };
+            let (da, db) = (self.long_data(ctx), other.long_data(ctx));
             bytes_eq(ctx, da, db, ctx.var(4u64), len)
         })
     }
@@ -700,13 +947,17 @@ mod tests {
     #[test]
     fn views_round_trip_through_their_bytes() {
         let block = b"0123456789abcdefghijklmnopqrstuvwxyz".to_vec();
-        let table = [ByteBuffer::new(b""), ByteBuffer::new(&block)];
+        // SAFETY: `block` outlives the table and is not written.
+        let table = unsafe { [ByteBuffer::new(b""), ByteBuffer::new(&block)] };
         for (bytes, offset) in [(&block[..0], 0), (&block[3..15], 3), (&block[5..30], 5)] {
-            // SAFETY: `table` and `block` outlive every read below.
-            let view = unsafe { RawByteView::new(make_view(bytes, 1, offset), table.as_ptr()) };
-            assert_eq!(unsafe { view.bytes() }, bytes);
-            assert_eq!(view_len(view.view), bytes.len());
+            let view =
+                RawByteView::<Binary>::in_table(make_view(bytes, 1, offset), &table).unwrap();
+            assert_eq!(view.bytes(), bytes);
+            assert_eq!(view_len(view.view()), bytes.len());
         }
+        // Past the table, and past the entry.
+        assert!(RawByteView::<Binary>::in_table(make_view(&block[..20], 2, 0), &table).is_none());
+        assert!(RawByteView::<Binary>::in_table(make_view(&block[..20], 1, 20), &table).is_none());
     }
 
     #[test]

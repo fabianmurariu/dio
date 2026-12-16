@@ -56,15 +56,16 @@ fn is_marker_runtime_value(field_ty: &Type, staged_ty: &Type) -> bool {
     quote!(#field_ty).to_string() == quote!(#staged_ty :: RuntimeValue).to_string()
 }
 
-/// The struct-level `#[staged(opaque)]` / `#[staged(transparent)]` mode, if any.
+/// The struct-level `#[staged(opaque)]` / `#[staged(transparent)]` / `#[staged(param)]`
+/// mode, if any.
 fn struct_mode(input: &DeriveInput) -> syn::Result<Option<syn::Ident>> {
     let mut mode = None;
     for attr in input.attrs.iter().filter(|a| a.path().is_ident("staged")) {
         let ident: syn::Ident = attr.parse_args()?;
-        if ident != "opaque" && ident != "transparent" {
+        if ident != "opaque" && ident != "transparent" && ident != "param" {
             return Err(syn::Error::new_spanned(
                 &ident,
-                "expected #[staged(opaque)] or #[staged(transparent)]",
+                "expected #[staged(opaque)], #[staged(transparent)] or #[staged(param)]",
             ));
         }
         if mode.replace(ident).is_some() {
@@ -297,9 +298,14 @@ fn derive_transparent(input: &DeriveInput) -> proc_macro2::TokenStream {
 pub fn derive_staged_type(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
 
+    // `#[staged(param)]`: a `repr(C)` struct the host lends to kernels but never copies
+    // (it is not `Copy`). It is a kernel argument, in a slice say, whatever its
+    // `Copy`-ness, and never a result: a kernel can read it but not make one.
+    let mut param_only = false;
     match struct_mode(&input) {
         Err(err) => return err.to_compile_error().into(),
         Ok(Some(mode)) if mode == "opaque" => return derive_opaque(&input).into(),
+        Ok(Some(mode)) if mode == "param" => param_only = true,
         Ok(Some(_)) => return derive_transparent(&input).into(),
         Ok(None) => {}
     }
@@ -537,7 +543,8 @@ pub fn derive_staged_type(input: TokenStream) -> TokenStream {
         // `Self: Copy` makes the `CopyType: Copy` supertrait provable for
         // conditionally-`Copy` generic structs (where the inline bounds alone
         // don't imply it), and is trivially true for plain `Copy` structs.
-        let mut preds: Vec<proc_macro2::TokenStream> = vec![quote! { Self: ::core::marker::Copy }];
+        let mut preds: Vec<proc_macro2::TokenStream> =
+            vec![quote! { for<'__copy> Self: ::core::marker::Copy }];
         if let Some(wc) = trusted_where_clause {
             preds.extend(wc.predicates.iter().map(|p| quote! { #p }));
         }
@@ -551,7 +558,8 @@ pub fn derive_staged_type(input: TokenStream) -> TokenStream {
     // `for<'__zv>` keeps a bound on a concrete field type (`SRef<i64>: ZeroValid`, false)
     // from being a hard error: the impl then simply does not apply.
     let value_where = {
-        let mut preds: Vec<proc_macro2::TokenStream> = vec![quote! { Self: ::core::marker::Copy }];
+        let mut preds: Vec<proc_macro2::TokenStream> =
+            vec![quote! { for<'__copy> Self: ::core::marker::Copy }];
         if let Some(wc) = trusted_where_clause {
             preds.extend(wc.predicates.iter().map(|p| quote! { #p }));
         }
@@ -559,7 +567,8 @@ pub fn derive_staged_type(input: TokenStream) -> TokenStream {
     };
 
     let zero_where = {
-        let mut preds: Vec<proc_macro2::TokenStream> = vec![quote! { Self: ::core::marker::Copy }];
+        let mut preds: Vec<proc_macro2::TokenStream> =
+            vec![quote! { for<'__copy> Self: ::core::marker::Copy }];
         if let Some(wc) = trusted_where_clause {
             preds.extend(wc.predicates.iter().map(|p| quote! { #p }));
         }
@@ -570,6 +579,24 @@ pub fn derive_staged_type(input: TokenStream) -> TokenStream {
     };
 
     // Generate the output
+    let value_impls = if param_only {
+        quote! {
+            unsafe impl #trusted_impl_generics ::rust_lms::types::RuntimeParam for #struct_name #ty_generics #trusted_where_clause {
+                type Arg<'call> = #struct_name #ty_generics;
+            }
+        }
+    } else {
+        quote! {
+            unsafe impl #trusted_impl_generics ::rust_lms::types::RuntimeParam for #struct_name #ty_generics #value_where {
+                type Arg<'call> = #struct_name #ty_generics;
+            }
+
+            unsafe impl #trusted_impl_generics ::rust_lms::types::RuntimeResult for #struct_name #ty_generics #value_where {
+                type Output<'call> = #struct_name #ty_generics;
+            }
+        }
+    };
+
     let expanded = quote! {
         // Field token module. The markers are internal (`__field_*`) and the
         // module/marker names trip the case lints, so allow them here.
@@ -620,13 +647,7 @@ pub fn derive_staged_type(input: TokenStream) -> TokenStream {
             }
         }
 
-        unsafe impl #trusted_impl_generics ::rust_lms::types::RuntimeParam for #struct_name #ty_generics #value_where {
-            type Arg<'call> = #struct_name #ty_generics;
-        }
-
-        unsafe impl #trusted_impl_generics ::rust_lms::types::RuntimeResult for #struct_name #ty_generics #value_where {
-            type Output<'call> = #struct_name #ty_generics;
-        }
+        #value_impls
 
         unsafe impl #trusted_impl_generics ::rust_lms::types::CopyType for #struct_name #ty_generics #copy_where {}
 

@@ -404,6 +404,9 @@ impl VarValue {
     }
 }
 
+/// Host data an executable owns for its code: see [`CompilationContext`]'s `kept`.
+pub(crate) type Kept = Box<dyn std::any::Any + Send + Sync>;
+
 /// Context provided during code generation.
 ///
 /// This type is exposed so downstream implementations of [`Staged`] can name
@@ -442,6 +445,9 @@ pub struct CompilationContext<'c> {
     pub(crate) declared: Vec<(usize, usize)>,
     /// How many [`Self::scoped`] scopes are being emitted.
     pub(crate) scope_depth: usize,
+    /// Host data the code refers to by address (a long byte literal's bytes), owned by
+    /// the executable from compilation on: freed only after its code is.
+    pub(crate) kept: Vec<Kept>,
     /// Inside [`Self::hoisted`]: the depth new variables belong to.
     pub(crate) hoist_depth: Option<usize>,
 }

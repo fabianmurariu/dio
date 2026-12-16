@@ -42,11 +42,10 @@ fn hashes(filler: usize) -> Vec<Vec<u64>> {
         let fun = compiler.fun1("hash", |ctx, s: Var<Str>| hash_bytes(ctx, SEED, s));
         let compiled = compiler.compile(fun).expect("compile");
         let fun = compiled.as_fn();
-        // SAFETY: views of `pool`, alive and not appended to while the kernel runs.
         per_backend.push(
             views
                 .iter()
-                .map(|&view| fun.call(unsafe { pool.value(view) }))
+                .map(|&view| fun.call(pool.value(view).expect("a view of the pool")))
                 .collect(),
         );
     });

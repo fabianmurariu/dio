@@ -137,7 +137,9 @@ impl<K: ArrowByteKind> ByteViewDescriptors<K> {
             .iter()
             .flatten()
             .flat_map(|array| array.data_buffers())
-            .map(|buffer| ByteBuffer::new(buffer.as_slice()))
+            // SAFETY: an Arrow buffer is immutable, and the descriptors are read only
+            // while the arrays are alive (the type's contract, as `FfiArray`'s).
+            .map(|buffer| unsafe { ByteBuffer::new(buffer.as_slice()) })
             .collect();
         let mut start = 0;
         let arrays = arrays
@@ -236,15 +238,20 @@ impl<K: ByteKind> FfiByteViewArray<K> {
     {
         // SAFETY: a window of its `ByteViewDescriptors`' table, alive and unchanged for
         // the kernel run.
-        let buffers = unsafe {
+        let table = || unsafe {
             field_addr(Self::raw(array.clone()), RawByteViewArrayType::buffers())
                 .into_raw_slice::<ByteBuffer>()
-                .into_ptr()
         };
-        // SAFETY: the row is in bounds and valid (the caller), so its view is one Arrow
-        // validated against this array's data buffers, which `buffers` is.
+        let (buffers, nbuf) = (table().into_ptr(), table().len());
+        // SAFETY: the table's entries are alive for the call (above); the kernel checks the
+        // row's view against them before it reads its bytes. A `Utf8` array's values are
+        // UTF-8: Arrow validated them when the `StringViewArray` was built.
         unsafe {
-            ByteView::<K>::from_parts(element(Self::views(array), index.into_staged()), buffers)
+            ByteView::<K>::from_raw_parts(
+                element(Self::views(array), index.into_staged()),
+                buffers,
+                nbuf,
+            )
         }
     }
 }

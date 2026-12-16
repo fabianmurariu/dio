@@ -1,5 +1,5 @@
 //! A kernel reads a [`BytesPool`]'s values as it reads an Arrow array's rows, through the
-//! pool's reader ([`BytesPool::reader`]), whichever block a value landed in.
+//! pool's table ([`BytesPool::buffers`]), whichever block a value landed in.
 
 use rust_lms::prelude::*;
 
@@ -24,14 +24,12 @@ fn a_kernel_reads_values_from_every_block() {
         // How many values end with "7", and their total length.
         let fun = compiler.fun2(
             "scan",
-            move |ctx, rows: Var<SRef<Slice<u128>>>, reader: Var<SRef<PoolReader>>| {
-                let pool = StagedPoolReader::new(ctx, ctx.bind(load_ref(reader)));
+            move |ctx, rows: Var<SRef<Slice<u128>>>, table: Var<SRef<Slice<ByteBuffer>>>| {
                 let seven = ctx.bind(Const::<Str>::new(RawByteView::inline(b"7").unwrap()));
                 let (hits, bytes) = (ctx.var(0u64), ctx.var(0u64));
                 rows.staged_iter().for_each(ctx, |ctx, row| {
-                    // SAFETY: the views are the pool's, which nothing appends to during the
-                    // call.
-                    let s = unsafe { pool.value::<Utf8>(ctx, row) };
+                    // SAFETY: the values are `String`s.
+                    let s = ctx.bind(unsafe { ByteView::<Utf8>::from_parts(row, table) });
                     ctx.if_then(s.ends_with(ctx, seven), |ctx| ctx.store(hits, hits + 1u64));
                     ctx.store(bytes, bytes + s.byte_len());
                 });
@@ -42,7 +40,7 @@ fn a_kernel_reads_values_from_every_block() {
         let hits = values.iter().filter(|v| v.ends_with('7')).count() as u64;
         let bytes = values.iter().map(|v| v.len() as u64).sum::<u64>();
         assert_eq!(
-            compiled.as_fn().call(&views, &pool.reader()),
+            compiled.as_fn().call(&views, pool.buffers()),
             (hits << 32) | bytes
         );
     });
@@ -62,28 +60,23 @@ fn a_kernel_copies_values_into_a_pool() {
         })
         .collect();
     let views: Vec<u128> = values.iter().map(|v| source.append(v)).collect();
-    let table = source.buffers().as_ptr();
 
     for_each_backend(|mut compiler| {
         let mut pool = BytesPool::with_block_size(64);
         let host = pool.append(b"appended by the host first");
         let new_block = compiler.extern_fn::<BytesPoolNewBlockExtern>();
-        let fun = compiler.fun3(
+        let fun = compiler.fun4(
             "copy_in",
             move |ctx,
                   rows: Var<SRef<Slice<u128>>>,
+                  table: Var<SRef<Slice<ByteBuffer>>>,
                   out: Var<SRefMut<Slice<u128>>>,
-                  pool: Var<SRef<PoolRef>>| {
-                // SAFETY: the test's pool, in place and appended to by this call only.
-                let pool = unsafe { StagedPool::new(ctx, pool, new_block) };
-                let table = ctx.bind(const_ptr::<ByteBuffer>(table));
+                  pool: Var<SRefMut<Opaque<BytesPool>>>| {
+                let pool = StagedPool::new(ctx, pool, new_block);
                 rows.with_indices(ctx, |ctx, rows| {
                     rows.adopt(ctx, out, |ctx, out| {
                         rows.for_each_index(ctx, |ctx, i| {
-                            // SAFETY: the views are `source`'s.
-                            let s = ctx.bind(unsafe {
-                                ByteView::<Binary>::from_parts(rows.get(i), table)
-                            });
+                            let s = ctx.bind(ByteView::<Binary>::from_parts(rows.get(i), table));
                             let view = pool.copy_in(ctx, s);
                             ctx.emit(out.set(i, view));
                         });
@@ -94,12 +87,11 @@ fn a_kernel_copies_values_into_a_pool() {
         );
         let compiled = compiler.compile(fun).expect("compile");
         let mut copied = vec![0u128; views.len()];
-        let pool_ref = pool.pool_ref();
-        compiled.as_fn().call(&views, &mut copied, &pool_ref);
-        pool.settle();
+        compiled
+            .as_fn()
+            .call(&views, source.buffers(), &mut copied, &mut pool);
 
-        // SAFETY (each read): views of `pool`, alive and not appended to while read.
-        let read = |view: u128| unsafe { pool.value(view).bytes().to_vec() };
+        let read = |view: u128| pool.value::<Binary>(view).unwrap().bytes().to_vec();
         assert_eq!(read(host), b"appended by the host first");
         for (value, &view) in values.iter().zip(&copied) {
             assert_eq!(&read(view), value);
@@ -108,12 +100,7 @@ fn a_kernel_copies_values_into_a_pool() {
         for ((_, &view), &original) in short.zip(views.iter().step_by(3)) {
             assert_eq!(view, original, "a short value is its own view");
         }
-        // SAFETY: the pool is settled and alive.
-        let sizes: Vec<usize> = pool
-            .buffers()
-            .iter()
-            .map(|b| unsafe { b.as_slice() }.len())
-            .collect();
+        let sizes: Vec<usize> = pool.buffers().iter().map(|b| b.as_slice().len()).collect();
         assert!(sizes.len() > 10, "full blocks started new ones: {sizes:?}");
         assert!(
             sizes.iter().any(|&n| n > 64),
@@ -132,24 +119,21 @@ fn a_value_already_in_the_pool_keeps_its_view() {
         .map(|i| format!("a value longer than a view, {i:02}").into_bytes())
         .collect();
     let views: Vec<u128> = values.iter().map(|v| source.append(v)).collect();
-    let table = source.buffers().as_ptr();
 
     for_each_backend(|mut compiler| {
         // A block per value: the table outgrows its first allocation.
         let mut pool = BytesPool::with_block_size(32);
         let new_block = compiler.extern_fn::<BytesPoolNewBlockExtern>();
-        let fun = compiler.fun4(
+        let fun = compiler.fun5(
             "copy_twice",
             move |ctx,
                   rows: Var<SRef<Slice<u128>>>,
+                  table: Var<SRef<Slice<ByteBuffer>>>,
                   copied: Var<SRefMut<Slice<u128>>>,
                   again: Var<SRefMut<Slice<u128>>>,
-                  pool: Var<SRef<PoolRef>>| {
-                // SAFETY: the test's pool, in place and appended to by this call only.
-                let pool = unsafe { StagedPool::new(ctx, pool, new_block) };
-                let table = ctx.bind(const_ptr::<ByteBuffer>(table));
-                // SAFETY (every read): `source`'s views and the pool's.
-                let source = |ctx: &Ctx, row: Var<u128>| unsafe {
+                  pool: Var<SRefMut<Opaque<BytesPool>>>| {
+                let pool = StagedPool::new(ctx, pool, new_block);
+                let source = |ctx: &Ctx, row: Var<u128>| {
                     ctx.bind(ByteView::<Binary>::from_parts(row, table))
                 };
                 rows.with_indices(ctx, |ctx, rows| {
@@ -158,13 +142,13 @@ fn a_value_already_in_the_pool_keeps_its_view() {
                             rows.check(ctx, 0u64, |ctx, zero| {
                                 let first =
                                     pool.copy_in(ctx, source(ctx, ctx.bind(rows.get(zero))));
-                                let early = unsafe { pool.value::<Binary>(ctx, first) };
+                                let early = pool.value(ctx, first);
                                 ctx.emit(copied.set(zero, first));
                                 rows.for_each_index_from(ctx, 1u64, |ctx, i| {
                                     let view =
                                         pool.copy_in(ctx, source(ctx, ctx.bind(rows.get(i))));
                                     ctx.emit(copied.set(i, view));
-                                    let read = unsafe { pool.value::<Binary>(ctx, view) };
+                                    let read = pool.value(ctx, view);
                                     ctx.emit(again.set(i, pool.copy_in(ctx, read)));
                                 });
                                 ctx.emit(again.set(zero, pool.copy_in(ctx, early)));
@@ -177,11 +161,9 @@ fn a_value_already_in_the_pool_keeps_its_view() {
         );
         let compiled = compiler.compile(fun).expect("compile");
         let (mut copied, mut again) = (vec![0u128; views.len()], vec![0u128; views.len()]);
-        let pool_ref = pool.pool_ref();
         compiled
             .as_fn()
-            .call(&views, &mut copied, &mut again, &pool_ref);
-        pool.settle();
+            .call(&views, source.buffers(), &mut copied, &mut again, &mut pool);
 
         assert_eq!(
             again[1..],
@@ -192,8 +174,7 @@ fn a_value_already_in_the_pool_keeps_its_view() {
             again[0], copied[0],
             "a value read through a moved table is copied"
         );
-        // SAFETY (each read): views of `pool`, alive and not appended to while read.
-        let read = |view: u128| unsafe { pool.value(view).bytes().to_vec() };
+        let read = |view: u128| pool.value::<Binary>(view).unwrap().bytes().to_vec();
         assert_eq!(read(again[0]), values[0]);
         for (value, &view) in values.iter().zip(&copied) {
             assert_eq!(&read(view), value);

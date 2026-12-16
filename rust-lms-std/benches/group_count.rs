@@ -100,8 +100,7 @@ fn long_bytes(pool: &BytesPool, view: u128) -> &[u8] {
         (view >> 64) as u32 as usize,
         (view >> 96) as u32 as usize,
     );
-    // SAFETY: a long view `pool` returned, its buffer alive while `pool` is.
-    unsafe { &pool.buffers()[buf].as_slice()[offset..offset + len] }
+    &pool.buffers()[buf].as_slice()[offset..offset + len]
 }
 
 /// Group `g`'s string: inline for even groups, long (28 bytes) for odd ones.
@@ -312,12 +311,11 @@ fn chained_u64_str(backend: JitBackend) -> Kernel {
               keys: U64s,
               views: Views,
               values: U64s,
-              input: Var<SPtr<ByteBuffer>>,
+              input: Var<SRef<Slice<ByteBuffer>>>,
               table: Var<SRefMut<Opaque<ChainedTable>>>,
-              pool: Var<SRef<PoolRef>>| {
+              pool: Var<SRefMut<Opaque<BytesPool>>>| {
             let table = StagedTable::new(ctx, &layout, table, insert);
-            // SAFETY: the run's own table and pool.
-            let pool = unsafe { StagedPool::new(ctx, pool, new_block) };
+            let pool = StagedPool::new(ctx, pool, new_block);
             // One length check per column, none per row.
             keys.with_indices(ctx, |ctx, keys| {
                 keys.adopt(ctx, views, |ctx, views| {
@@ -325,7 +323,7 @@ fn chained_u64_str(backend: JitBackend) -> Kernel {
                         keys.for_each_index(ctx, |ctx, i| {
                             let view = ctx.bind(views.get(i));
                             let (k, v) = (ctx.bind(keys.get(i)), ctx.bind(values.get(i)));
-                            // SAFETY: the views index `input`.
+                            // SAFETY: the rows are strings (`group_string`).
                             let s = ctx.bind(unsafe { ByteView::<Utf8>::from_parts(view, input) });
                             let low = ctx.bind(int_cast::<u64, u128, _>(view));
                             let hash = hash_word(ctx, hash_word(ctx, SEED, k), low);
@@ -335,9 +333,9 @@ fn chained_u64_str(backend: JitBackend) -> Kernel {
                                 |ctx, e| {
                                     let same = ctx.var(false);
                                     ctx.if_then(eq(e.get(ctx, key), k), |ctx| {
-                                        // SAFETY: an entry's view was copied into `pool`.
-                                        let stored =
-                                            unsafe { pool.value::<Utf8>(ctx, e.get(ctx, text)) };
+                                        let stored = pool.value(ctx, e.get(ctx, text));
+                                        // SAFETY: an entry's view was copied in from a `Str`.
+                                        let stored = ctx.bind(unsafe { stored.assume_utf8() });
                                         ctx.store(same, stored.bytes_eq(ctx, s));
                                     });
                                     same
@@ -365,14 +363,13 @@ fn chained_u64_str(backend: JitBackend) -> Kernel {
     Box::new(move |rows| {
         let mut table = ChainedTable::new(&layout);
         let mut pool = BytesPool::new();
-        let pool_ref = pool.pool_ref();
         k.as_fn().call(
             &rows.keys,
             &rows.views,
             &rows.values,
-            rows.pool.buffers().as_ptr(),
+            rows.pool.buffers(),
             &mut table,
-            &pool_ref,
+            &mut pool,
         )
     })
 }

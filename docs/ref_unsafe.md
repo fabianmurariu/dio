@@ -442,6 +442,45 @@ from the plan:
 
 ### M4: Host state as typed per-call parameters (R5, R2)
 
+**Status: items 1–4 done** (2026-12-16; commits 619de3b, 0d239f3, bf17512 and the one
+that records this). Items 5–8 are next. Since M3 (09c1040), counted the same way:
+rust-lms −11, derive +1, rust-lms-std −9, arrow-lms +1, tests and benches −41.
+Differences from the plan:
+
+- **A staged `assert`** (`control::assert`, a trap on both backends) checks what a
+  kernel's arguments claim when the kernel starts. A trap is defined behaviour, so these
+  checks need no `unsafe`. Tests of a failing check run in a child process.
+- **The host struct is the parameter.** `HostVec<T>` (derived, not `Opaque<RawVec>`),
+  `ChainedTable`, `SpilledRun` and `BytesPool` are `repr(C)` with the part a kernel reads
+  first, so the kernel reads it at the parameter's address (an aligned `ptr_cast`).
+  Externs get the parameter lent through a `RefCell`, so `&self` APIs stay `&self`.
+- **H13 (new):** `load_ref`/`store_ref` copied any staged type, `Opaque<Vec<_>>`
+  included. They now need `CopyType`, and the derive no longer requires `Copy`, so a
+  struct that owns memory can be a staged type without being copyable.
+- **Pool (item 3).** Blocks are zero-filled and each table entry covers its whole block,
+  so a value is readable as soon as it is written: there is no `settle`. There is no
+  `SRefMut<PoolHead>` and no trusted spare-capacity slice: the copy stays one
+  crate-internal `copy_bytes` after the staged capacity check. `PoolRef`, `PoolReader`
+  and `StagedPoolReader` are gone: a kernel that only reads a pool takes its table,
+  `&[ByteBuffer]`.
+- **Byte views (item 4).**
+  - A view carries its table's length. `long_data` checks `buf_idx` and
+    `offset + len` against the table, at two compares per long read.
+  - `ByteBuffer` is not `Copy`, and only its owner makes one (`new` is `unsafe`), so
+    `as_slice` stays and is safe. A derive mode, `#[staged(param)]`, lets a non-`Copy`
+    struct be a kernel argument but never a result.
+  - A slice argument is a slice of its element's argument (`&'call [T::Arg<'call>]`),
+    so views borrowed from a pool can be passed in a slice.
+  - Literals are `byte_literal(&[u8])` and `str_literal(&str)`. Their bytes are kept by
+    the executable: a `kept` list on the compilation context moves into
+    `FrozenExecutable` and is freed after the code.
+  - **The UTF-8 claim (§8) is now on the host type too.** `RawByteView<'a, K>` has a
+    kind, and its safe constructors (`inline`, `in_table`, `BytesPool::value`) check UTF-8
+    for `Utf8`. Before, `RawByteView::inline` could make a `Str` from any bytes.
+    `ByteView::<Binary>::from_parts` is safe; `ByteView::<Utf8>::from_parts` and
+    `Var<Bin>::assume_utf8` are the `unsafe` ways in. `RawByteView<'_, Utf8>::as_str`
+    relies on that claim.
+
 1. `SVec`: the handle is built from `Var<SRefMut<Opaque<RawVec>>>`; `new` is safe; the
    `grow` call is a checked `call_extern1`. Field loads use `field_mut`.
 2. `StagedTable`/`StagedRun`: built from an `SRefMut<Opaque<ChainedTable>>` / borrowed run
@@ -610,7 +649,8 @@ One invariant must **stay** an `unsafe` claim: `runtime.rs` calls
 `std::str::from_utf8_unchecked` on `ByteView<Utf8>` bytes. That is sound only because
 `ByteView::<Utf8>::from_parts` (and anything else that mints a `Utf8` view) is `unsafe`,
 or validates. M4 must keep the UTF-8 claim on the type and must not make `from_parts`
-safe for `Utf8`.
+safe for `Utf8`. (Kept in M4.4: `ByteView::<Utf8>::from_parts` and `Var<Bin>::assume_utf8` are
+`unsafe`, and the host's `RawByteView<'_, Utf8>` constructors check UTF-8.)
 
 Expected sql-gen `unsafe` after M5: about 5:
 

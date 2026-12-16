@@ -71,11 +71,9 @@ fn pool_of(values: &[&[u8]], filler: usize) -> (BytesPool, Vec<u128>) {
     (pool, views)
 }
 
-/// `view`, one of `pool`'s, as a kernel argument. Every pool in these tests outlives the
-/// kernels that read its values, and none grows while one runs.
-fn value(pool: &BytesPool, view: u128) -> RawByteView {
-    // SAFETY: as above.
-    unsafe { pool.value(view) }
+/// `view`, one of `pool`'s, as a kernel argument of kind `K`.
+fn value<K: ByteKind>(pool: &BytesPool, view: u128) -> RawByteView<'_, K> {
+    pool.value(view).expect("a view of the pool, of its kind")
 }
 
 fn strings() -> Vec<&'static [u8]> {
@@ -211,18 +209,16 @@ fn lengths_count_bytes_and_characters() {
 }
 
 /// A literal baked in as a constant meets a parameter, and literals added while staging
-/// do not move the ones added before.
+/// do not move the ones added before: each is kept by the executable.
 #[test]
 fn a_literal_compares_with_a_value() {
     let (pool, views) = pool_of(&strings(), 0);
-    for text in [&b"short"[..], b"a literal longer than twelve"] {
+    for text in ["short", "a literal longer than twelve"] {
         for_each_backend(|mut compiler| {
-            let mut literals = ByteLiterals::new();
             let fun = compiler.fun1("vs_literal", |ctx, s: Var<Str>| {
-                // SAFETY: `literals` outlives the compiled kernel's calls below.
-                let literal = ctx.bind(unsafe { literals.constant::<Utf8>(text) });
+                let literal = ctx.bind(str_literal(text));
                 // Another long literal, added after: `literal` must not move.
-                let _ = unsafe { literals.constant::<Utf8>(b"another long literal, never read") };
+                let _ = ctx.bind(str_literal("another long literal, never read"));
                 s.compare(ctx, literal)
             });
             let compiled = compiler.compile(fun).expect("compile");
@@ -230,7 +226,7 @@ fn a_literal_compares_with_a_value() {
             for (s, &view) in strings().iter().zip(&views) {
                 assert_eq!(
                     fun.call(value(&pool, view)),
-                    sign(s.cmp(&text)),
+                    sign(s.cmp(&text.as_bytes())),
                     "{:?}",
                     show(s)
                 );
@@ -240,39 +236,39 @@ fn a_literal_compares_with_a_value() {
 }
 
 /// A view and its table read from memory, as a kernel reads an Arrow array's row: the
-/// view from a slice of views, the table from a pointer.
+/// view from a slice of views, the table a parameter.
 #[test]
 fn a_view_is_read_from_a_column() {
     let (pool, views) = pool_of(&strings(), 3);
-    let table = pool.buffers().as_ptr();
     for_each_backend(|mut compiler| {
         // How many rows equal row 0 or start with row 1.
-        let fun = compiler.fun1("rows", move |ctx, rows: Var<SRef<Slice<u128>>>| {
-            let table = ctx.bind(const_ptr::<ByteBuffer>(table));
-            let first = row_at(ctx, ctx.bind(rows.get_or(0u64, 0u128)), table);
-            let second = row_at(ctx, ctx.bind(rows.get_or(1u64, 0u128)), table);
-            let n = ctx.var(0u64);
-            rows.staged_iter().for_each(ctx, |ctx, view| {
-                let s = row_at(ctx, view, table);
-                let hit = s.bytes_eq(ctx, first) | s.starts_with(ctx, second);
-                ctx.if_then(hit, |ctx| ctx.store(n, n + 1u64));
-            });
-            n
-        });
+        let fun = compiler.fun2(
+            "rows",
+            move |ctx, rows: Var<SRef<Slice<u128>>>, table: Var<SRef<Slice<ByteBuffer>>>| {
+                let first = row_at(ctx, ctx.bind(rows.get_or(0u64, 0u128)), table);
+                let second = row_at(ctx, ctx.bind(rows.get_or(1u64, 0u128)), table);
+                let n = ctx.var(0u64);
+                rows.staged_iter().for_each(ctx, |ctx, view| {
+                    let s = row_at(ctx, view, table);
+                    let hit = s.bytes_eq(ctx, first) | s.starts_with(ctx, second);
+                    ctx.if_then(hit, |ctx| ctx.store(n, n + 1u64));
+                });
+                n
+            },
+        );
         let compiled = compiler.compile(fun).expect("compile");
         let strings = strings();
         let want = strings
             .iter()
             .filter(|s| **s == strings[0] || s.starts_with(strings[1]))
             .count() as u64;
-        assert_eq!(compiled.as_fn().call(&views), want);
+        assert_eq!(compiled.as_fn().call(&views, pool.buffers()), want);
     });
 }
 
-/// A row's `view` against `table`.
-fn row_at(ctx: &Ctx, view: Var<u128>, table: Var<SPtr<ByteBuffer>>) -> Var<Str> {
-    // SAFETY: the rows are views into `table`'s blocks, alive for the call (a missing
-    // row's 0 is the empty inline view).
+/// A row's `view` against `table` (a missing row's 0 is the empty inline view).
+fn row_at(ctx: &Ctx, view: Var<u128>, table: Var<SRef<Slice<ByteBuffer>>>) -> Var<Str> {
+    // SAFETY: the rows are `STRINGS`, UTF-8.
     ctx.bind(unsafe { ByteView::<Utf8>::from_parts(view, table) })
 }
 
@@ -280,7 +276,7 @@ fn row_at(ctx: &Ctx, view: Var<u128>, table: Var<SPtr<ByteBuffer>>) -> Var<Str> 
 #[test]
 fn a_view_is_an_iterator_item() {
     let (pool, views) = pool_of(&strings(), 0);
-    let values: Vec<RawByteView> = views.iter().map(|&v| value(&pool, v)).collect();
+    let values: Vec<RawByteView<Utf8>> = views.iter().map(|&v| value(&pool, v)).collect();
     for_each_backend(|mut compiler| {
         let fun = compiler.fun1("greatest", |ctx, xs: Var<SRef<Slice<Str>>>| {
             // The empty string is below every other.
@@ -292,9 +288,9 @@ fn a_view_is_an_iterator_item() {
             best
         });
         let compiled = compiler.compile(fun).expect("compile");
-        let got = compiled.as_fn().call(&values);
-        // SAFETY: the pool is alive and unchanged.
-        let got = unsafe { got.bytes() };
+        let fun = compiled.as_fn();
+        let got = fun.call(&values);
+        let got = got.bytes();
         assert_eq!(got, strings().into_iter().max().unwrap());
     });
 }
@@ -343,5 +339,84 @@ fn words_yields_every_word_in_order() {
                 assert_eq!(fun.call(value(&pool, view)), want, "{:?}", show(bytes));
             }
         });
+    }
+}
+
+/// A kernel that reads `view`'s bytes against `table`, and returns its length.
+fn read_long(
+    mut compiler: Compiler,
+) -> Compiled<rust_lms::func::FunType2<u128, SRef<Slice<ByteBuffer>>, u64>> {
+    let f = compiler.fun2(
+        "read_long",
+        |ctx, view: Var<u128>, table: Var<SRef<Slice<ByteBuffer>>>| {
+            let s = ctx.bind(ByteView::<Binary>::from_parts(view, table));
+            let _ = s.long_data(ctx);
+            s.byte_len()
+        },
+    );
+    compiler.compile(f).expect("compile")
+}
+
+/// The views of `read_long`'s cases against a one-block pool: one inside, one naming a
+/// block past the table, one running past the end of its block.
+fn long_views(pool: &mut BytesPool) -> [u128; 3] {
+    let inside = pool.append(b"a value longer than a view");
+    [
+        inside,
+        make_view(b"a value longer than a view", 1, 0),
+        make_view(b"a value longer than a view", 0, 60),
+    ]
+}
+
+fn trap_backends() -> Vec<(&'static str, rust_lms::compiler::JitBackend)> {
+    vec![
+        ("cranelift", rust_lms::compiler::JitBackend::Cranelift),
+        #[cfg(feature = "llvm")]
+        ("llvm", rust_lms::compiler::JitBackend::Llvm),
+    ]
+}
+
+/// A view a kernel did not get from its table's owner is checked before its bytes are
+/// read: inside the table it reads, outside it the kernel stops.
+#[test]
+fn a_view_outside_its_table_stops_the_kernel() {
+    let mut pool = BytesPool::with_block_size(64);
+    let views = long_views(&mut pool);
+    if let (Ok(name), Ok(case)) = (std::env::var("TRAP_BACKEND"), std::env::var("TRAP_CASE")) {
+        // The child: this call must not return.
+        let backend = trap_backends()
+            .into_iter()
+            .find(|(n, _)| *n == name)
+            .unwrap()
+            .1;
+        let k = read_long(Compiler::new().with_backend(backend));
+        let _ = k
+            .as_fn()
+            .call(views[case.parse::<usize>().unwrap()], pool.buffers());
+        std::process::exit(0); // reached only if the check did not stop the kernel
+    }
+    for_each_backend(|compiler| {
+        let k = read_long(compiler);
+        assert_eq!(k.as_fn().call(views[0], pool.buffers()), 26);
+    });
+    for (name, _) in trap_backends() {
+        for case in ["1", "2"] {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "a_view_outside_its_table_stops_the_kernel",
+                    "--nocapture",
+                ])
+                .env("TRAP_BACKEND", name)
+                .env("TRAP_CASE", case)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(
+                !status.success(),
+                "{name}, case {case}: the kernel read outside its table"
+            );
+        }
     }
 }
