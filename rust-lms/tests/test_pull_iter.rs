@@ -62,21 +62,18 @@ fn open_counted<'g>(g: &'g Graph, items: &'g [u64]) -> BorrowedIter<'g, u64> {
 }
 
 #[extern_fn]
-#[unsafe(no_mangle)]
-pub extern "C" fn pull_graph_nodes(g: &Graph) -> BorrowedIter<'_, u64> {
+pub fn pull_graph_nodes(g: &Graph) -> BorrowedIter<'_, u64> {
     open_counted(g, &g.nodes)
 }
 
 #[extern_fn]
-#[unsafe(no_mangle)]
-pub extern "C" fn pull_graph_other(g: &Graph) -> BorrowedIter<'_, u64> {
+pub fn pull_graph_other(g: &Graph) -> BorrowedIter<'_, u64> {
     open_counted(g, &g.other)
 }
 
 /// Neighbours of node `n` (an adjacency list per node).
 #[extern_fn]
-#[unsafe(no_mangle)]
-pub extern "C" fn pull_graph_nbrs(g: &Graph, n: u64) -> BorrowedIter<'_, u64> {
+pub fn pull_graph_nbrs(g: &Graph, n: u64) -> BorrowedIter<'_, u64> {
     open_counted(g, &g.adj[n as usize])
 }
 
@@ -830,8 +827,7 @@ fn an_opaque_close_frees_once_and_ends_the_iteration() {
 
 /// A node iterator for a reused slot that reports its drop back to the graph.
 #[extern_fn]
-#[unsafe(no_mangle)]
-pub extern "C" fn emplace_graph_nodes(g: &Graph, slot: &mut SlotInit<u64>) {
+pub fn emplace_graph_nodes(g: &Graph, slot: &mut SlotInit<u64>) {
     g.opened.set(g.opened.get() + 1);
     g.live.set(g.live.get() + 1);
     let it = Counted {

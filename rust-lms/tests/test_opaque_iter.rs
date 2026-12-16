@@ -21,21 +21,18 @@ pub struct SliceGraph {
 
 /// Producer: an iterator over a copy of the node ids, which it owns.
 #[extern_fn]
-#[unsafe(no_mangle)]
-pub extern "C" fn graph_iter_nodes(g: &Graph) -> OwnedIter<u64> {
+pub fn graph_iter_nodes(g: &Graph) -> OwnedIter<u64> {
     OwnedIter::new(g.nodes.clone().into_iter())
 }
 
 /// The same, knowing its length.
 #[extern_fn]
-#[unsafe(no_mangle)]
-pub extern "C" fn graph_iter_nodes_exact(g: &Graph) -> OwnedExactIter<u64> {
+pub fn graph_iter_nodes_exact(g: &Graph) -> OwnedExactIter<u64> {
     OwnedExactIter::new(g.nodes.clone().into_iter())
 }
 
 #[extern_fn]
-#[unsafe(no_mangle)]
-pub extern "C" fn graph_iter_slices(g: &SliceGraph) -> BorrowedIter<'_, RawSlice<i64>> {
+pub fn graph_iter_slices(g: &SliceGraph) -> BorrowedIter<'_, RawSlice<i64>> {
     BorrowedIter::new(g.rows.iter().map(|row| FatSlice::from_slice(row)))
 }
 

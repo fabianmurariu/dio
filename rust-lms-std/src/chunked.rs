@@ -194,13 +194,13 @@ impl<R: Copy + 'static> ChunkStart<R> {
 
 /// The next chunk. Called only while `head.done == 0`.
 #[extern_fn]
-pub extern "C" fn chunk_fill<R: Copy + 'static>(slot: &mut ChunkedSlot<R>) {
+pub fn chunk_fill<R: Copy + 'static>(slot: &mut ChunkedSlot<R>) {
     slot.refill();
 }
 
 /// Drop the iterator after an early exit. Called only while `head.done == 0`.
 #[extern_fn]
-pub extern "C" fn chunk_drop<R: Copy + 'static>(slot: &mut ChunkedSlot<R>) {
+pub fn chunk_drop<R: Copy + 'static>(slot: &mut ChunkedSlot<R>) {
     slot.source = None;
 }
 

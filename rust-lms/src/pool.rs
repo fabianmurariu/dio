@@ -215,8 +215,7 @@ impl BytesPool {
 /// Starts a block of `pool` with room for `len` bytes: the cold path of
 /// [`StagedPool::copy_in`], taken when the current block is full.
 #[extern_fn]
-#[unsafe(no_mangle)]
-pub extern "C" fn bytes_pool_new_block(pool: &mut BytesPool, len: u64) {
+pub fn bytes_pool_new_block(pool: &mut BytesPool, len: u64) {
     pool.new_block(len as usize);
 }
 

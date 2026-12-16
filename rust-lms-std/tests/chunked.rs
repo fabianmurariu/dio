@@ -68,13 +68,13 @@ fn boundary_graph() -> Graph {
 
 /// Node ids `0..len`. The range owns its bounds, so this producer is safe.
 #[extern_fn]
-pub extern "C" fn ch_nodes(g: &Graph, slot: &mut ChunkStart<u64>) {
+pub fn ch_nodes(g: &Graph, slot: &mut ChunkStart<u64>) {
     slot.start(0u64..g.adj.len() as u64);
 }
 
 /// Neighbours of `n`.
 #[extern_fn]
-pub extern "C" fn ch_neighbours(g: &Graph, n: u64, slot: &mut ChunkStart<u64>) {
+pub fn ch_neighbours(g: &Graph, n: u64, slot: &mut ChunkStart<u64>) {
     // SAFETY: the kernels only read `g`, which outlives their call.
     unsafe { slot.start_borrowed(g.adj[n as usize].iter().copied()) };
 }
@@ -108,7 +108,7 @@ impl Drop for Tracked<'_> {
 
 /// Neighbours of `n` through `Tracked`.
 #[extern_fn]
-pub extern "C" fn ch_tracked(g: &Graph, n: u64, slot: &mut ChunkStart<u64>) {
+pub fn ch_tracked(g: &Graph, n: u64, slot: &mut ChunkStart<u64>) {
     g.live.set(g.live.get() + 1);
     let items = g.adj[n as usize].clone().into_iter();
     // SAFETY: the kernels only read `g`, which outlives their call.
@@ -123,7 +123,7 @@ pub extern "C" fn ch_tracked(g: &Graph, n: u64, slot: &mut ChunkStart<u64>) {
 
 /// Starts nothing: an empty iteration.
 #[extern_fn]
-pub extern "C" fn ch_nothing(_g: &Graph, _slot: &mut ChunkStart<u64>) {}
+pub fn ch_nothing(_g: &Graph, _slot: &mut ChunkStart<u64>) {}
 
 struct Nodes;
 impl ChunkedIterKind for Nodes {

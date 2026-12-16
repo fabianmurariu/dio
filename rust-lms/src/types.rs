@@ -363,7 +363,7 @@ impl FloatCmp {
 /// }
 ///
 /// #[extern_fn]
-/// pub extern "C" fn keep(_graph: GraphStaged) {}
+/// pub fn keep(_graph: GraphStaged) {}
 ///
 /// fn main() {}
 /// ```

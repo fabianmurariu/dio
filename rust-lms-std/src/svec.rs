@@ -107,7 +107,7 @@ impl<T: StagedType> Drop for HostVec<T> {
 #[extern_fn]
 // Not `pub`: host code has no business growing a vector; kernels reach it through
 // `SvecGrowExtern<T>`.
-pub(crate) extern "C" fn svec_grow<T: StagedType + 'static>(v: &mut HostVec<T>) {
+pub(crate) fn svec_grow<T: StagedType + 'static>(v: &mut HostVec<T>) {
     let new_cap = if v.cap == 0 {
         4
     } else {

@@ -42,15 +42,13 @@ pub struct Nums {
 
 /// Outer producer: node ids `0..len`. `Range<u64>` (16 B) → lives inline.
 #[extern_fn]
-#[unsafe(no_mangle)]
-pub extern "C" fn nums_nodes(g: &Nums, slot: &mut SlotInit<u64>) {
+pub fn nums_nodes(g: &Nums, slot: &mut SlotInit<u64>) {
     slot.emplace(0u64..g.adj.len() as u64);
 }
 
 /// Inner producer: neighbours of `n`. `Copied<slice::Iter<u64>>` (16 B) → inline.
 #[extern_fn]
-#[unsafe(no_mangle)]
-pub extern "C" fn nums_neighbours(g: &Nums, n: u64, slot: &mut SlotInit<u64>) {
+pub fn nums_neighbours(g: &Nums, n: u64, slot: &mut SlotInit<u64>) {
     // SAFETY: the kernel only reads `g`, which outlives its call.
     unsafe { slot.emplace_borrowed(g.adj[n as usize].iter().copied()) };
 }
@@ -106,8 +104,7 @@ fn nested_traversal_sums_neighbours_with_zero_allocation() {
 
 /// Emplaces only for even `n`: on odd ones the slot is left empty.
 #[extern_fn]
-#[unsafe(no_mangle)]
-pub extern "C" fn nums_even_neighbours(g: &Nums, n: u64, slot: &mut SlotInit<u64>) {
+pub fn nums_even_neighbours(g: &Nums, n: u64, slot: &mut SlotInit<u64>) {
     if n.is_multiple_of(2) {
         // SAFETY: the kernel only reads `g`, which outlives its call.
         unsafe { slot.emplace_borrowed(g.adj[n as usize].iter().copied()) };

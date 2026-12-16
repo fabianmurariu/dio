@@ -11,8 +11,7 @@
 //! use rust_lms_derive::extern_fn;
 //!
 //! #[extern_fn]
-//! #[no_mangle]
-//! pub extern "C" fn my_add(x: i64, y: i64) -> i64 {
+//! pub fn my_add(x: i64, y: i64) -> i64 {
 //!     x + y
 //! }
 //!
@@ -38,17 +37,17 @@ use rust_lms_derive::StagedType;
 // FatSlice<T> - FFI-safe immutable slice
 // =============================================================================
 
-/// FFI-safe representation of an immutable slice `&[T]`.
+/// An immutable slice as its `(ptr, len)` pair, a `#[repr(C)]` layout: the runtime value
+/// of a raw staged descriptor ([`RawSlice<T>`]).
 ///
-/// This struct has a well-defined C ABI layout and can be passed by value
-/// across FFI boundaries (for slices ≤16 bytes, i.e., ptr + len = 16 bytes).
-///
-/// # Example
+/// An extern that reads a staged slice takes `&[T]`, which is safe: the thunk rebuilds it
+/// from this pair. A `FatSlice` parameter is for a raw descriptor nothing has vouched for,
+/// so reading it is `unsafe`:
 ///
 /// ```ignore
 /// #[extern_fn]
-/// pub extern "C" fn sum_slice(data: FatSlice<i64>) -> i64 {
-///     data.as_slice().iter().sum()
+/// pub fn sum_slice(data: &[i64]) -> i64 {
+///     data.iter().sum()
 /// }
 /// ```
 ///
@@ -60,13 +59,14 @@ use rust_lms_derive::StagedType;
 /// ```
 ///
 /// An extern that *returns* one hands staged code a borrow it cannot track, so it is not
-/// a [`SafeExternFn`] and needs `call_externN_unchecked`:
+/// a [`SafeExternFn`] and needs `call_externN_unchecked`. Return `&[T]`, which a kernel
+/// takes through a lend, instead:
 ///
 /// ```compile_fail
 /// use rust_lms::prelude::*;
 ///
 /// #[extern_fn]
-/// pub extern "C" fn first_half(data: FatSlice<i64>) -> FatSlice<i64> { data }
+/// pub fn first_half(data: FatSlice<i64>) -> FatSlice<i64> { data }
 ///
 /// fn stage(ctx: &Ctx, f: ExternRef<FirstHalfExtern>, d: Var<RawSlice<i64>>) {
 ///     let _ = ctx.bind(call_extern1(f, d));
@@ -635,14 +635,14 @@ pub unsafe trait ExternFn {
 /// use rust_lms::prelude::*;
 ///
 /// #[extern_fn]
-/// pub extern "C" fn stash(x: &'static i64) -> i64 { *x }
+/// pub fn stash(x: &'static i64) -> i64 { *x }
 /// ```
 ///
 /// ```
 /// use rust_lms::prelude::*;
 ///
 /// #[extern_fn]
-/// pub extern "C" fn read(x: &i64) -> i64 { *x }
+/// pub fn read(x: &i64) -> i64 { *x }
 /// ```
 ///
 /// # Safety
@@ -953,7 +953,7 @@ where
 /// use rust_lms::prelude::*;
 ///
 /// #[extern_fn]
-/// extern "C" fn two_args(_: i64, _: i64) {}
+/// fn two_args(_: i64, _: i64) {}
 ///
 /// fn main() {
 ///     let mut compiler = Compiler::new();
@@ -968,7 +968,7 @@ where
 /// use rust_lms::prelude::*;
 ///
 /// #[extern_fn]
-/// extern "C" fn takes_u64(_: u64) {}
+/// fn takes_u64(_: u64) {}
 ///
 /// fn main() {
 ///     let mut compiler = Compiler::new();
@@ -983,7 +983,7 @@ where
 /// use rust_lms::prelude::*;
 ///
 /// #[extern_fn]
-/// unsafe extern "C" fn read_pointer(_: *const i64) -> i64 { 0 }
+/// unsafe fn read_pointer(_: *const i64) -> i64 { 0 }
 ///
 /// fn main() {
 ///     let mut compiler = Compiler::new();
@@ -999,7 +999,7 @@ where
 /// use rust_lms::prelude::*;
 ///
 /// #[extern_fn]
-/// extern "C" fn read_borrow(value: &i64) -> i64 { *value }
+/// fn read_borrow(value: &i64) -> i64 { *value }
 ///
 /// fn main() {
 ///     let mut compiler = Compiler::new();
@@ -1009,22 +1009,6 @@ where
 /// }
 /// ```
 ///
-/// Rust slice references retain their reference metadata, but are excluded
-/// from the safe extern path because their C ABI is not stable:
-///
-/// ```compile_fail
-/// use rust_lms::prelude::*;
-///
-/// #[allow(improper_ctypes_definitions)]
-/// #[extern_fn]
-/// extern "C" fn slice_len(value: &[i64]) -> usize { value.len() }
-///
-/// fn require_safe<S: SafeExternFn>() {}
-///
-/// fn main() {
-///     require_safe::<SliceLenExtern>();
-/// }
-/// ```
 pub fn call_extern1<S, A, AType>(func: ExternRef<S>, arg: A) -> CallExtern1<S, A::Staged>
 where
     S: SafeExternFn<Args = (AType,)>,
@@ -1094,7 +1078,7 @@ where
 /// use rust_lms::prelude::*;
 ///
 /// #[extern_fn]
-/// extern "C" fn two_mut(_: &mut i64, _: &mut i64) {}
+/// fn two_mut(_: &mut i64, _: &mut i64) {}
 ///
 /// let mut compiler = Compiler::new();
 /// let function = compiler.extern_fn::<TwoMutExtern>();
@@ -1439,6 +1423,65 @@ where
         func,
         arg0: arg0.into_extern_arg(ArgToken(())),
         arg1: arg1.into_extern_arg(ArgToken(())),
+    }
+}
+
+// =============================================================================
+// Thunk helpers: a slice crosses the kernel boundary as its `(ptr, len)` pair
+// =============================================================================
+
+/// The kernel's slice argument at `arg`, a `(ptr, len)` pair, as a `&[T]`.
+///
+/// # Safety
+/// `arg` points at the `(ptr, len)` of a staged `SRef<Slice<T>>`: `len` initialized `T`s,
+/// shared for `'a`.
+#[doc(hidden)]
+pub unsafe fn slice_arg<'a, T>(arg: *const u8) -> &'a [T] {
+    // SAFETY: the caller's contract. A staged slice is a `FatSlice`'s `(ptr, len)`.
+    let pair = unsafe { arg.cast::<FatSlice<T>>().read() };
+    if pair.len == 0 {
+        // An empty staged slice may carry any address; `&[]` needs a non-null one.
+        return &[];
+    }
+    // SAFETY: the caller's contract.
+    unsafe { slice::from_raw_parts(pair.ptr, pair.len) }
+}
+
+/// [`slice_arg`] for a staged `SRefMut<Slice<T>>`, unique for `'a`.
+///
+/// # Safety
+/// As [`slice_arg`], and no other reference to the elements is used for `'a`.
+#[doc(hidden)]
+pub unsafe fn slice_mut_arg<'a, T>(arg: *const u8) -> &'a mut [T] {
+    // SAFETY: the caller's contract.
+    let pair = unsafe { arg.cast::<FatSliceMut<T>>().read() };
+    if pair.len == 0 {
+        return &mut [];
+    }
+    // SAFETY: the caller's contract.
+    unsafe { slice::from_raw_parts_mut(pair.ptr, pair.len) }
+}
+
+/// Write `value` at `out` as the `(ptr, len)` pair a kernel reads a slice result from.
+///
+/// # Safety
+/// `out` is valid for a 16-byte, 8-aligned write.
+#[doc(hidden)]
+pub unsafe fn slice_result<T>(out: *mut u8, value: &[T]) {
+    // SAFETY: the caller's contract.
+    unsafe { out.cast::<FatSlice<T>>().write(FatSlice::from_slice(value)) }
+}
+
+/// [`slice_result`] for a `&mut [T]`.
+///
+/// # Safety
+/// As [`slice_result`].
+#[doc(hidden)]
+pub unsafe fn slice_mut_result<T>(out: *mut u8, value: &mut [T]) {
+    // SAFETY: the caller's contract.
+    unsafe {
+        out.cast::<FatSliceMut<T>>()
+            .write(FatSliceMut::from_slice(value))
     }
 }
 

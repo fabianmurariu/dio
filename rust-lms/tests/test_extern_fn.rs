@@ -2,6 +2,7 @@
 
 use rust_lms::prelude::*;
 use rust_lms_derive::extern_fn;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 mod common;
 use common::for_each_backend;
@@ -12,61 +13,52 @@ use common::for_each_backend;
 
 /// Simple addition function
 #[extern_fn]
-#[unsafe(no_mangle)]
-pub extern "C" fn ext_add(x: i64, y: i64) -> i64 {
+pub fn ext_add(x: i64, y: i64) -> i64 {
     x + y
 }
 
 /// Simple multiplication
 #[extern_fn]
-#[unsafe(no_mangle)]
-pub extern "C" fn ext_mul(x: i64, y: i64) -> i64 {
+pub fn ext_mul(x: i64, y: i64) -> i64 {
     x * y
 }
 
 /// Square a number
 #[extern_fn]
-#[unsafe(no_mangle)]
-pub extern "C" fn ext_square(x: i64) -> i64 {
+pub fn ext_square(x: i64) -> i64 {
     x * x
 }
 
 /// Function with no return value
 #[extern_fn]
-#[unsafe(no_mangle)]
-pub extern "C" fn ext_noop() {
+pub fn ext_noop() {
     // Do nothing
 }
 
 /// # Safety
 /// An unsafe callback must use `call_extern1_unchecked`.
 #[extern_fn]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ext_read_i64(ptr: *const i64) -> i64 {
+pub unsafe fn ext_read_i64(ptr: *const i64) -> i64 {
     unsafe { *ptr }
 }
 
 /// A safe shared-reference callback retains a staged `SRef` signature.
 #[extern_fn]
-#[unsafe(no_mangle)]
-pub extern "C" fn ext_read_ref(value: &i64) -> i64 {
+pub fn ext_read_ref(value: &i64) -> i64 {
     *value
 }
 
 /// A safe mutable-reference callback retains a staged `SRefMut` signature.
 #[extern_fn]
-#[unsafe(no_mangle)]
-pub extern "C" fn ext_add_assign(value: &mut i64, delta: i64) -> i64 {
+pub fn ext_add_assign(value: &mut i64, delta: i64) -> i64 {
     *value += delta;
     *value
 }
 
-/// Slice references preserve their pointer-and-length signature, but are not
-/// considered safe extern calls because Rust does not define their C ABI.
-#[allow(improper_ctypes_definitions)]
+/// A slice reference crosses as its `(ptr, len)` pair; the thunk rebuilds it, so the
+/// call is safe.
 #[extern_fn]
-#[unsafe(no_mangle)]
-pub extern "C" fn ext_ref_slice_len(data: &[i64]) -> usize {
+pub fn ext_ref_slice_len(data: &[i64]) -> usize {
     data.len()
 }
 
@@ -76,22 +68,20 @@ pub extern "C" fn ext_ref_slice_len(data: &[i64]) -> usize {
 
 /// Sum elements of a slice
 #[extern_fn]
-#[unsafe(no_mangle)]
-pub extern "C" fn ext_sum_slice(data: FatSlice<i64>) -> i64 {
-    unsafe { data.as_slice().iter().sum() }
+pub fn ext_sum_slice(data: &[i64]) -> i64 {
+    data.iter().sum()
+}
+
+/// Double every element in place.
+#[extern_fn]
+pub fn ext_double_slice(data: &mut [i64]) {
+    data.iter_mut().for_each(|x| *x *= 2);
 }
 
 /// Get length of slice
 #[extern_fn]
-#[unsafe(no_mangle)]
-pub extern "C" fn ext_slice_len(data: FatSlice<i64>) -> i64 {
+pub fn ext_slice_len(data: FatSlice<i64>) -> i64 {
     data.len() as i64
-}
-
-#[extern_fn]
-#[unsafe(no_mangle)]
-pub extern "C" fn ext_identity_slice(data: FatSlice<i64>) -> FatSlice<i64> {
-    data
 }
 
 // =============================================================================
@@ -114,7 +104,7 @@ fn test_extern_marker_carries_the_complete_signature() {
 
     fn assert_slice_signature<S>()
     where
-        S: ExternFn<Args = (RawSlice<i64>,), Ret = i64> + SafeExternFn,
+        S: ExternFn<Args = (SRef<Slice<i64>>,), Ret = i64> + SafeExternFn,
     {
     }
 
@@ -132,7 +122,7 @@ fn test_extern_marker_carries_the_complete_signature() {
 
     fn assert_ref_slice_signature<S>()
     where
-        S: ExternFn<Args = (SRef<Slice<i64>>,), Ret = u64>,
+        S: ExternFn<Args = (SRef<Slice<i64>>,), Ret = u64> + SafeExternFn,
     {
     }
 
@@ -182,14 +172,13 @@ fn test_extern_slice_reference_uses_split_parameter_values() {
     for_each_backend(|mut compiler| {
         let len = compiler.extern_fn::<ExtRefSliceLenExtern>();
         let test_fn = compiler.fun1("ref_slice_len", |_ctx, data: Var<SRef<Slice<i64>>>| {
-            // SAFETY: `data` is a valid shared slice reference. This call is
-            // unchecked only because Rust slice references have no stable C ABI.
-            unsafe { call_extern1_unchecked(len, data) }
+            call_extern1(len, data)
         });
 
         let compiled = compiler.compile(test_fn).expect("compilation failed");
         let data = [3i64, 5, 8, 13];
         assert_eq!(compiled.call(&data), 4);
+        assert_eq!(compiled.call(&[]), 0);
     });
 }
 
@@ -295,21 +284,32 @@ fn test_extern_fn_sum_slice() {
     for_each_backend(|mut compiler| {
         let sum_fn = compiler.extern_fn::<ExtSumSliceExtern>();
 
-        // Function that takes a FatSlice and returns the sum
-        let test_fn = compiler.fun1("test", |_ctx, data: Var<RawSlice<i64>>| {
+        let test_fn = compiler.fun1("test", |_ctx, data: Var<SRef<Slice<i64>>>| {
             call_extern1(sum_fn, data)
         });
 
         let compiled = compiler.compile(test_fn).expect("compilation failed");
         let f = compiled.as_fn();
 
-        let data = [1i64, 2, 3, 4, 5];
-        let fat_slice = FatSlice::from_slice(&data);
-        assert_eq!(f.call(fat_slice), 15); // 1+2+3+4+5 = 15
+        assert_eq!(f.call(&[1i64, 2, 3, 4, 5]), 15);
+        assert_eq!(f.call(&[10i64, 20, 30]), 60);
+    });
+}
 
-        let data2 = [10i64, 20, 30];
-        let fat_slice2 = FatSlice::from_slice(&data2);
-        assert_eq!(f.call(fat_slice2), 60); // 10+20+30 = 60
+/// A unique slice is reborrowed for the call, so it can be passed twice in a row.
+#[test]
+fn test_extern_fn_mut_slice_reborrows() {
+    for_each_backend(|mut compiler| {
+        let double = compiler.extern_fn::<ExtDoubleSliceExtern>();
+        let test_fn = compiler.fun1("twice", |ctx, mut data: Var<SRefMut<Slice<i64>>>| {
+            ctx.emit(call_extern1(double, &mut data));
+            call_extern1(double, &mut data)
+        });
+
+        let compiled = compiler.compile(test_fn).expect("compilation failed");
+        let mut data = [1i64, 2, 3];
+        compiled.call(&mut data);
+        assert_eq!(data, [4, 8, 12]);
     });
 }
 
@@ -335,24 +335,6 @@ fn test_extern_fn_slice_len() {
     });
 }
 
-#[test]
-fn test_extern_call_preserves_fat_slice_return() {
-    for_each_backend(|mut compiler| {
-        let identity = compiler.extern_fn::<ExtIdentitySliceExtern>();
-        let test_fn = compiler.fun1("identity_len", |ctx, data: Var<RawSlice<i64>>| {
-            // A returned `FatSlice` is a borrow staged code cannot track, so the
-            // extern is not `SafeExternFn`: `data` is live for this call.
-            let returned: Var<RawSlice<i64>> =
-                ctx.bind(unsafe { call_extern1_unchecked(identity, data) });
-            returned.len()
-        });
-
-        let compiled = compiler.compile(test_fn).expect("compilation failed");
-        let data = [1i64, 2, 3];
-        assert_eq!(compiled.call(FatSlice::from_slice(&data)), 3);
-    });
-}
-
 // =============================================================================
 // from_fn: a pull-based source that reports its own exhaustion
 // =============================================================================
@@ -362,38 +344,25 @@ const STREAM: [i64; 4] = [5, 7, 11, 13];
 /// One host-side cursor per test: these are process globals and the test
 /// harness runs tests in parallel, so sharing one between two tests would let
 /// them observe each other's pulls.
-static mut DRAIN_CURSOR: usize = 0;
-static mut CAPPED_CURSOR: usize = 0;
+static DRAIN_CURSOR: AtomicUsize = AtomicUsize::new(0);
+static CAPPED_CURSOR: AtomicUsize = AtomicUsize::new(0);
+
+/// The next value of `STREAM` at `cursor`, or the `0` sentinel once drained.
+fn pull(cursor: &AtomicUsize) -> i64 {
+    let at = cursor.fetch_add(1, Ordering::Relaxed);
+    STREAM.get(at).copied().unwrap_or(0)
+}
 
 /// Returns the next value, or the `0` sentinel once drained — the shape an FFI
 /// stream callback has.
 #[extern_fn]
-#[unsafe(no_mangle)]
-pub extern "C" fn drain_next() -> i64 {
-    // SAFETY: only `from_fn_pulls_until_the_sentinel` touches this cursor, and
-    // it drives one kernel at a time.
-    unsafe {
-        if DRAIN_CURSOR >= STREAM.len() {
-            return 0;
-        }
-        let v = STREAM[DRAIN_CURSOR];
-        DRAIN_CURSOR += 1;
-        v
-    }
+pub fn drain_next() -> i64 {
+    pull(&DRAIN_CURSOR)
 }
 
 #[extern_fn]
-#[unsafe(no_mangle)]
-pub extern "C" fn capped_next() -> i64 {
-    // SAFETY: only `from_fn_producer_can_break_before_pulling` touches this one.
-    unsafe {
-        if CAPPED_CURSOR >= STREAM.len() {
-            return 0;
-        }
-        let v = STREAM[CAPPED_CURSOR];
-        CAPPED_CURSOR += 1;
-        v
-    }
+pub fn capped_next() -> i64 {
+    pull(&CAPPED_CURSOR)
 }
 
 /// `from_fn` drives the loop until the producer yields `None`, with no length
@@ -415,8 +384,8 @@ fn from_fn_pulls_until_the_sentinel() {
         });
         let compiled = compiler.compile(f).expect("compile");
 
-        // SAFETY: this test owns `DRAIN_CURSOR`; reset before each backend run.
-        unsafe { DRAIN_CURSOR = 0 };
+        // Reset before each backend run.
+        DRAIN_CURSOR.store(0, Ordering::Relaxed);
         assert_eq!(compiled.call(), 36); // 5 + 7 + 11 + 13
     });
 }
@@ -444,12 +413,11 @@ fn from_fn_producer_can_break_before_pulling() {
         });
         let compiled = compiler.compile(f).expect("compile");
 
-        // SAFETY: this test owns `CAPPED_CURSOR`.
-        unsafe { CAPPED_CURSOR = 0 };
+        CAPPED_CURSOR.store(0, Ordering::Relaxed);
         // Cap of 2 stops after 5 + 7, leaving 11 and 13 unread.
         assert_eq!(compiled.call(2), 12);
-        // SAFETY: as above — the cursor proves only two items were pulled.
-        assert_eq!(unsafe { CAPPED_CURSOR }, 2);
+        // The cursor proves only two items were pulled.
+        assert_eq!(CAPPED_CURSOR.load(Ordering::Relaxed), 2);
     });
 }
 
@@ -461,7 +429,7 @@ fn from_fn_producer_can_break_before_pulling() {
 /// generated `GenericDoubleExtern<T>` gets its own monomorphic thunk. `T` is
 /// used directly as a parameter type, so it must be `StagedType` itself.
 #[extern_fn]
-pub extern "C" fn generic_double<T: StagedType + Copy + Into<i64>>(x: T) -> i64 {
+pub fn generic_double<T: StagedType + Copy + Into<i64>>(x: T) -> i64 {
     2 * x.into()
 }
 

@@ -162,10 +162,18 @@ unsafe impl<T: StagedType> RuntimeResult for COptionType<T> {
 /// Staged type for `Option<&T>` using niche optimization.
 ///
 /// Single i64 value: null = None, non-null = Some(&T)
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct OptRefType<T: StagedType> {
     _phantom: PhantomData<*const T>,
 }
+
+// A phantom, so `Copy` whatever `T` is (as `SRef`).
+impl<T: StagedType> Clone for OptRefType<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<T: StagedType> Copy for OptRefType<T> {}
 
 unsafe impl<T: StagedType> StagedType for OptRefType<T> {
     /// Null is `None`; the safe, lifetime-bounded view is
@@ -176,6 +184,9 @@ unsafe impl<T: StagedType> StagedType for OptRefType<T> {
         ScalarType::Ptr
     }
 }
+
+// SAFETY: an `Option<&T>` is `Copy`: a shared reference may be duplicated.
+unsafe impl<T: StagedType> crate::types::CopyType for OptRefType<T> {}
 
 unsafe impl<T> RuntimeParam for OptRefType<T>
 where

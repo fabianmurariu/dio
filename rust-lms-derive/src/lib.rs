@@ -1176,6 +1176,26 @@ fn rust_type_to_staged_type(ty: &Type) -> Result<proc_macro2::TokenStream, Strin
                     return Err("FatSliceMut requires a type argument".to_string());
                 }
 
+                // `Option<&T>` / `Option<&mut T>`: a pointer that may be null.
+                if ident == "Option"
+                    && let syn::PathArguments::AngleBracketed(args) = &segment.arguments
+                    && let Some(syn::GenericArgument::Type(Type::Reference(r))) = args.args.first()
+                {
+                    if matches!(&*r.elem, Type::Slice(_)) {
+                        return Err("Option<&[T]> is not supported".to_string());
+                    }
+                    let elem_ty = &r.elem;
+                    return Ok(if r.mutability.is_some() {
+                        quote! {
+                            ::rust_lms::option::OptMutRefType<::rust_lms::opaque::Opaque<#elem_ty>>
+                        }
+                    } else {
+                        quote! {
+                            ::rust_lms::option::OptRefType<::rust_lms::opaque::Opaque<#elem_ty>>
+                        }
+                    });
+                }
+
                 // Assume it's a custom struct type that implements StagedType
                 return Ok(quote! { #path });
             }
@@ -1202,6 +1222,9 @@ fn rust_type_to_staged_type(ty: &Type) -> Result<proc_macro2::TokenStream, Strin
             // marker now retains Rust's shared/unique distinction.
             if let Type::Slice(slice_ty) = elem_ty {
                 let inner_ty = &*slice_ty.elem;
+                if !matches!(inner_ty, Type::Path(_) | Type::Ptr(_)) {
+                    return Err("a slice's elements must be values or raw pointers".to_string());
+                }
                 let inner_staged = rust_type_to_staged_type(inner_ty)?;
 
                 if type_ref.mutability.is_some() {
@@ -1242,64 +1265,27 @@ fn rust_type_to_staged_type(ty: &Type) -> Result<proc_macro2::TokenStream, Strin
     }
 }
 
-/// Attribute macro for external `extern "C"` functions.
-///
-/// This macro generates a type that implements `ExternFn`, which provides
-/// all metadata needed to register and call the function from JIT code.
-///
-/// # Requirements
-///
-/// - The function MUST be `extern "C"`
-/// - The function SHOULD have `#[no_mangle]` to ensure the symbol is exported
-/// - All parameter and return types must be FFI-safe
-///
-/// # Supported Types
-///
-/// - Primitives: `i8`, `u8`, `i16`, `u16`, `i32`, `u32`, `i64`, `u64`, `f32`, `f64`, `bool`
-/// - Pointers: `*const T`, `*mut T`
-/// - References: `&T`, `&mut T` (preserved as staged shared/unique references)
-/// - Slices: `&[T]`, `&mut [T]` (preserved in metadata but not classified as
-///   safe C ABI; prefer `FatSlice<T>` / `FatSliceMut<T>`)
-/// - Option: `COption<T>`
-/// - Fat slices: `FatSlice<T>`, `FatSliceMut<T>`
-/// - Custom structs: Any `#[repr(C)]` struct with `derive(StagedType)`
-///
-/// # Generic functions
-///
-/// Type parameters (not lifetime or const parameters) are supported: they become
-/// parameters of the marker, and each instantiation gets its own monomorphic
-/// thunk. A type parameter used directly as a parameter or return type must be
-/// bounded by `StagedType` in the function's own bounds; behind a reference
-/// (`&mut Slot<R>`, staged as `SRefMut<Opaque<Slot<R>>>`) it needs no such bound.
-///
-/// ```ignore
-/// #[extern_fn]
-/// pub extern "C" fn widen<T: StagedType + Copy + Into<i64>>(x: T) -> i64 {
-///     x.into()
-/// }
-/// // Usage: compiler.extern_fn::<WidenExtern<i32>>()
-/// ```
-///
-/// # Example
-///
-/// ```ignore
-/// use rust_lms_derive::extern_fn;
-/// use rust_lms::ffi::FatSlice;
-///
-/// #[extern_fn]
-/// #[no_mangle]
-/// pub extern "C" fn sum_array(data: FatSlice<i64>) -> i64 {
-///     unsafe { data.as_slice().iter().sum() }
-/// }
-///
-/// // This generates:
-/// // pub struct SumArrayExtern;
-/// // unsafe impl ExternFn for SumArrayExtern { ... }
-///
-/// // Usage:
-/// // let sum_fn = compiler.extern_fn::<SumArrayExtern>();
-/// // let result = call_extern1(sum_fn, slice_arg);
-/// ```
+/// `&[T]` / `&mut [T]`: the element type, and whether it is unique.
+fn slice_elem(ty: &Type) -> Option<(&Type, bool)> {
+    match ty {
+        Type::Reference(r) => match &*r.elem {
+            Type::Slice(slice) => Some((&*slice.elem, r.mutability.is_some())),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// `Option<&T>` / `Option<&mut T>`.
+fn optional_ref(ty: &Type) -> bool {
+    let Type::Path(path) = ty else { return false };
+    path.path.segments.last().is_some_and(|segment| {
+        segment.ident == "Option"
+            && matches!(&segment.arguments, syn::PathArguments::AngleBracketed(args)
+                if matches!(args.args.first(), Some(syn::GenericArgument::Type(Type::Reference(_)))))
+    })
+}
+
 /// The first lifetime other than `'_` that a fn signature names: in its generics, its
 /// parameter types or its return type.
 fn named_lifetime(sig: &syn::Signature) -> Option<syn::Lifetime> {
@@ -1336,23 +1322,76 @@ fn named_lifetime(sig: &syn::Signature) -> Option<syn::Lifetime> {
         .or_else(|| scan(sig.output.to_token_stream()))
 }
 
+/// Make a Rust fn callable from staged code.
+///
+/// Generates a marker type (`my_fn` -> `MyFnExtern`) that implements `ExternFn`, and an
+/// `extern "C"` thunk the kernel calls: it reads each argument out of the kernel's memory,
+/// calls the fn, and writes its result back. So the target is an ordinary `fn`: no
+/// `extern "C"`, no `#[no_mangle]` (an `extern "C"` fn is accepted too).
+///
+/// # Supported types
+///
+/// - Primitives: `i8`..`u64`, `i128`, `u128`, `f32`, `f64`, `bool`, `usize`, `isize`
+/// - Pointers: `*const T`, `*mut T` (the fn must be `unsafe` to read through them)
+/// - References: `&T`, `&mut T` (staged as `SRef`/`SRefMut<Opaque<T>>`)
+/// - Slices: `&[T]`, `&mut [T]` (staged as `SRef`/`SRefMut<Slice<T>>`; they cross as a
+///   `(ptr, len)` pair and the thunk rebuilds the slice)
+/// - Results only: `Option<&T>`, `Option<&mut T>` (null is `None`)
+/// - `COption<T>`, `FatSlice<T>`, `FatSliceMut<T>`
+/// - `#[repr(C)]` structs with `derive(StagedType)`
+///
+/// # Safety classes
+///
+/// - A safe fn is a `SafeExternFn`: `call_externN` calls it.
+/// - A safe fn whose result borrows from its arguments (`&T`, `&[T]`, `Option<&T>`, a
+///   `'_` path) is a `LendingExternFn`: a kernel takes the result through `ctx.lend1`.
+/// - An `unsafe fn`, and one returning a `FatSlice`, need `call_externN_unchecked`.
+///
+/// A signature may not name a lifetime (`&'static T`, `fn f<'a>`): a staged argument
+/// lives only for the call.
+///
+/// # Generic functions
+///
+/// Type parameters (not lifetime or const parameters) are supported: they become
+/// parameters of the marker, and each instantiation gets its own monomorphic
+/// thunk. A type parameter used directly as a parameter or return type must be
+/// bounded by `StagedType` in the function's own bounds; behind a reference
+/// (`&mut Slot<R>`, staged as `SRefMut<Opaque<Slot<R>>>`) it needs no such bound.
+///
+/// ```ignore
+/// #[extern_fn]
+/// pub fn widen<T: StagedType + Copy + Into<i64>>(x: T) -> i64 {
+///     x.into()
+/// }
+/// // Usage: compiler.extern_fn::<WidenExtern<i32>>()
+/// ```
+///
+/// # Example
+///
+/// ```ignore
+/// #[extern_fn]
+/// pub fn sum_array(data: &[i64]) -> i64 {
+///     data.iter().sum()
+/// }
+///
+/// let sum = compiler.extern_fn::<SumArrayExtern>();
+/// let total = ctx.bind(call_extern1(sum, slice));
+/// ```
 #[proc_macro_attribute]
 pub fn extern_fn(_attr: TokenStream, item: TokenStream) -> TokenStream {
     let input = parse_macro_input!(item as ItemFn);
 
-    // Verify it's extern "C"
-    let is_extern_c = input
-        .sig
-        .abi
-        .as_ref()
-        .and_then(|abi| abi.name.as_ref())
-        .map(|name| name.value() == "C")
-        .unwrap_or(false);
-
-    if !is_extern_c {
+    // The target is called by a generated `extern "C"` thunk, so it is an ordinary Rust
+    // fn; `extern "C"` is accepted (a symbol that is also exported), no other ABI is.
+    if let Some(abi) = &input.sig.abi
+        && abi
+            .name
+            .as_ref()
+            .is_some_and(|name| name.value() != "C" && name.value() != "Rust")
+    {
         return syn::Error::new_spanned(
-            &input.sig.abi,
-            "#[extern_fn] can only be used on extern \"C\" functions",
+            abi,
+            "#[extern_fn] targets are plain Rust fns (or extern \"C\")",
         )
         .to_compile_error()
         .into();
@@ -1503,33 +1542,22 @@ pub fn extern_fn(_attr: TokenStream, item: TokenStream) -> TokenStream {
         quote! { (#(#param_staged_types,)*) }
     };
 
-    // A returned `FatSlice`/`FatSliceMut` is a borrow too: staged code could hold it
-    // past a later call that frees its buffer and hand it to a safe slice parameter.
+    // A returned `FatSlice`/`FatSliceMut` is a borrow staged code cannot track: it could
+    // hold it past a later call that frees its buffer. Return `&[T]` instead, which lends.
     let returns_fat_slice = |ty: &Type| {
         matches!(ty, Type::Path(p) if p.path.segments.last().is_some_and(|s| {
             s.ident == "FatSlice" || s.ident == "FatSliceMut"
         }))
     };
-    let has_reference_return = matches!(
-        &input.sig.output,
-        ReturnType::Type(_, ty) if matches!(&**ty, Type::Reference(_)) || returns_fat_slice(ty)
-    );
-    let has_slice_reference_param = input.sig.inputs.iter().any(|arg| {
-        matches!(
-            arg,
-            FnArg::Typed(pat_type)
-                if matches!(
-                    &*pat_type.ty,
-                    Type::Reference(reference) if matches!(&*reference.elem, Type::Slice(_))
-                )
-        )
-    });
+    let return_ty = match &input.sig.output {
+        ReturnType::Type(_, ty) => Some(&**ty),
+        ReturnType::Default => None,
+    };
+    // A result that borrows from the reference arguments (`&T`, `&[T]`, `Option<&T>`, a
+    // `'_` path: the signature names no lifetime, so elision ties it to them).
+    let returns_borrow = returns_elided_path
+        || return_ty.is_some_and(|ty| matches!(ty, Type::Reference(_)) || optional_ref(ty));
 
-    // Reference parameters are safe once call_externN receives an SRef/SRefMut
-    // and performs a staged reborrow. Reference results remain unchecked until
-    // the staged result can carry provenance tied to the input call. Rust slice
-    // references are also excluded because they are not a stable C ABI.
-    //
     // A by-value argument is read out of the kernel's storage into the function, which
     // then owns it: only a `CopyType` value may be, or a kernel could hand away (and
     // the function drop, or keep) a value the host still owns. Higher-ranked, so a type
@@ -1546,30 +1574,24 @@ pub fn extern_fn(_attr: TokenStream, item: TokenStream) -> TokenStream {
         }
         None => quote! { where #static_bounds #(#by_value_copy)* },
     };
-    let has_reference_return = has_reference_return || returns_elided_path;
-    let returns_borrow = matches!(
-        &input.sig.output,
-        ReturnType::Type(_, ty) if matches!(&**ty, Type::Reference(_))
-    ) || returns_elided_path;
-    let safe_extern_impl = if input.sig.unsafety.is_none() && !has_slice_reference_param {
-        if !has_reference_return {
-            quote! {
-                unsafe impl #impl_generics ::rust_lms::ffi::SafeExternFn
-                    for #type_name #ty_generics #safe_where {}
-            }
+    // Reference and slice parameters are safe: `call_externN` receives an `SRef`/`SRefMut`
+    // and reborrows it for the call, and the thunk rebuilds a slice from its `(ptr, len)`.
+    let safe_extern_impl =
+        if input.sig.unsafety.is_some() || return_ty.is_some_and(returns_fat_slice) {
+            quote! {}
         } else if returns_borrow {
-            // Its result borrows from its reference arguments (elision: the signature
-            // names no lifetime), so a kernel takes it through a lend.
+            // Its result borrows from its reference arguments, so a kernel takes it through
+            // a lend.
             quote! {
                 unsafe impl #impl_generics ::rust_lms::ffi::LendingExternFn
                     for #type_name #ty_generics #safe_where {}
             }
         } else {
-            quote! {}
-        }
-    } else {
-        quote! {}
-    };
+            quote! {
+                unsafe impl #impl_generics ::rust_lms::ffi::SafeExternFn
+                    for #type_name #ty_generics #safe_where {}
+            }
+        };
 
     // The thunk reads each argument (and writes the result) as its declared Rust
     // type, so that type must be the runtime value of the staged type it maps to.
@@ -1584,7 +1606,14 @@ pub fn extern_fn(_attr: TokenStream, item: TokenStream) -> TokenStream {
         let Some(last) = type_path.path.segments.last() else {
             return false;
         };
-        let special = ["usize", "isize", "COption", "FatSlice", "FatSliceMut"];
+        let special = [
+            "usize",
+            "isize",
+            "COption",
+            "FatSlice",
+            "FatSliceMut",
+            "Option",
+        ];
         !special.iter().any(|name| last.ident == name)
             && !type_params
                 .iter()
@@ -1600,6 +1629,8 @@ pub fn extern_fn(_attr: TokenStream, item: TokenStream) -> TokenStream {
         })
         // The result as staged: a `'_` in it is `'static` (the same layout).
         .chain(return_staged_source.as_ref())
+        // A slice's elements are read as their declared type too.
+        .map(|ty| slice_elem(ty).map_or(ty, |(elem, _)| elem))
         .filter(|ty| self_mapped(ty))
         .map(|ty| quote! { __rust_lms_is_runtime_value::<#ty, #ty>(); })
         .collect();
@@ -1611,6 +1642,36 @@ pub fn extern_fn(_attr: TokenStream, item: TokenStream) -> TokenStream {
     let thunk_arg_ptrs: Vec<_> = (0..param_rust_types.len())
         .map(|index| format_ident!("__rust_lms_arg_ptr_{index}"))
         .collect();
+
+    // A slice crosses as its `(ptr, len)` pair: rebuilt here, not read as a `&[T]`,
+    // whose layout Rust does not fix.
+    let arg_reads: Vec<_> = (param_rust_types.iter())
+        .zip(&thunk_arg_ptrs)
+        .map(|(ty, ptr)| match slice_elem(ty) {
+            Some((elem, false)) => quote! { ::rust_lms::_internal::slice_arg::<#elem>(#ptr) },
+            Some((elem, true)) => quote! { ::rust_lms::_internal::slice_mut_arg::<#elem>(#ptr) },
+            None => quote! { #ptr.cast::<#ty>().read() },
+        })
+        .collect();
+    let result_write = match return_ty.and_then(slice_elem) {
+        Some((elem, false)) => quote! {
+            unsafe { ::rust_lms::_internal::slice_result::<#elem>(__rust_lms_output, __rust_lms_result) }
+        },
+        Some((elem, true)) => quote! {
+            unsafe {
+                ::rust_lms::_internal::slice_mut_result::<#elem>(__rust_lms_output, __rust_lms_result)
+            }
+        },
+        None => quote! {
+            if ::core::mem::size_of::<#return_rust_type>() != 0 {
+                unsafe {
+                    __rust_lms_output
+                        .cast::<#return_rust_type>()
+                        .write(__rust_lms_result);
+                }
+            }
+        },
+    };
 
     // Generate the output
     let expanded = quote! {
@@ -1634,20 +1695,12 @@ pub fn extern_fn(_attr: TokenStream, item: TokenStream) -> TokenStream {
             }
             #(#runtime_value_checks)*
             #(
-                let #thunk_args: #param_rust_types = unsafe {
-                    #thunk_arg_ptrs.cast::<#param_rust_types>().read()
-                };
+                let #thunk_args: #param_rust_types = unsafe { #arg_reads };
             )*
             let __rust_lms_result: #return_rust_type = unsafe {
                 #fn_name #turbofish (#(#thunk_args),*)
             };
-            if ::core::mem::size_of::<#return_rust_type>() != 0 {
-                unsafe {
-                    __rust_lms_output
-                        .cast::<#return_rust_type>()
-                        .write(__rust_lms_result);
-                }
-            }
+            #result_write
         }
 
         unsafe impl #impl_generics ::rust_lms::ffi::ExternFn

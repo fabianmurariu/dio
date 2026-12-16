@@ -106,8 +106,7 @@ impl Compiler {
     /// use rust_lms_derive::extern_fn;
     ///
     /// #[extern_fn]
-    /// #[no_mangle]
-    /// pub extern "C" fn my_add(x: i64, y: i64) -> i64 {
+    /// pub fn my_add(x: i64, y: i64) -> i64 {
     ///     x + y
     /// }
     ///

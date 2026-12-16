@@ -16,14 +16,12 @@ pub struct Graph {
 }
 
 #[extern_fn]
-#[unsafe(no_mangle)]
-pub extern "C" fn graph_node_count(g: &Graph) -> u64 {
+pub fn graph_node_count(g: &Graph) -> u64 {
     g.nodes.len() as u64
 }
 
 #[extern_fn]
-#[unsafe(no_mangle)]
-pub extern "C" fn graph_push_node(g: &mut Graph, id: u64) {
+pub fn graph_push_node(g: &mut Graph, id: u64) {
     g.nodes.push(id);
 }
 

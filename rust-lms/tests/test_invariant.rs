@@ -97,8 +97,7 @@ fn invariant_reads_in_loops_compute_the_same() {
 }
 
 #[rust_lms_derive::extern_fn]
-#[unsafe(no_mangle)]
-pub extern "C" fn ext_invariant_add(x: i64, y: i64) -> i64 {
+pub fn ext_invariant_add(x: i64, y: i64) -> i64 {
     x + y
 }
 

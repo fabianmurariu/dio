@@ -74,49 +74,49 @@ pub struct MixedSmall {
 }
 
 #[extern_fn]
-pub extern "C" fn echo_partial(value: PartialWord) -> PartialWord {
+pub fn echo_partial(value: PartialWord) -> PartialWord {
     value
 }
 
 #[extern_fn]
-pub extern "C" fn echo_float_pair(value: FloatPair) -> FloatPair {
+pub fn echo_float_pair(value: FloatPair) -> FloatPair {
     value
 }
 
 #[extern_fn]
-pub extern "C" fn echo_aligned(value: Aligned16) -> Aligned16 {
+pub fn echo_aligned(value: Aligned16) -> Aligned16 {
     value
 }
 
 #[extern_fn]
-pub extern "C" fn echo_nested(value: Nested) -> Nested {
+pub fn echo_nested(value: Nested) -> Nested {
     value
 }
 
 #[extern_fn]
-pub extern "C" fn echo_large(value: Large) -> Large {
+pub fn echo_large(value: Large) -> Large {
     value
 }
 
 #[extern_fn]
-pub extern "C" fn echo_byte1(value: Byte1) -> Byte1 {
+pub fn echo_byte1(value: Byte1) -> Byte1 {
     value
 }
 
 #[extern_fn]
-pub extern "C" fn echo_word4(value: Word4) -> Word4 {
+pub fn echo_word4(value: Word4) -> Word4 {
     value
 }
 
 #[extern_fn]
-pub extern "C" fn echo_mixed_small(value: MixedSmall) -> MixedSmall {
+pub fn echo_mixed_small(value: MixedSmall) -> MixedSmall {
     value
 }
 
 static UNIT_CALLS: AtomicUsize = AtomicUsize::new(0);
 
 #[extern_fn]
-pub extern "C" fn record_unit_call() {
+pub fn record_unit_call() {
     UNIT_CALLS.fetch_add(1, Ordering::SeqCst);
 }
 

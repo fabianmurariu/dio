@@ -498,8 +498,7 @@ impl<'l> StagedRun<'l> {
 /// A new entry of `hash` in `table`, linked into its chain: the insert of
 /// [`StagedTable::find_or_insert`], taken once per new key.
 #[extern_fn]
-#[unsafe(no_mangle)]
-pub extern "C" fn chained_table_insert(table: &mut ChainedTable, hash: u64) -> *mut Record {
+pub fn chained_table_insert(table: &mut ChainedTable, hash: u64) -> *mut Record {
     table.insert(hash)
 }
 

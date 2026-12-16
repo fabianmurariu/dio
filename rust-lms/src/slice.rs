@@ -222,8 +222,7 @@ where
 /// use rust_lms::prelude::*;
 ///
 /// #[extern_fn]
-/// #[no_mangle]
-/// pub extern "C" fn doc_sum(data: FatSlice<i64>) -> i64 {
+/// pub fn doc_sum(data: FatSlice<i64>) -> i64 {
 ///     unsafe { data.as_slice().iter().sum() }
 /// }
 ///

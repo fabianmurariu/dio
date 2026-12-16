@@ -931,10 +931,9 @@ impl Var<Str> {
 /// The number of characters of valid UTF-8: the bytes that are not continuation bytes.
 /// For a [`Str`] longer than [`MAX_INLINE_LEN`]; see [`Var::len`].
 #[extern_fn]
-#[unsafe(no_mangle)]
 // Not `pub`: a safe host call with a stale `FatSlice` would read freed bytes. Staged
 // code reaches it through `Utf8LenExtern`.
-extern "C" fn utf8_len(bytes: FatSlice<u8>) -> u64 {
+fn utf8_len(bytes: FatSlice<u8>) -> u64 {
     // SAFETY: `bytes` is a valid `(ptr, len)` produced by staged code for the call.
     let bytes = unsafe { bytes.as_slice() };
     bytes.iter().filter(|&&b| (b as i8) >= -0x40).count() as u64

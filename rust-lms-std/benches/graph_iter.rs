@@ -140,36 +140,36 @@ type G = SRef<Opaque<Graph>>;
 
 /// `slice_ffi`: a node's neighbours as a slice into the CSR arrays.
 #[extern_fn]
-pub extern "C" fn nbrs_slice(g: &Graph, n: u64) -> FatSlice<u64> {
-    FatSlice::from_slice(g.nbrs(n))
+pub fn nbrs_slice(g: &Graph, n: u64) -> &[u64] {
+    g.nbrs(n)
 }
 
 /// `slice_ffi` (window): the matching `ts` slice.
 #[extern_fn]
-pub extern "C" fn ts_slice(g: &Graph, n: u64) -> FatSlice<u64> {
-    FatSlice::from_slice(&g.ts[g.range(n)])
+pub fn ts_slice(g: &Graph, n: u64) -> &[u64] {
+    &g.ts[g.range(n)]
 }
 
 #[extern_fn]
-pub extern "C" fn reused_nbrs(g: &Graph, n: u64, slot: &mut SlotInit<u64>) {
+pub fn reused_nbrs(g: &Graph, n: u64, slot: &mut SlotInit<u64>) {
     // SAFETY: the kernels only read the graph, which outlives every kernel call.
     unsafe { slot.emplace_borrowed(g.nbrs(n).iter().copied()) };
 }
 
 #[extern_fn]
-pub extern "C" fn reused_window(g: &Graph, n: u64, slot: &mut SlotInit<u64>) {
+pub fn reused_window(g: &Graph, n: u64, slot: &mut SlotInit<u64>) {
     // SAFETY: as in `reused_nbrs`.
     unsafe { slot.emplace_borrowed(g.window_nbrs(n)) };
 }
 
 #[extern_fn]
-pub extern "C" fn chunked_nbrs(g: &Graph, n: u64, slot: &mut ChunkStart<u64>) {
+pub fn chunked_nbrs(g: &Graph, n: u64, slot: &mut ChunkStart<u64>) {
     // SAFETY: the kernels only read the graph, which outlives every kernel call.
     unsafe { slot.start_borrowed(g.nbrs(n).iter().copied()) };
 }
 
 #[extern_fn]
-pub extern "C" fn chunked_window(g: &Graph, n: u64, slot: &mut ChunkStart<u64>) {
+pub fn chunked_window(g: &Graph, n: u64, slot: &mut ChunkStart<u64>) {
     // SAFETY: as in `chunked_nbrs`.
     unsafe { slot.start_borrowed(g.window_nbrs(n)) };
 }
@@ -264,25 +264,14 @@ struct SliceFfi {
 }
 
 impl Nbrs for SliceFfi {
-    fn nbrs(&self, ctx: &Ctx, n: Var<u64>) -> impl StagedIterator<Item = u64> + '_ {
-        // SAFETY: the returned slice points into the graph, which outlives the call and
-        // is not mutated during it.
-        let s = ctx.bind(unsafe { call_extern2_unchecked(self.nbrs, self.g, n).assume_shared() });
-        s.staged_iter()
+    fn nbrs(&self, _ctx: &Ctx, n: Var<u64>) -> impl StagedIterator<Item = u64> + '_ {
+        lent_slice_iter2(self.nbrs, self.g, n)
     }
 
-    fn window_nbrs(&self, ctx: &Ctx, n: Var<u64>) -> impl StagedIterator<Item = u64> + '_ {
-        // SAFETY: both slices point into the graph, which outlives the call and is not
-        // mutated during it.
-        let (s, t) = unsafe {
-            (
-                ctx.bind(call_extern2_unchecked(self.nbrs, self.g, n).assume_shared()),
-                ctx.bind(call_extern2_unchecked(self.ts, self.g, n).assume_shared()),
-            )
-        };
-        // Both slices have the node's degree as length: one shared counter.
-        s.staged_iter()
-            .zip(t)
+    fn window_nbrs(&self, _ctx: &Ctx, n: Var<u64>) -> impl StagedIterator<Item = u64> + '_ {
+        // Both slices have the node's degree as length.
+        lent_slice_iter2(self.nbrs, self.g, n)
+            .zip(lent_slice_iter2(self.ts, self.g, n))
             .filter(|_, e| lt(e.second(), WINDOW))
             .map(|_, e| e.first())
     }

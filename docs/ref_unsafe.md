@@ -558,8 +558,8 @@ Differences from the plan:
     borrows, by Rust's elision, from the one argument that has a lifetime. Such a fn,
     otherwise safe, is now a `LendingExternFn` (before, it was merely not a
     `SafeExternFn`, so only `call_externN_unchecked` could call it).
-  - **`ctx.lend1(f, &mut owner, |ctx, x: Lent<'b, T>| …)`** (and `lend2`, `lend_mut1/2`
-    for `&mut T` results, giving a `LentMut`). The owner is an argument of the same call
+  - **`ctx.lend1(f, &mut owner, |ctx, x: Lent<'b, T>| …)`** (and `lend2`; a `&mut T`
+    result gives a `LentMut`, and since M5 one `lend1`/`lend2` serves every result kind). The owner is an argument of the same call
     as the body, so the body cannot capture it: the borrow checker refuses. `Lent` is
     branded per body and is not `Staged`, so it cannot be stored, returned or written to
     memory; its variable belongs to the body's scope, so an expression over it used after
@@ -583,8 +583,8 @@ Differences from the plan:
     append-only chunks (the H11 fix), so its records stay valid for the call. An extern
     that returns a record (sql-gen's upsert) becomes a lend, or, with stable storage and
     M5.4's typed returns, an ordinary reference.
-  - **Not done:** lent slices (`&[T]` results; `Lent` needs `T: StagedType`, which
-    `Slice<T>` is not) and a `SchemaBatch` over a lent batch. Both are for the sql-gen
+  - **Not done in M4:** lent slices (`&[T]` results; `Lent` needs `T: StagedType`, which
+    `Slice<T>` is not; done in M5 as `LentSlice`) and a `SchemaBatch` over a lent batch. Both are for the sql-gen
     port: a batch's columns are reached by reference and its strings are byte views, so
     `SchemaBatch` would need the brand on `column` and on the views it reads.
   - Tests: `test_lend.rs` (a lent record filled in before the next push moves it, read
@@ -644,6 +644,58 @@ crate-private bitmap/validity views, and the descriptors are opaque, owned and l
 
 ### M5: FFI ergonomics (R6)
 
+**Status: done** (2026-12-16). Since M4 (8908d95), counted the same way: rust-lms +9,
+derive +2, rust-lms-std −1, arrow-lms 0, tests and benches −52. The library's small rise
+is the slice thunk helpers and their `SAFETY` contracts: `unsafe` moved out of every
+extern target into four helpers written once. Differences from the plan:
+
+- **Plain `fn` targets (item 1).** The generated `extern "C"` thunk already did the ABI
+  work, so the target is an ordinary Rust fn: `#[extern_fn] pub fn f(..)`. `extern "C"`
+  is still accepted (a symbol that is also exported); any other ABI is refused. 138
+  `#[unsafe(no_mangle)]`/`extern "C"` lines are gone from src, tests, benches and docs.
+  Without `no_mangle`, an extern can no longer collide with a libc symbol in merged
+  doctests (M4.8's `read` → `read_first`).
+- **Slice parameters (item 2).** `&[T]`/`&mut [T]` parameters are safe: the kernel's
+  `(ptr, len)` pair is rebuilt in the thunk (`_internal::slice_arg`/`slice_mut_arg`,
+  with an empty slice read as `&[]`, whatever its address), never read as a Rust fat
+  pointer, whose layout Rust does not fix. Not `FatSlice`: the parameter is the Rust
+  slice itself. The uniqueness of `&mut [T]` is the existing staged reborrow
+  (`call_extern1(f, &mut slice)`). Slice elements must be values or raw pointers.
+- **Atomics (item 3)** replace the `static mut` cursors in `test_extern_fn`.
+- **Typed returns (item 4).**
+  - `&[T]` results write their `(ptr, len)` through `_internal::slice_result`; the
+    extern is a `LendingExternFn`, and the lend's body gets a `LentSlice<'b, T>`: `len`,
+    `staged_iter` (by value, `T: ZeroValid`) and use as an `&[T]` argument.
+  - `Option<&T>` / `Option<&mut T>` results are `OptRefType`/`OptMutRefType<Opaque<T>>`
+    (null is `None`), lent as `LentOpt`/`LentOptMut`: `is_some`, `if_some(ctx, |ctx,
+    lent| …)`, `if_some_else`, `typed`.
+  - **One `lend1`/`lend2`** replaces `lend1`/`lend_mut1` and their two-argument twins: a
+    sealed `LendResult` trait maps the extern's result to the body's handle (`Lent`,
+    `LentMut`, `LentSlice`, `LentOpt`, `LentOptMut`). Its constructor takes the crate's
+    `ArgToken`, so only a lend makes one.
+  - **Lent slice iterators.** `lent_slice_iter1/2(producer, owner, ..)` returns a
+    `Lending<'o, _>` iterator over the slice an extern lends, as `iter1_lent` does for an
+    opaque iterator; with a `Copy` shared owner it nests in `flat_map`. The graph bench's
+    `slice_ffi` variant uses it instead of `FatSlice` results and
+    `call_extern2_unchecked(..).assume_shared()`.
+  - A returned `FatSlice` still needs `call_externN_unchecked`; the docs point to `&[T]`.
+  - `OptRefType` is now `CopyType` (and `Copy` whatever `T` is), as `SRef` is.
+- **Out-parameters (item 5).** Nothing to add: a thunk already writes any `StagedType`
+  result, `u128` and `#[repr(C)]` structs included, so `group_intern(.., out: *mut u128)`
+  becomes `-> u128`. A test (`a_wide_result_is_returned_by_value`) shows it.
+- Tests: `test_extern_fn` (safe `&[T]` and `&mut [T]` calls, the reborrow, atomics),
+  `test_lend` (a lent slice counted, iterated and passed on; `Option<&T>` and
+  `Option<&mut T>` results; a `u128` result), `slice_characterization` (the G6a cases now
+  call `&[T]` externs safely).
+
+Exit: `call_externN_unchecked` is used only with `unsafe fn` targets. **Met outside the
+library's own internals:** in tests and benches it remains only for `unsafe fn` targets
+(`ext_read_i64`, `str_index_find`) and the raw-descriptor characterization tests. Inside
+rust-lms and rust-lms-std it remains where the library calls its own thunks with
+arguments it builds (the opaque iterator's `Dyn` externs, the chunked iterator's slot).
+
+The plan, as written:
+
 1. `#[extern_fn]` accepts a plain `fn`; delete `#[unsafe(no_mangle)]`/`extern "C"` from
    every `#[extern_fn]` target in src and tests (keep them only where a symbol is really
    exported).
@@ -677,14 +729,15 @@ between the two commits with one method (`git grep` on non-comment lines): −12
 written once: the library counts barely move, while the callers' count falls by 39%. The M4 column adds the change from the M3 commit (09c1040): −9, +3, −9, −3, −99. M4
 moved host state into typed parameters: the callers' count falls by another 45%, and
 what remains in rust-lms-std and arrow-lms is mostly its record and table internals.
+The M5 column adds the change from the M4 commit (8908d95): +9, +2, −1, 0, −52.
 
 | | today | after M0 | M1 | M2 | M3 | M4 | M5 | target |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| rust-lms src | 513 | 516 | 502 | 377 | 381 | 372 | | ≤ 90 |
-| rust-lms-derive (templates) | 21 | 22 | 22 | 30 | 30 | 33 | | ≤ 20 |
-| rust-lms-std src | 82 | 82 | 80 | 75 | 71 | 62 | | ≤ 15 |
-| arrow-lms src | 61 | 61 | 62 | 56 | 58 | 55 | | ≤ 10 |
-| all tests + benches | 360 | 370 | 370 | 362 | 221 | 122 | | ≤ 20 |
+| rust-lms src | 513 | 516 | 502 | 377 | 381 | 372 | 381 | ≤ 90 |
+| rust-lms-derive (templates) | 21 | 22 | 22 | 30 | 30 | 33 | 35 | ≤ 20 |
+| rust-lms-std src | 82 | 82 | 80 | 75 | 71 | 62 | 61 | ≤ 15 |
+| arrow-lms src | 61 | 61 | 62 | 56 | 58 | 55 | 55 | ≤ 10 |
+| all tests + benches | 360 | 370 | 370 | 362 | 221 | 122 | 70 | ≤ 20 |
 
 What legitimately remains:
 
@@ -750,14 +803,14 @@ What it needs, and where the plan now provides it:
 | sql-gen pattern today | `unsafe` it forces | plan item |
 |---|---|---|
 | `GroupState`/`JoinState`/output columns baked as `*mut` (`group_ref`/`group_mut`, `SVec::from_raw_unchecked`); how many exist depends on the plan | `call_externN_unchecked` on every state call, `from_raw_unchecked` | M4.7 (done) one borrowed argument struct with `Option<&'a mut _>` fields, split by `into_fields`, unwrapped by `expect_mut_ref` |
-| `scan_next` returns `*const FfiBatch`, valid until the next `scan_next`; null = end | `batch_ref` (`ptr_as_ref` + `SchemaBatch::new`) | M4.8 (done) `ctx.lend1` scope (a lent `SchemaBatch` is still to do); M5.4 `Option<&T>` return; M4.5 entry tag check |
-| `group_upsert*` return `*mut u8` records, valid until the next upsert (the records buffer grows) | `layout.wrap(rec_ptr)` | M4.8 (done) `lend_mut*` for a record that may move, or stable record storage; extern returns a `RecordRef` (M5.4) |
+| `scan_next` returns `*const FfiBatch`, valid until the next `scan_next`; null = end | `batch_ref` (`ptr_as_ref` + `SchemaBatch::new`) | M4.8 (done) `ctx.lend1` scope (a lent `SchemaBatch` is still to do); M5.4 (done) `Option<&T>` return, lent as `LentOpt`; M4.5 entry tag check |
+| `group_upsert*` return `*mut u8` records, valid until the next upsert (the records buffer grows) | `layout.wrap(rec_ptr)` | M4.8 (done) `lend1` with a `&mut` result for a record that may move, or stable record storage; extern returns a `RecordRef` (M5.4) |
 | row loop: `array.value_unchecked(i)` + `validity().is_valid(i)` per column at the same `i` | 4 per column read | M3.7 batch-scoped `Idx<'batch>` |
-| join locators: count extern + base extern + `ptr_offset(base, i)` + `load_field_unchecked` | 5 | M5.4 extern returns `&[Locator]`; `staged_iter` + typed field `get` |
-| `group_records_base` + `group_len` (pointer and length from separate calls) | `layout.record(ctx, base, g)` | M5.4 extern returns a record array (ptr, len, layout) |
+| join locators: count extern + base extern + `ptr_offset(base, i)` + `load_field_unchecked` | 5 | M5.4 (done) extern returns `&[Locator]`, lent as `LentSlice`; `staged_iter` + typed field `get` |
+| `group_records_base` + `group_len` (pointer and length from separate calls) | `layout.record(ctx, base, g)` | M5.4 extern returns a record array (ptr, len, layout); not done: records with a run-time layout are not a `Slice<T>`, so this needs a record-array view in rust-lms-std |
 | `group_strings` returns a bare `*const ByteBuffer` (breaks G2) | `ByteView::from_parts` | M4.4 buffer table as a slice; checked `long_data` |
-| `group_intern(…, out: *mut u128)` + stack slot `store`/`load_mut` | 3 | M5.5 return value |
-| `#[unsafe(no_mangle)] pub extern "C"` on 15 externs | 15 | M5.1 |
+| `group_intern(…, out: *mut u128)` + stack slot `store`/`load_mut` | 3 | M5.5 (done) return value |
+| `#[unsafe(no_mangle)] pub extern "C"` on 15 externs | 15 | M5.1 (done) plain `fn` |
 
 One invariant must **stay** an `unsafe` claim: `runtime.rs` calls
 `std::str::from_utf8_unchecked` on `ByteView<Utf8>` bytes. That is sound only because

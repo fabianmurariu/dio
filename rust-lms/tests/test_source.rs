@@ -4,8 +4,7 @@ use rust_lms::prelude::*;
 use rust_lms_derive::extern_fn;
 
 #[extern_fn]
-#[unsafe(no_mangle)]
-pub extern "C" fn src_add(x: i64, y: i64) -> i64 {
+pub fn src_add(x: i64, y: i64) -> i64 {
     x + y
 }
 

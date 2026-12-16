@@ -8,7 +8,7 @@
 //!
 //! ```ignore
 //! #[extern_fn]
-//! pub extern "C" fn all_nodes(g: &Graph) -> OwnedIter<u64> {
+//! pub fn all_nodes(g: &Graph) -> OwnedIter<u64> {
 //!     OwnedIter::new(g.node_ids())                                // a `'static` iterator
 //! }
 //!
@@ -541,14 +541,12 @@ fn bind_handle<K: OpaqueIterKind, H: Staged<Out = K> + 'static>(
 /// pub struct Store { items: Vec<i64> }
 ///
 /// #[extern_fn]
-/// #[unsafe(no_mangle)]
-/// pub extern "C" fn items(store: &Store) -> BorrowedIter<'_, i64> {
+/// pub fn items(store: &Store) -> BorrowedIter<'_, i64> {
 ///     BorrowedIter::new(store.items.iter().copied())
 /// }
 ///
 /// #[extern_fn]
-/// #[unsafe(no_mangle)]
-/// pub extern "C" fn clear(store: &mut Store) { store.items.clear() }
+/// pub fn clear(store: &mut Store) { store.items.clear() }
 ///
 /// fn kernel(c: &mut Compiler) {
 ///     let (items, clear) = (c.extern_fn::<ItemsExtern>(), c.extern_fn::<ClearExtern>());
@@ -567,7 +565,7 @@ pub struct Lending<'o, I> {
 }
 
 impl<I> Lending<'_, I> {
-    fn new(iter: I) -> Self {
+    pub(crate) fn new(iter: I) -> Self {
         Self {
             iter,
             _borrow: PhantomData,

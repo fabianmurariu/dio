@@ -916,8 +916,7 @@ pub struct Totals {
 }
 
 #[extern_fn]
-#[unsafe(no_mangle)]
-pub extern "C" fn totals_add(totals: &mut Totals, x: i64) {
+pub fn totals_add(totals: &mut Totals, x: i64) {
     totals.sum += x;
     totals.rows += 1;
 }

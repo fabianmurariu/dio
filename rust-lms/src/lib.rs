@@ -85,6 +85,7 @@ pub mod types;
 /// Do not use directly.
 #[doc(hidden)]
 pub mod _internal {
+    pub use crate::ffi::{slice_arg, slice_mut_arg, slice_mut_result, slice_result};
     pub use crate::option::MayBeNull;
     pub use crate::r#struct::{DisjointField, Field, take_field};
 }
@@ -125,7 +126,10 @@ pub mod prelude {
             range, range_step, set_bits,
         },
         label::{Again, Label},
-        lend::{Lent, LentMut},
+        lend::{
+            LendResult, Lent, LentMut, LentOpt, LentOptMut, LentSlice, LentSliceIter,
+            lent_slice_iter1, lent_slice_iter2,
+        },
         num::{
             BitAnd, BitOp, BitOpKind, BitOr, BitXor, Bitcast, Bits, FloatNum, FloatPromote, Ge,
             Int, IntCast, IntNum, IntToFloat, Le, Ne, Num, Ordered, Shl, Shr, add, bitand, bitcast,

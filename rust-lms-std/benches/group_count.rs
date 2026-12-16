@@ -154,7 +154,7 @@ pub struct U64Index {
 
 /// The address of `key`'s count (then its sum), its record appended when new.
 #[extern_fn]
-pub extern "C" fn u64_index_find(index: &mut U64Index, key: u64) -> *mut u64 {
+pub fn u64_index_find(index: &mut U64Index, key: u64) -> *mut u64 {
     let U64Index {
         hasher,
         table,
@@ -196,12 +196,7 @@ fn str_key_hash(hasher: &DefaultHashBuilder, key: u64, view: u128) -> u64 {
 ///
 /// A long `view` is one of the input pool's, which is alive and no longer appended to.
 #[extern_fn]
-pub unsafe extern "C" fn str_index_find(
-    index: &mut StrIndex,
-    key: u64,
-    lo: u64,
-    hi: u64,
-) -> *mut u64 {
+pub unsafe fn str_index_find(index: &mut StrIndex, key: u64, lo: u64, hi: u64) -> *mut u64 {
     let view = (u128::from(hi) << 64) | u128::from(lo);
     let StrIndex {
         hasher,

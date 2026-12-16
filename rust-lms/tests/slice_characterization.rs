@@ -136,13 +136,10 @@ fn shared_param_internal_call_and_fat_return() {
     });
 }
 
-/// The half of the shared-parameter FFI cell that *does* work today: an extern
-/// declared with `&[T]`. Unchecked only because Rust slice references have no
-/// stable C ABI. The `FatSlice<T>`-declared half is **G6a**.
-#[allow(improper_ctypes_definitions)]
+/// A shared slice parameter reaches an extern declared with `&[T]`: a safe call (the
+/// thunk rebuilds the slice from its `(ptr, len)`).
 #[extern_fn]
-#[unsafe(no_mangle)]
-pub extern "C" fn charz_ref_len(data: &[i64]) -> usize {
+pub fn charz_ref_len(data: &[i64]) -> usize {
     data.len()
 }
 
@@ -150,10 +147,7 @@ pub extern "C" fn charz_ref_len(data: &[i64]) -> usize {
 fn shared_param_to_reference_extern() {
     for_each_backend(|mut compiler| {
         let ext = compiler.extern_fn::<CharzRefLenExtern>();
-        let f = compiler.fun1("rl", |_c, a: Var<SRef<Slice<i64>>>| {
-            // SAFETY: `a` is a live shared slice reference for the call.
-            unsafe { call_extern1_unchecked(ext, a) }
-        });
+        let f = compiler.fun1("rl", |_c, a: Var<SRef<Slice<i64>>>| call_extern1(ext, a));
         let c = compiler.compile(f).unwrap();
         assert_eq!(c.call(&[3i64, 5, 8, 13]), 4);
     });
@@ -262,8 +256,7 @@ fn mut_param_crosses_an_internal_call() {
 // =============================================================================
 
 #[extern_fn]
-#[unsafe(no_mangle)]
-pub extern "C" fn charz_sum(data: FatSlice<i64>) -> i64 {
+pub fn charz_sum(data: FatSlice<i64>) -> i64 {
     // SAFETY: staged code passes a live `(ptr, len)` for the duration of the call.
     unsafe { data.as_slice().iter().sum() }
 }
@@ -461,51 +454,36 @@ fn one_helper_serves_every_unique_origin() {
 // =============================================================================
 
 #[extern_fn]
-#[unsafe(no_mangle)]
-pub extern "C" fn charz_g6a_sum(data: FatSlice<i64>) -> i64 {
-    // SAFETY: staged code passes a live `(ptr, len)` for the duration of the call.
-    unsafe { data.as_slice().iter().sum() }
+pub fn charz_g6a_sum(data: &[i64]) -> i64 {
+    data.iter().sum()
 }
 
 #[extern_fn]
-#[unsafe(no_mangle)]
-pub extern "C" fn charz_g6a_double(mut data: FatSliceMut<i64>) {
-    // SAFETY: staged code passes a live, exclusively owned `(ptr, len)`.
-    unsafe {
-        for x in data.as_slice_mut() {
-            *x *= 2;
-        }
-    }
+pub fn charz_g6a_double(data: &mut [i64]) {
+    data.iter_mut().for_each(|x| *x *= 2);
 }
 
-/// **G6a closed (row 6).** A shared slice *parameter* can now reach an extern
-/// declared with `FatSlice<T>`. Before row 6 the `UncheckedExternArg` table
-/// witnessed only `Raw* -> SRef/SRefMut`, never the reverse, so a kernel had to
-/// declare its parameter as `Var<RawSlice<T>>` to call such an extern.
+/// **G6a closed.** A shared slice *parameter* reaches an extern that reads a slice. Row
+/// 6 let it reach one declared with `FatSlice<T>` through an unchecked call; M5.2 makes
+/// the extern take `&[T]`, and the call safe.
 #[test]
 fn shared_param_reaches_a_fat_slice_extern() {
     for_each_backend(|mut compiler| {
         let ext = compiler.extern_fn::<CharzG6aSumExtern>();
-        let f = compiler.fun1("s", |_c, a: Var<SRef<Slice<i64>>>| {
-            // SAFETY: `a` is a live shared slice for the call; unchecked only
-            // because Rust slice references have no stable C ABI.
-            unsafe { call_extern1_unchecked(ext, a) }
-        });
+        let f = compiler.fun1("s", |_c, a: Var<SRef<Slice<i64>>>| call_extern1(ext, a));
         let c = compiler.compile(f).unwrap();
         assert_eq!(c.call(&[1i64, 2, 3]), 6);
     });
 }
 
-/// **G6a closed, mutable half.** This is the case `ext_double_slice` in
-/// `test_extern_fn.rs` was written for and that no test could express — it was
-/// declared but callable by nothing.
+/// **G6a closed, mutable half.** A unique slice parameter reaches an extern that takes
+/// `&mut [T]`, reborrowed for the call.
 #[test]
 fn mut_param_reaches_a_fat_slice_mut_extern() {
     for_each_backend(|mut compiler| {
         let ext = compiler.extern_fn::<CharzG6aDoubleExtern>();
-        let f = compiler.fun1("m", |_c, a: Var<SRefMut<Slice<i64>>>| {
-            // SAFETY: `a` is a live, exclusively owned slice for the call.
-            unsafe { call_extern1_unchecked(ext, a) }
+        let f = compiler.fun1("m", |_c, mut a: Var<SRefMut<Slice<i64>>>| {
+            call_extern1(ext, &mut a)
         });
         let c = compiler.compile(f).unwrap();
         let mut data = [1i64, 2, 3];
