@@ -280,10 +280,14 @@ fn derive_transparent(input: &DeriveInput) -> proc_macro2::TokenStream {
 ///
 /// # Borrowed structs
 ///
-/// A struct with exactly one lifetime may hold `&'a [E]` fields staged as
-/// `SRef<Slice<E>>`. It gets no `StagedType` impl of its own; instead the derive
-/// generates the lifetime-free marker `NameStaged`, used as `Var<NameStaged>`
-/// in kernels, and each call takes and returns `Name<'call>`:
+/// A struct with exactly one lifetime may borrow through fields `&'a T` (staged as
+/// `SRef<_>`, e.g. `&'a [E]` as `SRef<Slice<E>>`), `&'a mut T` (`SRefMut<_>`), and
+/// `Option<&'a T>` / `Option<&'a mut T>` (`OptRefType<_>` / `OptMutRefType<_>`). It gets
+/// no `StagedType` impl of its own; instead the derive generates the lifetime-free
+/// marker `NameStaged`, used as `Var<NameStaged>` in kernels, and each call takes and
+/// returns `Name<'call>`. `NameFields` and `IntoFields` split a `Var<NameStaged>` into
+/// its fields (`args.into_fields()`), so a `&'a mut` field reaches the kernel as a
+/// unique `Var<SRefMut<_>>`:
 ///
 /// ```ignore
 /// #[derive(StagedType, Copy, Clone)]
@@ -727,17 +731,52 @@ fn mentions_ident(tokens: proc_macro2::TokenStream, ident: &syn::Ident) -> bool 
     })
 }
 
-/// The element type `E` of a field declared `&'lt [E]`.
-fn borrowed_slice_elem<'t>(ty: &'t Type, lt: &syn::Lifetime) -> Option<&'t Type> {
+/// A field that borrows through the struct's lifetime: `&'lt T`, `&'lt mut T`,
+/// `Option<&'lt T>` or `Option<&'lt mut T>`.
+struct BorrowedField<'t> {
+    pointee: &'t Type,
+    mutable: bool,
+    optional: bool,
+}
+
+/// `&'lt T` / `&'lt mut T` (the pointee and whether it is `mut`).
+fn borrowed_ref<'t>(ty: &'t Type, lt: &syn::Lifetime) -> Option<(&'t Type, bool)> {
     match ty {
-        Type::Reference(r) if r.mutability.is_none() && r.lifetime.as_ref() == Some(lt) => {
-            match &*r.elem {
-                Type::Slice(slice) => Some(&slice.elem),
-                _ => None,
-            }
+        Type::Reference(r) if r.lifetime.as_ref() == Some(lt) => {
+            Some((&r.elem, r.mutability.is_some()))
         }
         _ => None,
     }
+}
+
+fn borrowed_field<'t>(ty: &'t Type, lt: &syn::Lifetime) -> Option<BorrowedField<'t>> {
+    if let Some((pointee, mutable)) = borrowed_ref(ty, lt) {
+        return Some(BorrowedField {
+            pointee,
+            mutable,
+            optional: false,
+        });
+    }
+    let Type::Path(path) = ty else { return None };
+    if path.qself.is_some() {
+        return None;
+    }
+    let last = path.path.segments.last()?;
+    if last.ident != "Option" {
+        return None;
+    }
+    let syn::PathArguments::AngleBracketed(args) = &last.arguments else {
+        return None;
+    };
+    let [syn::GenericArgument::Type(inner)] = args.args.iter().collect::<Vec<_>>()[..] else {
+        return None;
+    };
+    let (pointee, mutable) = borrowed_ref(inner, lt)?;
+    Some(BorrowedField {
+        pointee,
+        mutable,
+        optional: true,
+    })
 }
 
 /// `#[derive(StagedType)]` for a struct with one lifetime, `Name<'a>`.
@@ -759,8 +798,15 @@ fn borrowed_slice_elem<'t>(ty: &'t Type, lt: &syn::Lifetime) -> Option<&'t Type>
 ///   `Name<'call>`: every call borrow-checks its own data, and a result cannot
 ///   outlive the call's arguments.
 ///
-/// Fields may borrow only as `&'a [E]` staged as a shared slice; any other
-/// mention of `'a` is rejected.
+/// Fields may borrow only as `&'a T`, `&'a mut T`, `Option<&'a T>` or
+/// `Option<&'a mut T>` (`T` not mentioning `'a`); any other mention of `'a` is
+/// rejected. The staged type's runtime value must be `*const T` / `*mut T`, so a shared
+/// field cannot be staged as a unique one, and an `Option` field's staged type must be
+/// `MayBeNull`. The host struct may have no drop glue (`Copy` is not required: a
+/// struct with `&'a mut` fields is not `Copy`, and neither is its marker).
+///
+/// `NameFields` holds one `TakeField` per field, and `IntoFields::split` builds it from
+/// the consumed `Var<NameStaged>`, taking each field once.
 fn derive_borrowed(
     struct_name: &syn::Ident,
     visibility: &syn::Visibility,
@@ -773,7 +819,7 @@ fn derive_borrowed(
     let field_module_name = format_ident!("{}Type", struct_name);
     let host_static = quote! { #struct_name<'static> };
 
-    let mut predicates = vec![quote! { #host_static: ::core::marker::Copy }];
+    let mut predicates: Vec<proc_macro2::TokenStream> = Vec::new();
     let mut static_field_types = Vec::new();
     for (field, staged_ty) in named_fields.iter().zip(staged_types) {
         let field_ty = &field.ty;
@@ -783,15 +829,38 @@ fn derive_borrowed(
                 format!("the staged type of a field cannot mention `{lt}`"),
             ));
         }
-        let (static_ty, runtime_ty): (Type, Type) = match borrowed_slice_elem(field_ty, lt) {
-            Some(elem) if !mentions_lifetime(quote!(#elem), lt) => {
-                (parse_quote!(&'static [#elem]), parse_quote!(*const [#elem]))
+        let (static_ty, runtime_ty): (Type, Type) = match borrowed_field(field_ty, lt) {
+            Some(BorrowedField {
+                pointee,
+                mutable,
+                optional,
+            }) if !mentions_lifetime(quote!(#pointee), lt) => {
+                let (reference, runtime): (Type, Type) = if mutable {
+                    (
+                        parse_quote!(&'static mut #pointee),
+                        parse_quote!(*mut #pointee),
+                    )
+                } else {
+                    (
+                        parse_quote!(&'static #pointee),
+                        parse_quote!(*const #pointee),
+                    )
+                };
+                if optional {
+                    // `None` is a null address: only a staged type that may be null
+                    // can hold it.
+                    predicates.push(quote! { #staged_ty: ::rust_lms::_internal::MayBeNull });
+                    (parse_quote!(::core::option::Option<#reference>), runtime)
+                } else {
+                    (reference, runtime)
+                }
             }
             _ if mentions_lifetime(quote!(#field_ty), lt) => {
                 return Err(syn::Error::new_spanned(
                     field_ty,
                     format!(
-                        "a borrowed StagedType struct can borrow only through `&{lt} [T]` fields"
+                        "a borrowed StagedType struct can borrow only through `&{lt} T`, \
+                         `&{lt} mut T`, `Option<&{lt} T>` or `Option<&{lt} mut T>` fields"
                     ),
                 ));
             }
@@ -807,6 +876,8 @@ fn derive_borrowed(
         static_field_types.push(static_ty);
     }
 
+    let fields_name = format_ident!("{}Fields", struct_name);
+    let field_vis: Vec<_> = named_fields.iter().map(|field| &field.vis).collect();
     let field_indices = 0..named_fields.len();
     let field_names: Vec<_> = named_fields
         .iter()
@@ -911,6 +982,9 @@ fn derive_borrowed(
 
             pub(super) const LAYOUT_VALID: () = {
                 #(#layout_checks)*
+                // A kernel may copy the struct's bytes (a by-value `Var`): nothing in it
+                // may own what a copy would free twice.
+                assert!(!::core::mem::needs_drop::<#host_static>());
                 assert!(::core::mem::size_of::<Raw>() == ::core::mem::size_of::<#host_static>());
                 assert!(::core::mem::align_of::<Raw>() == ::core::mem::align_of::<#host_static>());
             };
@@ -959,6 +1033,25 @@ fn derive_borrowed(
             }
         }
 
+        /// The fields of a split `Var<` the marker `>` (`Var::into_fields`), one staged
+        /// expression each. Generated by `#[derive(StagedType)]`.
+        #visibility struct #fields_name {
+            #(#field_vis #field_names: ::rust_lms::prelude::TakeField<#marker_name, #field_module_name::#field_markers>,)*
+        }
+
+        impl ::rust_lms::prelude::IntoFields for #marker_name where #(#predicates),* {
+            type Fields = #fields_name;
+
+            fn split(parent: ::rust_lms::prelude::Var<Self>) -> #fields_name {
+                // SAFETY: `parent` is consumed here, and each field is taken once.
+                unsafe {
+                    #fields_name {
+                        #(#field_names: ::rust_lms::_internal::take_field(&parent, #field_module_name::#field_names()),)*
+                    }
+                }
+            }
+        }
+
         unsafe impl ::rust_lms::types::RuntimeParam for #marker_name where #(#predicates),* {
             type Arg<'call> = #struct_name<'call>;
         }
@@ -967,8 +1060,10 @@ fn derive_borrowed(
             type Output<'call> = #struct_name<'call>;
         }
 
+        // The struct is `Copy` in a kernel when its fields are. The bound is higher-ranked so
+        // that a struct with a unique field (`SRefMut`) gets no impl, rather than an error.
         unsafe impl ::rust_lms::types::CopyType for #marker_name
-            where #(#predicates,)* #(#staged_types: ::rust_lms::types::CopyType),*
+            where #(#predicates,)* #(for<'__copy> #staged_types: ::rust_lms::types::CopyType),*
         {}
     })
 }

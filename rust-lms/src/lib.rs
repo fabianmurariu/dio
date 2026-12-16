@@ -84,7 +84,8 @@ pub mod types;
 /// Do not use directly.
 #[doc(hidden)]
 pub mod _internal {
-    pub use crate::r#struct::{DisjointField, Field};
+    pub use crate::option::MayBeNull;
+    pub use crate::r#struct::{DisjointField, Field, take_field};
 }
 
 /// Commonly used types and traits
@@ -132,10 +133,10 @@ pub mod prelude {
         },
         opaque::Opaque,
         option::{
-            COption, COptionType, OptMutRefType, OptRefType, c_none, c_some, is_mut_ref_none,
-            is_mut_ref_some, is_none, is_ref_none, is_ref_some, is_some, match_opt,
-            match_opt_mut_ref, match_opt_ref, opt_mut_ref_none, opt_mut_ref_some, opt_ref_none,
-            opt_ref_some, unwrap_or,
+            COption, COptionType, ExpectMutRef, ExpectRef, OptMutRefType, OptRefType, c_none,
+            c_some, expect_mut_ref, expect_ref, is_mut_ref_none, is_mut_ref_some, is_none,
+            is_ref_none, is_ref_some, is_some, match_opt, match_opt_mut_ref, match_opt_ref,
+            opt_mut_ref_none, opt_mut_ref_some, opt_ref_none, opt_ref_some, unwrap_or,
         },
         pool::{BytesPool, BytesPoolNewBlockExtern, StagedPool, bytes_pool_new_block},
         refer::{
@@ -159,9 +160,10 @@ pub mod prelude {
         },
         staged_opt::{SNone, SSome, StagedOpt, ThenSome, When, s_none, s_some},
         r#struct::{
-            CopyFieldAccess, DisjointField, Field, FieldAddr, FieldPath, FieldRefOf, LoadField,
-            MutField, OwnedFieldAccess, PointerLike, RefFieldAccess, SplitFieldsMut, field_addr,
-            field_mut, field_path, load_field_mut, load_field_unchecked, split_fields_mut,
+            CopyFieldAccess, DisjointField, Field, FieldAddr, FieldPath, FieldRefOf, IntoFields,
+            LoadField, MutField, OwnedFieldAccess, PointerLike, RefFieldAccess, SplitFieldsMut,
+            TakeField, field_addr, field_mut, field_path, load_field_mut, load_field_unchecked,
+            split_fields_mut,
         },
         types::{
             ConstantType, CopyType, DirectValue, FloatCmp, IntCmp, Leaves, RuntimeParam,

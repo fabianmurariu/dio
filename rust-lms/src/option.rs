@@ -577,6 +577,79 @@ pub fn is_mut_ref_none<T: StagedType, E: Staged<Out = OptMutRefType<T>>>(
     IsMutRefNone { opt }
 }
 
+/// Unwrap an `Option<&T>` the plan requires to be `Some`: the reference, or a trap.
+#[derive(Clone)]
+pub struct ExpectRef<E> {
+    opt: E,
+    message: &'static str,
+}
+
+impl<T: StagedType, E: Staged<Out = OptRefType<T>>> Staged for ExpectRef<E> {
+    type Out = SRef<T>;
+
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
+        let ptr = self.opt.codegen(ctx);
+        let some = ctx.icmp_imm(IntCmp::Ne, ptr.leaf(), 0);
+        ctx.trap_unless(some, self.message);
+        // A non-null `Option<&T>` is a `&T`: the same address.
+        Value::from_raw(Value::into_raw(ptr))
+    }
+}
+
+/// The reference in an `Option<&T>` that must be `Some`; the program stops (a trap)
+/// when it is `None`. For state a plan needs, checked once where the kernel starts.
+pub fn expect_ref<T: StagedType, E: Staged<Out = OptRefType<T>>>(
+    opt: E,
+    message: &'static str,
+) -> ExpectRef<E> {
+    ExpectRef { opt, message }
+}
+
+/// Unwrap an `Option<&mut T>` the plan requires to be `Some`: the reference, or a trap.
+pub struct ExpectMutRef<E> {
+    opt: E,
+    message: &'static str,
+}
+
+impl<T: StagedType, E: Staged<Out = OptMutRefType<T>>> Staged for ExpectMutRef<E> {
+    type Out = SRefMut<T>;
+
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
+        let ptr = self.opt.codegen(ctx);
+        let some = ctx.icmp_imm(IntCmp::Ne, ptr.leaf(), 0);
+        ctx.trap_unless(some, self.message);
+        // A non-null `Option<&mut T>` is a `&mut T`: the same address, and still unique.
+        Value::from_raw(Value::into_raw(ptr))
+    }
+}
+
+/// The reference in an `Option<&mut T>` that must be `Some`; the program stops (a trap)
+/// when it is `None`. For state a plan needs, checked once where the kernel starts.
+pub fn expect_mut_ref<T: StagedType, E: Staged<Out = OptMutRefType<T>>>(
+    opt: E,
+    message: &'static str,
+) -> ExpectMutRef<E> {
+    ExpectMutRef { opt, message }
+}
+
+mod may_be_null_sealed {
+    pub trait Sealed {}
+}
+
+/// Staged types whose runtime value is an address that may be null: the only staged
+/// types a derived struct may give an `Option<&'a T>` / `Option<&'a mut T>` field.
+/// (An `SRef`/`SRefMut` would let a kernel read through `None`.)
+pub trait MayBeNull: StagedType + may_be_null_sealed::Sealed {}
+
+impl<T: StagedType> may_be_null_sealed::Sealed for OptRefType<T> {}
+impl<T: StagedType> MayBeNull for OptRefType<T> {}
+impl<T: StagedType> may_be_null_sealed::Sealed for OptMutRefType<T> {}
+impl<T: StagedType> MayBeNull for OptMutRefType<T> {}
+impl<T: StagedType> may_be_null_sealed::Sealed for crate::refer::SPtr<T> {}
+impl<T: StagedType> MayBeNull for crate::refer::SPtr<T> {}
+impl<T: StagedType> may_be_null_sealed::Sealed for crate::refer::SMutPtr<T> {}
+impl<T: StagedType> MayBeNull for crate::refer::SMutPtr<T> {}
+
 // =============================================================================
 // UnwrapOr: Extract value with default
 // =============================================================================

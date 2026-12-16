@@ -57,3 +57,11 @@ pub fn with_backends(mut body: impl FnMut(&dyn Fn() -> Compiler)) {
     #[cfg(feature = "llvm")]
     body(&|| Compiler::new().with_backend(JitBackend::Llvm));
 }
+
+/// Like [`for_each_backend`], with the backend's name (`"cranelift"`, `"llvm"`), for a
+/// test that reruns itself in a child process on one backend (to watch a trap).
+pub fn for_each_backend_named(mut body: impl FnMut(&'static str, Compiler)) {
+    body("cranelift", Compiler::new());
+    #[cfg(feature = "llvm")]
+    body("llvm", Compiler::new().with_backend(JitBackend::Llvm));
+}

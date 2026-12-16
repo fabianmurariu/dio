@@ -282,6 +282,152 @@ where
 }
 
 // =============================================================================
+// TakeField: a by-value struct split into its fields
+// =============================================================================
+
+/// One field of a by-value struct whose `Var` was split by [`Var::into_fields`].
+///
+/// Unlike [`LoadField`], the field need not be `Copy`: the parent was consumed, and the
+/// split hands out each field once, so a unique field (`SRefMut`, `OptMutRefType`)
+/// stays unique.
+pub struct TakeField<T: StagedType, F> {
+    parent: VarUse<T>,
+    _field: PhantomData<F>,
+}
+
+impl<T, F> Staged for TakeField<T, F>
+where
+    T: StagedType,
+    F: Field<Parent = T>,
+{
+    type Out = F::Out;
+
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
+        match self.parent.codegen(ctx).into_raw() {
+            RawValue::Leaves(parent) => Value::from_raw(field_of::<F>(ctx, parent.as_slice())),
+            RawValue::Scalar(base_ptr) => {
+                let field_ptr = ctx.ptr_offset_const(base_ptr, F::OFFSET as i64);
+                Value::from_raw(ctx.load_value::<F::Out>(field_ptr))
+            }
+        }
+    }
+}
+
+/// A struct whose by-value `Var` splits into its fields, one [`TakeField`] each.
+///
+/// `#[derive(StagedType)]` implements it for a borrowed struct (`Name<'a>`), whose
+/// fields may be `&'a mut T` / `Option<&'a mut T>`: a kernel takes the struct as
+/// `Var<NameStaged>` and splits it once, where it starts.
+///
+/// ```
+/// use rust_lms::prelude::*;
+/// use rust_lms::refer::SRefMut;
+/// # fn main() {}
+///
+/// #[derive(StagedType)]
+/// #[repr(C)]
+/// struct Args<'a> {
+///     #[staged(SRefMut<i64>)]
+///     total: &'a mut i64,
+///     #[staged(OptMutRefType<i64>)]
+///     extra: Option<&'a mut i64>,
+/// }
+///
+/// fn split(args: Var<ArgsStaged>) {
+///     let ArgsFields { total, extra } = args.into_fields();
+///     let _ = (total, extra);
+/// }
+/// ```
+///
+/// A struct with a unique field is not `Copy` in a kernel, so it splits once:
+///
+/// ```compile_fail
+/// use rust_lms::prelude::*;
+/// use rust_lms::refer::SRefMut;
+/// # fn main() {}
+///
+/// #[derive(StagedType)]
+/// #[repr(C)]
+/// struct Args<'a> {
+///     #[staged(SRefMut<i64>)]
+///     total: &'a mut i64,
+/// }
+///
+/// fn twice(args: Var<ArgsStaged>) {
+///     let _first = args.into_fields();
+///     let _second = args.into_fields();
+/// }
+/// ```
+///
+/// An `Option<&'a mut T>` field is `None` as a null address, so its staged type must be
+/// one that may be null (`OptMutRefType`), not a reference:
+///
+/// ```compile_fail
+/// use rust_lms::prelude::*;
+/// use rust_lms::refer::SRefMut;
+/// # fn main() {}
+///
+/// #[derive(StagedType)]
+/// #[repr(C)]
+/// struct Args<'a> {
+///     #[staged(SRefMut<i64>)]
+///     extra: Option<&'a mut i64>,
+/// }
+/// ```
+///
+/// And a shared field cannot be staged as a unique one:
+///
+/// ```compile_fail
+/// use rust_lms::prelude::*;
+/// use rust_lms::refer::SRefMut;
+/// # fn main() {}
+///
+/// #[derive(StagedType)]
+/// #[repr(C)]
+/// struct Args<'a> {
+///     #[staged(SRefMut<i64>)]
+///     total: &'a i64,
+/// }
+/// ```
+pub trait IntoFields: StagedType + Sized {
+    /// A struct with one public [`TakeField`] per field (`NameFields`).
+    type Fields;
+
+    #[doc(hidden)]
+    fn split(parent: Var<Self>) -> Self::Fields;
+}
+
+impl<T: IntoFields> Var<T> {
+    /// Split this struct into its fields; each is a staged expression to bind or pass on.
+    ///
+    /// ```ignore
+    /// let QueryArgsFields { inputs, group, .. } = args.into_fields();
+    /// let mut inputs = ctx.bind(inputs);
+    /// let mut group = ctx.bind(expect_mut_ref(group, "the plan groups"));
+    /// ```
+    pub fn into_fields(self) -> T::Fields {
+        T::split(self)
+    }
+}
+
+/// Field `field` of the struct in `parent`, for [`IntoFields::split`].
+///
+/// # Safety
+///
+/// `parent` must be consumed by the caller, and each field taken from it at most once.
+#[doc(hidden)]
+pub unsafe fn take_field<T, F>(parent: &Var<T>, _field: F) -> TakeField<T, F>
+where
+    T: StagedType,
+    F: Field<Parent = T>,
+{
+    TakeField {
+        parent: parent.use_once(),
+        _field: PhantomData,
+    }
+}
+
+// =============================================================================
 // FieldAddr: reference to a field, flavor-preserving via PointerLike
 // =============================================================================
 

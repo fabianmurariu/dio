@@ -903,3 +903,128 @@ fn test_wide_struct_held_in_memory() {
         assert_eq!(compiled.as_fn().call(wide), 15);
     });
 }
+
+// =============================================================================
+// Argument structs whose shape depends on the plan
+// =============================================================================
+
+/// Host state a kernel updates only through its externs.
+#[derive(Debug, Default, PartialEq)]
+pub struct Totals {
+    sum: i64,
+    rows: i64,
+}
+
+#[extern_fn]
+#[unsafe(no_mangle)]
+pub extern "C" fn totals_add(totals: &mut Totals, x: i64) {
+    totals.sum += x;
+    totals.rows += 1;
+}
+
+/// One argument for a kernel whose set of host states depends on its plan: the
+/// borrowed struct may hold `&'a mut` state, and `Option<&'a mut _>` for state only
+/// some plans have.
+#[derive(StagedType)]
+#[repr(C)]
+pub struct QueryArgs<'a> {
+    #[staged(SRef<Slice<i64>>)]
+    input: &'a [i64],
+    #[staged(SRefMut<Opaque<Totals>>)]
+    all: &'a mut Totals,
+    #[staged(OptMutRefType<Opaque<Totals>>)]
+    squares: Option<&'a mut Totals>,
+}
+
+/// The kernel for a plan that totals the input and, if `squares`, its squares too.
+fn query_kernel(compiler: &mut Compiler, squares: bool) -> FunRef1<QueryArgsStaged, ()> {
+    let add = compiler.extern_fn::<TotalsAddExtern>();
+    compiler.fun1("query", move |ctx, args: Var<QueryArgsStaged>| {
+        // The struct splits once, where the kernel starts; which optional state the
+        // plan uses is known now, so its `Option` is checked here, once.
+        let QueryArgsFields {
+            input,
+            all,
+            squares: squares_state,
+        } = args.into_fields();
+        let input = ctx.bind(input);
+        let mut all = ctx.bind(all);
+        let mut squares_state =
+            squares.then(|| ctx.bind(expect_mut_ref(squares_state, "the plan totals squares")));
+        input.staged_iter().for_each(ctx, move |ctx, x| {
+            ctx.emit(call_extern2(add, &mut all, x));
+            if let Some(state) = squares_state.as_mut() {
+                ctx.emit(call_extern2(add, state, x * x));
+            }
+        });
+        Const::<()>::new(())
+    })
+}
+
+#[test]
+fn an_argument_struct_lends_its_state_to_the_kernel() {
+    for_each_backend(|mut compiler| {
+        let plain = query_kernel(&mut compiler, false);
+        let plain = compiler.compile(plain).expect("compilation failed");
+        let input = [1i64, 2, 3];
+        let mut all = Totals::default();
+        plain.call(QueryArgs {
+            input: &input,
+            all: &mut all,
+            squares: None,
+        });
+        assert_eq!(all, Totals { sum: 6, rows: 3 });
+    });
+    for_each_backend(|mut compiler| {
+        let with_squares = query_kernel(&mut compiler, true);
+        let with_squares = compiler.compile(with_squares).expect("compilation failed");
+        let input = [1i64, 2, 3];
+        let (mut all, mut squares) = (Totals::default(), Totals::default());
+        with_squares.call(QueryArgs {
+            input: &input,
+            all: &mut all,
+            squares: Some(&mut squares),
+        });
+        assert_eq!(all, Totals { sum: 6, rows: 3 });
+        assert_eq!(squares, Totals { sum: 14, rows: 3 });
+    });
+}
+
+/// A plan that needs state the call does not give stops where the kernel starts.
+#[test]
+fn missing_plan_state_stops_the_kernel() {
+    const CHILD: &str = "RUST_LMS_STRUCTS_CHILD";
+    if let Ok(backend) = std::env::var(CHILD) {
+        common::for_each_backend_named(|name, mut compiler| {
+            if name != backend {
+                return;
+            }
+            let k = query_kernel(&mut compiler, true);
+            let k = compiler.compile(k).expect("compilation failed");
+            let mut all = Totals::default();
+            k.call(QueryArgs {
+                input: &[1],
+                all: &mut all,
+                squares: None,
+            });
+        });
+        std::process::exit(0); // reached only if the check did not stop the kernel
+    }
+    common::for_each_backend_named(|name, _| {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "missing_plan_state_stops_the_kernel",
+                "--exact",
+                "--nocapture",
+            ])
+            .env(CHILD, name)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(
+            !status.success(),
+            "{name}: the kernel ran without its state"
+        );
+    });
+}

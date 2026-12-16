@@ -439,10 +439,10 @@ from the plan:
 
 ### M4: Host state as typed per-call parameters (R5, R2)
 
-**Status: items 1–6 done** (2026-12-16; commits 619de3b, 0d239f3, bf17512, 7f9336d,
-0207c16 and the one that records item 6). Items 7–8 are next. Since M3 (09c1040),
-counted the same way: rust-lms −15, derive +1, rust-lms-std −9, arrow-lms −3,
-tests and benches −98.
+**Status: items 1–7 done** (2026-12-16; commits 619de3b, 0d239f3, bf17512, 7f9336d,
+0207c16, f43fcd7 and the one that records item 7). Item 8 is next. Since M3 (09c1040),
+counted the same way: rust-lms −14, derive +2, rust-lms-std −9, arrow-lms −3,
+tests and benches −97.
 Differences from the plan:
 
 - **A staged `assert`** (`control::assert`, a trap on both backends) checks what a
@@ -523,6 +523,30 @@ Differences from the plan:
     iterates may take `&mut` to, or free, what the iterator borrows. M4.8's lend scopes are
     the tool that could make this safe.
 
+- **Argument structs (item 7).** A borrowed struct (`Name<'a>`) may now hold `&'a T`,
+  `&'a mut T`, `Option<&'a T>` and `Option<&'a mut T>` fields, staged as `SRef`,
+  `SRefMut`, `OptRefType` and `OptMutRefType`. The kernel takes `Var<NameStaged>` and
+  splits it once: `let NameFields { inputs, group, .. } = args.into_fields();`. Each field
+  is a `TakeField`, a staged expression to bind or pass on, so a `&'a mut` field reaches
+  the kernel as a unique `Var<SRefMut<_>>`. Stage 0 knows which optional states the plan
+  uses: `expect_mut_ref(group, "…")` turns `Option<&mut T>` into `&mut T` with a trap on
+  `None`, once, where the kernel starts (`match_opt_mut_ref` is still there for a real
+  runtime choice). What makes it sound:
+  - The marker is `CopyType` only when every field is, so a struct with a unique field
+    is affine in a kernel and splits once. The split is the derive's, with one `unsafe`
+    (`_internal::take_field`): it consumes the parent and takes each field once.
+  - The staged type of a field must have the runtime value `*const T` (shared) or
+    `*mut T` (unique), so a `&'a T` field cannot be staged as `SRefMut`. An `Option`
+    field's staged type must be `MayBeNull` (`OptRefType`, `OptMutRefType`, `SPtr`,
+    `SMutPtr`), so `None` is never read as a reference.
+  - The host struct is no longer required to be `Copy` (a struct with `&'a mut` fields
+    is not); it must have no drop glue (`!needs_drop`, checked in `LAYOUT_VALID`).
+  - A shared slice of such structs (`&[Name<'_>]`) cannot reach a unique field: loading
+    an element by value needs `CopyType`, and `.get(field)` needs a `CopyType` field.
+  - Shown in `test_structs.rs` (`an_argument_struct_lends_its_state_to_the_kernel`, one
+    kernel per plan shape, and `missing_plan_state_stops_the_kernel`), and by
+    compile-fail doctests on `IntoFields`.
+
 1. `SVec`: the handle is built from `Var<SRefMut<Opaque<RawVec>>>`; `new` is safe; the
    `grow` call is a checked `call_extern1`. Field loads use `field_mut`.
 2. `StagedTable`/`StagedRun`: built from an `SRefMut<Opaque<ChainedTable>>` / borrowed run
@@ -541,21 +565,19 @@ Differences from the plan:
 6. Opaque iterators: `OwnedIter<T>`, safe `iter1`/`iter2`, sealed kinds; `SlotInit<T>`
    makes `ReusedOpaqueIterKind` a safe trait. Borrowing iterators keep an `unsafe`
    constructor (see the status notes above).
-7. **Argument structs whose shape depends on the plan** (needed by sql-gen, §8). A kernel
-   whose set of host states depends on the query plan takes **one** borrowed
-   `#[derive(StagedType)]` argument struct:
+7. **Argument structs whose shape depends on the plan** (needed by sql-gen, §8). Done as
+   planned (see the status notes above). A kernel whose set of host states depends on the
+   query plan takes **one** borrowed `#[derive(StagedType)]` argument struct:
    ```rust
    struct QueryArgs<'a> {
-       inputs: &'a mut Inputs,
-       group:  Option<&'a mut GroupState>,
-       join:   Option<&'a mut JoinState>,
-       out:    &'a mut OutCols,
+       #[staged(SRefMut<Opaque<Inputs>>)]            inputs: &'a mut Inputs,
+       #[staged(OptMutRefType<Opaque<GroupState>>)]  group:  Option<&'a mut GroupState>,
+       #[staged(OptMutRefType<Opaque<JoinState>>)]   join:   Option<&'a mut JoinState>,
+       #[staged(SRefMut<Opaque<OutCols>>)]           out:    &'a mut OutCols,
    }
    ```
-   The derive accepts `&'a mut Opaque` and `Option<&'a mut _>` fields (`OptMutRefType`
-   exists), and `field_mut` projects such a field to an `SRefMut<Opaque<_>>` / an optional
-   one. Which fields are `Some` is known at stage 0, so the `Option` is matched once at
-   entry.
+   `args.into_fields()` splits it, and `expect_mut_ref` unwraps each optional state the
+   plan uses, once, at entry.
 8. **Lent references** (needed by sql-gen, §8). Some extern results are valid only until
    the next `&mut` call on their owner: a scan's current batch until the next
    `scan_next`, and an upserted record until the next upsert if the record storage moves.
@@ -677,7 +699,7 @@ What it needs, and where the plan now provides it:
 
 | sql-gen pattern today | `unsafe` it forces | plan item |
 |---|---|---|
-| `GroupState`/`JoinState`/output columns baked as `*mut` (`group_ref`/`group_mut`, `SVec::from_raw_unchecked`); how many exist depends on the plan | `call_externN_unchecked` on every state call, `from_raw_unchecked` | M4.7 one borrowed argument struct with `Option<&'a mut _>` fields |
+| `GroupState`/`JoinState`/output columns baked as `*mut` (`group_ref`/`group_mut`, `SVec::from_raw_unchecked`); how many exist depends on the plan | `call_externN_unchecked` on every state call, `from_raw_unchecked` | M4.7 (done) one borrowed argument struct with `Option<&'a mut _>` fields, split by `into_fields`, unwrapped by `expect_mut_ref` |
 | `scan_next` returns `*const FfiBatch`, valid until the next `scan_next`; null = end | `batch_ref` (`ptr_as_ref` + `SchemaBatch::new`) | M4.8 `Lent<'b, FfiBatch>` scope; M5.4 `Option<&T>` return; M4.5 entry tag check |
 | `group_upsert*` return `*mut u8` records, valid until the next upsert (the records buffer grows) | `layout.wrap(rec_ptr)` | M4.8 stable record storage; extern returns a `RecordRef` |
 | row loop: `array.value_unchecked(i)` + `validity().is_valid(i)` per column at the same `i` | 4 per column read | M3.7 batch-scoped `Idx<'batch>` |
