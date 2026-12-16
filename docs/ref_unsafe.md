@@ -442,9 +442,9 @@ from the plan:
 
 ### M4: Host state as typed per-call parameters (R5, R2)
 
-**Status: items 1–4 done** (2026-12-16; commits 619de3b, 0d239f3, bf17512 and the one
-that records this). Items 5–8 are next. Since M3 (09c1040), counted the same way:
-rust-lms −11, derive +1, rust-lms-std −9, arrow-lms +1, tests and benches −41.
+**Status: items 1–5 done** (2026-12-16; commits 619de3b, 0d239f3, bf17512, 7f9336d and
+the one that records item 5). Items 6–8 are next. Since M3 (09c1040), counted the same
+way: rust-lms −11, derive +1, rust-lms-std −9, arrow-lms −3, tests and benches −44.
 Differences from the plan:
 
 - **A staged `assert`** (`control::assert`, a trap on both backends) checks what a
@@ -480,6 +480,25 @@ Differences from the plan:
     `ByteView::<Binary>::from_parts` is safe; `ByteView::<Utf8>::from_parts` and
     `Var<Bin>::assume_utf8` are the `unsafe` ways in. `RawByteView<'_, Utf8>::as_str`
     relies on that claim.
+- **Arrow (item 5): owned descriptors, not borrowed ones.** Each descriptor
+  (`FfiPrimArray<T>`, `FfiBoolArray`, `FfiByteViewArray<K>`, `FfiBitmap<W>`) holds what it
+  describes: a reference-counted clone of the Arrow array (no copy of the data), or its
+  words. A `#[repr(C)]` layout the kernel reads comes first, at the descriptor's address,
+  so no lifetime has to cross into staged types, and the kernel is given the descriptor by
+  reference (`&'call`). This fixes H7 with no lifetimes added. `FfiBatch` owns its
+  `FfiArray`s; `PreparedFfiBatch` and `ByteViewDescriptors` are gone (a byte-view array
+  owns its own buffer table).
+  - The descriptors are opaque and not `Copy`. An opaque type is now always a kernel
+    argument, lent: a kernel can read it but not copy it, return it, or pass it to a
+    function by value. The last needed a new rule: `SafeExternFn` requires `CopyType` of
+    every by-value parameter. Before, a kernel could hand a host-owned value to an
+    extern, which would then own (and drop, or keep) it too.
+  - `SchemaBatch::new` is safe. Where the batch enters the kernel it checks the column
+    count and each column's tag against the schema (`assert`), so a batch of other
+    columns stops the program. Row counts are an `FfiBatch` invariant, checked on the
+    host when it is built.
+  - `FfiValidity` keeps a `Copy`, by-value layout, but only this crate makes one, as part
+    of an array's descriptor.
 
 1. `SVec`: the handle is built from `Var<SRefMut<Opaque<RawVec>>>`; `new` is safe; the
    `grow` call is a checked `call_extern1`. Field loads use `field_mut`.

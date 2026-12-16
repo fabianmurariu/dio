@@ -1,18 +1,20 @@
 //! # arrow-lms: staged Apache Arrow interop for `rust-lms`
 //!
 //! Reads Apache Arrow arrays in staged `rust-lms` kernels, without copying them. Host
-//! code describes a batch's columns, checked against the schema the kernel reads them
-//! as, with [`FfiRecordBatch`] (or borrows them unchecked, [`prepare_record_batch`]). A
-//! kernel holds the [`FfiBatch`] it is given as a [`SchemaBatch`] of that schema, and
-//! reads each column as its own array type (`batch.column::<FfiPrimArray<i64>>(i)`),
-//! checked while staging. Read-only: kernels write their output elsewhere (`sql-gen`'s
+//! code describes a batch's columns with [`FfiRecordBatch`] (checked against a schema on
+//! the host) or [`prepare_record_batch`]. Each descriptor holds the Arrow data it
+//! describes, by reference count, so a kernel given one by reference reads live data. A
+//! kernel holds the [`FfiBatch`] it is given as a [`SchemaBatch`] of the schema it reads,
+//! which checks the batch's column types where it enters the kernel, and reads each
+//! column as its own array type (`batch.column::<FfiPrimArray<i64>>(i)`), checked while
+//! staging. Read-only: kernels write their output elsewhere (`sql-gen`'s
 //! `OutCols`, db4's blocks).
 //!
 //! The arrays, each built only from an Arrow array of its type:
 //! - [`FfiPrimArray<T>`]: the primitive types ([`ArrowNative`]);
 //! - [`FfiBoolArray`]: `Boolean`, a bit per row;
 //! - [`FfiByteViewArray<K>`]: `Utf8View` and `BinaryView`, read as `ByteView<K>` rows
-//!   against a buffer table ([`ByteViewDescriptors`]).
+//!   against the array's buffer table.
 //!
 //! Generic code is generic in [`ArrowArray`] (`len`, `validity`, via [`ArrowArrayOps`]).
 //! Rows are read through a [`Column`]: an array under a row range's branded indices
@@ -37,11 +39,8 @@ pub use array::{
     ArrayBatchOps, ArrowArray, ArrowArrayOps, ArrowNative, FfiArray, FfiArrayOps, FfiBoolArray,
     FfiPrimArray, FfiPrimArrayOps,
 };
-pub use batch::{FfiBatch, FfiBatchOps, FfiBatchType, SchemaBatch};
-pub use byte_view::{ArrowByteKind, ByteViewDescriptors, FfiByteViewArray};
+pub use batch::{FfiBatch, FfiBatchOps, SchemaBatch};
+pub use byte_view::{ArrowByteKind, FfiByteViewArray};
 pub use column::{BatchRows, Column, ColumnOps, DenseArray};
-pub use ffi::{
-    FfiError, FfiRecordBatch, PreparedFfiBatch, prepare_arrays, prepare_dyn_arrays,
-    prepare_record_batch,
-};
+pub use ffi::{FfiError, FfiRecordBatch, prepare_arrays, prepare_dyn_arrays, prepare_record_batch};
 pub use validity::{Bitmap, BitmapWord, FfiBitmap, FfiValidity, ValidityView};

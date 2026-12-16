@@ -136,8 +136,11 @@ fn derive_opaque(input: &DeriveInput) -> proc_macro2::TokenStream {
         // SAFETY: a bitwise copy of a `Copy` Rust value is that value.
         unsafe impl #impl_generics ::rust_lms::types::CopyType for #name #ty_generics #copy_where {}
 
-        // SAFETY: passed and returned as the Rust value itself.
-        unsafe impl #impl_generics ::rust_lms::types::RuntimeParam for #name #ty_generics #copy_where {
+        // SAFETY: passed as the Rust value itself, which the caller keeps and drops. A
+        // kernel cannot copy a value that is not `Copy` (`CopyType`), return it (no
+        // `RuntimeResult`), or hand it to a function by value (`SafeExternFn`), so it
+        // only reads it: a non-`Copy` one is lent, in a slice say.
+        unsafe impl #impl_generics ::rust_lms::types::RuntimeParam for #name #ty_generics #where_clause {
             type Arg<'call> = #name #ty_generics;
         }
 
@@ -300,7 +303,8 @@ pub fn derive_staged_type(input: TokenStream) -> TokenStream {
 
     // `#[staged(param)]`: a `repr(C)` struct the host lends to kernels but never copies
     // (it is not `Copy`). It is a kernel argument, in a slice say, whatever its
-    // `Copy`-ness, and never a result: a kernel can read it but not make one.
+    // `Copy`-ness, and never a result: a kernel can read it but not copy it (`CopyType`),
+    // return it, or hand it to a function by value (`SafeExternFn` needs `CopyType`).
     let mut param_only = false;
     match struct_mode(&input) {
         Err(err) => return err.to_compile_error().into(),
@@ -1398,11 +1402,28 @@ pub fn extern_fn(_attr: TokenStream, item: TokenStream) -> TokenStream {
     // and performs a staged reborrow. Reference results remain unchecked until
     // the staged result can carry provenance tied to the input call. Rust slice
     // references are also excluded because they are not a stable C ABI.
+    //
+    // A by-value argument is read out of the kernel's storage into the function, which
+    // then owns it: only a `CopyType` value may be, or a kernel could hand away (and
+    // the function drop, or keep) a value the host still owns. Higher-ranked, so a type
+    // that is not `CopyType` makes the call unchecked rather than a compile error.
+    let by_value_copy: Vec<_> = (input.sig.inputs.iter())
+        .zip(&param_staged_types)
+        .filter(|(arg, _)| matches!(arg, FnArg::Typed(t) if matches!(&*t.ty, Type::Path(_))))
+        .map(|(_, staged)| quote! { for<'__by_value> #staged: ::rust_lms::types::CopyType, })
+        .collect();
+    let safe_where = match where_clause {
+        Some(w) => {
+            let preds = &w.predicates;
+            quote! { where #preds, #static_bounds #(#by_value_copy)* }
+        }
+        None => quote! { where #static_bounds #(#by_value_copy)* },
+    };
     let safe_extern_impl =
         if input.sig.unsafety.is_none() && !has_reference_return && !has_slice_reference_param {
             quote! {
                 unsafe impl #impl_generics ::rust_lms::ffi::SafeExternFn
-                    for #type_name #ty_generics #impl_where {}
+                    for #type_name #ty_generics #safe_where {}
             }
         } else {
             quote! {}

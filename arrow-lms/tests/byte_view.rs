@@ -1,13 +1,9 @@
 //! `FfiByteViewArray<K>`: every row a kernel reads is `GenericByteViewArray::value(i)`.
-//! Arrays are built with small blocks, so most long views have `buf_idx > 0`, and are
-//! described together, so all but the first array's buffers start part-way into the
-//! shared table. Nulls, sliced arrays and missing columns included; every kernel on each
-//! backend.
+//! Arrays are built with small blocks, so most long views have `buf_idx > 0`. Nulls,
+//! sliced arrays and missing columns included; every kernel on each backend.
 
 use arrow::array::{Array, BinaryViewArray, BinaryViewBuilder, StringViewArray, StringViewBuilder};
-use arrow_lms::{
-    ArrowArrayOps, ArrowByteKind, ByteViewDescriptors, Column, ColumnOps, FfiByteViewArray,
-};
+use arrow_lms::{ArrowArrayOps, ArrowByteKind, Column, ColumnOps, FfiByteViewArray};
 use rust_lms::prelude::*;
 
 mod common;
@@ -80,10 +76,22 @@ fn row_value<K: ArrowByteKind>(
     out
 }
 
+/// Each column's descriptor; a missing one is empty.
+fn describe<K: ArrowByteKind>(
+    columns: &[Option<arrow::array::GenericByteViewArray<K::Arrow>>],
+) -> Vec<FfiByteViewArray<K>> {
+    (columns.iter())
+        .map(|c| {
+            c.as_ref()
+                .map_or_else(FfiByteViewArray::empty, FfiByteViewArray::new)
+        })
+        .collect()
+}
+
 /// Row `(a, i)`, read in a kernel: its value, or `None` when the row is null.
 fn read_rows(
     backend: JitBackend,
-    descriptors: &ByteViewDescriptors<Utf8>,
+    descriptors: &[FfiByteViewArray<Utf8>],
     a: usize,
     rows: usize,
 ) -> Vec<Option<Vec<u8>>> {
@@ -110,7 +118,7 @@ fn read_rows(
     let (value, valid) = (compiled.as_fn(), valid.as_fn());
     (0..rows)
         .map(|i| {
-            let args = (descriptors.arrays(), a as u64, i as u64);
+            let args = (descriptors, a as u64, i as u64);
             valid
                 .call(args.0, args.1, args.2)
                 .then(|| value.call(args.0, args.1, args.2).bytes().to_vec())
@@ -122,10 +130,10 @@ fn read_rows(
 fn rows_are_the_arrays_values() {
     for backend in backends() {
         let columns = columns();
-        let descriptors = ByteViewDescriptors::<Utf8>::new(columns.iter().map(Option::as_ref));
-        assert_eq!(descriptors.arrays().len(), columns.len());
+        let descriptors = describe::<Utf8>(&columns);
+        assert_eq!(descriptors.len(), columns.len());
         for (a, column) in columns.iter().enumerate() {
-            let ffi = &descriptors.arrays()[a];
+            let ffi = &descriptors[a];
             let Some(column) = column else {
                 assert!(ffi.is_empty());
                 continue;
@@ -154,7 +162,7 @@ fn rows_are_the_arrays_values() {
 #[test]
 fn a_missing_column_has_no_rows() {
     for backend in backends() {
-        let descriptors = ByteViewDescriptors::<Utf8>::new([None]);
+        let descriptors = [FfiByteViewArray::<Utf8>::empty()];
         let mut compiler = Compiler::new().with_backend(backend);
         let len = compiler.fun1(
             "len",
@@ -170,7 +178,7 @@ fn a_missing_column_has_no_rows() {
             },
         );
         let compiled = compiler.compile(len).expect("compile");
-        assert_eq!(compiled.as_fn().call(descriptors.arrays()), 0);
+        assert_eq!(compiled.as_fn().call(&descriptors[..]), 0);
     }
 }
 
@@ -180,7 +188,7 @@ fn a_missing_column_has_no_rows() {
 fn rows_of_different_arrays_compare_by_bytes() {
     for backend in backends() {
         let columns = columns();
-        let descriptors = ByteViewDescriptors::<Utf8>::new(columns.iter().map(Option::as_ref));
+        let descriptors = describe::<Utf8>(&columns);
         let mut compiler = Compiler::new().with_backend(backend);
         let cmp = compiler.fun5(
             "cmp",
@@ -210,7 +218,7 @@ fn rows_of_different_arrays_compare_by_bytes() {
                         let want = x.value(i).as_bytes().cmp(y.value(j).as_bytes()) as i8;
                         equal_across += (a != b && want == 0) as usize;
                         assert_eq!(
-                            cmp.call(descriptors.arrays(), a as u64, i as u64, b as u64, j as u64),
+                            cmp.call(&descriptors[..], a as u64, i as u64, b as u64, j as u64),
                             want
                         );
                     }
@@ -232,7 +240,7 @@ fn binary_rows_are_the_arrays_values() {
             builder.append_option(v.as_deref());
         }
         let array: BinaryViewArray = builder.finish();
-        let descriptors = ByteViewDescriptors::<Binary>::new([Some(&array)]);
+        let descriptors = [FfiByteViewArray::<Binary>::new(&array)];
 
         let mut compiler = Compiler::new().with_backend(backend);
         let value = compiler.fun2(
@@ -245,24 +253,37 @@ fn binary_rows_are_the_arrays_values() {
         let value = compiled.as_fn();
         for (i, want) in values.iter().enumerate() {
             if let Some(want) = want {
-                let view = value.call(descriptors.arrays(), i as u64);
+                let view = value.call(&descriptors[..], i as u64);
                 assert_eq!(view.bytes(), want.as_slice(), "row {i}");
             }
         }
     }
 }
 
-/// The descriptors own the table: moving them moves nothing a kernel reads.
+/// A descriptor owns its table and holds its array: moving it moves nothing a kernel reads.
 #[test]
 fn descriptors_can_move() {
     for backend in backends() {
         let columns = columns();
-        let descriptors = ByteViewDescriptors::<Utf8>::new(columns.iter().map(Option::as_ref));
+        let descriptors = describe::<Utf8>(&columns);
         let before = read_rows(backend, &descriptors, 2, columns[2].as_ref().unwrap().len());
         let moved = Box::new(descriptors);
         assert_eq!(
             read_rows(backend, &moved, 2, columns[2].as_ref().unwrap().len()),
             before
         );
+    }
+}
+
+/// A descriptor holds its Arrow array: reading it after the array it was built from is
+/// dropped reads the same values (H7: it used to read freed memory).
+#[test]
+fn a_descriptor_outlives_its_array() {
+    for backend in backends() {
+        let columns = columns();
+        let want = read_rows(backend, &describe::<Utf8>(&columns), 2, 40);
+        let descriptors = describe::<Utf8>(&columns);
+        drop(columns);
+        assert_eq!(read_rows(backend, &descriptors, 2, 40), want);
     }
 }

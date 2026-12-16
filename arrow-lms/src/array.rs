@@ -27,7 +27,7 @@ use rust_lms::prelude::*;
 
 use crate::{
     byte_view::{ArrowByteKind, FfiByteViewArray},
-    validity::{BitmapView, FfiBitmap, FfiValidity, ValidityView, element},
+    validity::{BitmapView, FfiValidity, RawBitmap, ValidityView, element},
 };
 
 // =============================================================================
@@ -43,7 +43,7 @@ mod sealed {
 /// Its reads take a staged pointer to the descriptor; call them as methods of a staged
 /// reference with [`ArrowArrayOps`].
 pub trait ArrowArray:
-    StagedType<RuntimeValue = Self> + CopyType + Into<FfiArray> + sealed::Sealed + 'static
+    StagedType<RuntimeValue = Self> + Into<FfiArray> + sealed::Sealed + 'static
 {
     /// What a row holds.
     type Value: StagedType;
@@ -113,27 +113,48 @@ pub trait ArrowNative:
     fn unwrap(array: &FfiArray) -> Option<&FfiPrimArray<Self>>;
 }
 
-/// An Arrow primitive array of `T`: one `T` per row, and validity.
+/// The layout of an [`FfiPrimArray<T>`] a kernel reads: one `T` per row, and validity.
 #[repr(C)]
 #[derive(StagedType)]
-pub struct FfiPrimArray<T: ArrowNative> {
+pub(crate) struct RawPrimArray<T: ArrowNative> {
     values: FfiSlice<T>,
     validity: FfiValidity,
 }
 
-impl<T: ArrowNative> Clone for FfiPrimArray<T> {
+impl<T: ArrowNative> Clone for RawPrimArray<T> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<T: ArrowNative> Copy for FfiPrimArray<T> {}
+impl<T: ArrowNative> Copy for RawPrimArray<T> {}
+
+/// An Arrow primitive array of `T`, as a kernel reads it: one `T` per row, and validity.
+/// It holds the Arrow array (a reference-counted clone, no copy of the data), so a kernel
+/// given `&FfiPrimArray<T>` reads it for as long as the call borrows it.
+#[repr(C)]
+#[derive(StagedType)]
+#[staged(opaque)]
+pub struct FfiPrimArray<T: ArrowNative> {
+    /// What a kernel reads: the first field, at the descriptor's address.
+    raw: RawPrimArray<T>,
+    array: PrimitiveArray<T::Arrow>,
+}
+
+impl<T: ArrowNative> Clone for FfiPrimArray<T> {
+    fn clone(&self) -> Self {
+        Self {
+            raw: self.raw,
+            array: self.array.clone(),
+        }
+    }
+}
 
 impl<T: ArrowNative> std::fmt::Debug for FfiPrimArray<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FfiPrimArray")
-            .field("values", &self.values)
-            .field("validity", &self.validity)
+            .field("len", &self.len())
+            .field("null_count", &self.null_count())
             .finish()
     }
 }
@@ -141,22 +162,24 @@ impl<T: ArrowNative> std::fmt::Debug for FfiPrimArray<T> {
 impl<T: ArrowNative> FfiPrimArray<T> {
     /// `array`'s values and validity, from its first row.
     pub fn new(array: &PrimitiveArray<T::Arrow>) -> Self {
+        let array = array.clone();
         Self {
-            values: FfiSlice::new(array.values().as_ref()),
-            validity: FfiValidity::from_nulls(array.nulls()),
+            // The clone's buffers are the ones it keeps alive, shared and unchanged.
+            raw: RawPrimArray {
+                values: FfiSlice::new(array.values().as_ref()),
+                validity: FfiValidity::from_nulls(array.nulls()),
+            },
+            array,
         }
     }
 
     /// No rows.
-    pub const fn empty() -> Self {
-        Self {
-            values: FfiSlice::empty(),
-            validity: FfiValidity::all_valid(),
-        }
+    pub fn empty() -> Self {
+        Self::new(&PrimitiveArray::new(Vec::<T>::new().into(), None))
     }
 
     pub fn len(&self) -> usize {
-        self.values.len()
+        self.array.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -164,8 +187,16 @@ impl<T: ArrowNative> FfiPrimArray<T> {
     }
 
     pub fn null_count(&self) -> u64 {
-        self.validity.null_count()
+        self.raw.validity.null_count()
     }
+}
+
+/// The layout of the primitive array at `array`: its first field.
+fn raw_prim<T: ArrowNative, P>(array: P) -> impl Staged<Out = SPtr<RawPrimArray<T>>> + Clone
+where
+    P: Staged<Out = SPtr<FfiPrimArray<T>>> + Clone,
+{
+    ptr_cast::<RawPrimArray<T>, FfiPrimArray<T>, _>(array)
 }
 
 /// Staged reads only a primitive array has.
@@ -179,10 +210,9 @@ pub trait FfiPrimArrayOps<T: ArrowNative>:
     ) -> impl Staged<Out = SRef<Slice<T>>>
     + Clone
     + LifetimeErased<Out = SRef<Slice<T>>, ErasedOut = SRef<Slice<T>>> {
-        // SAFETY: the descriptor was built from an Arrow array of `T`, which the host
-        // keeps alive and unchanged while the kernel reads it; the read is shared.
+        // SAFETY: as `values`.
         unsafe {
-            field_addr(ref_as_ptr(self), FfiPrimArrayType::values::<T>())
+            field_addr(raw_prim(ref_as_ptr(self)), RawPrimArrayType::values::<T>())
                 .into_raw_slice::<T>()
                 .assume_shared()
         }
@@ -225,7 +255,12 @@ impl<T: ArrowNative> ArrowArray for FfiPrimArray<T> {
         P: Staged<Out = SPtr<Self>> + Clone + 'static,
     {
         // SAFETY: part of the descriptor, alive as long as it is.
-        unsafe { ValidityView::new(field_addr(array, FfiPrimArrayType::validity::<T>())) }
+        unsafe {
+            ValidityView::new(field_addr(
+                raw_prim(array),
+                RawPrimArrayType::validity::<T>(),
+            ))
+        }
     }
 
     unsafe fn value_of<P, I>(array: P, index: I) -> impl Staged<Out = T> + Clone
@@ -244,9 +279,10 @@ fn values<T: ArrowNative, P>(array: P) -> impl Staged<Out = SRef<Slice<T>>> + Cl
 where
     P: Staged<Out = SPtr<FfiPrimArray<T>>> + Clone + 'static,
 {
-    // SAFETY: as `FfiPrimArrayOps::values`.
+    // SAFETY: the descriptor holds the Arrow array of `T`s its values slice addresses,
+    // shared and unchanged, for as long as it lives.
     unsafe {
-        field_addr(array, FfiPrimArrayType::values::<T>())
+        field_addr(raw_prim(array), RawPrimArrayType::values::<T>())
             .into_raw_slice::<T>()
             .assume_shared()
     }
@@ -256,34 +292,47 @@ where
 // Boolean arrays
 // =============================================================================
 
-/// An Arrow `Boolean` array: a bit per row, and validity.
+/// The layout of an [`FfiBoolArray`] a kernel reads: a bit per row, and validity.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, StagedType)]
-pub struct FfiBoolArray {
-    values: FfiBitmap<u8>,
+pub(crate) struct RawBoolArray {
+    values: RawBitmap<u8>,
     validity: FfiValidity,
+}
+
+/// An Arrow `Boolean` array, as a kernel reads it: a bit per row, and validity. It holds
+/// the Arrow array, as [`FfiPrimArray`] does.
+#[repr(C)]
+#[derive(Clone, Debug, StagedType)]
+#[staged(opaque)]
+pub struct FfiBoolArray {
+    /// What a kernel reads: the first field, at the descriptor's address.
+    raw: RawBoolArray,
+    array: BooleanArray,
 }
 
 impl FfiBoolArray {
     /// `array`'s values and validity, from its first row, at whatever bit it starts.
     pub fn new(array: &BooleanArray) -> Self {
+        let array = array.clone();
         let values = array.values();
         Self {
-            values: FfiBitmap::new(values.inner().as_slice(), values.offset(), values.len()),
-            validity: FfiValidity::from_nulls(array.nulls()),
+            // The clone's buffers are the ones it keeps alive, shared and unchanged.
+            raw: RawBoolArray {
+                values: RawBitmap::new(values.inner().as_slice(), values.offset(), values.len()),
+                validity: FfiValidity::from_nulls(array.nulls()),
+            },
+            array,
         }
     }
 
     /// No rows.
-    pub const fn empty() -> Self {
-        Self {
-            values: FfiBitmap::empty(),
-            validity: FfiValidity::all_valid(),
-        }
+    pub fn empty() -> Self {
+        Self::new(&BooleanArray::from(Vec::<bool>::new()))
     }
 
     pub fn len(&self) -> usize {
-        self.values.len()
+        self.array.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -291,8 +340,16 @@ impl FfiBoolArray {
     }
 
     pub fn null_count(&self) -> u64 {
-        self.validity.null_count()
+        self.raw.validity.null_count()
     }
+}
+
+/// The layout of the Boolean array at `array`: its first field.
+fn raw_bool<P>(array: P) -> impl Staged<Out = SPtr<RawBoolArray>> + Clone
+where
+    P: Staged<Out = SPtr<FfiBoolArray>> + Clone,
+{
+    ptr_cast::<RawBoolArray, FfiBoolArray, _>(array)
 }
 
 impl sealed::Sealed for FfiBoolArray {}
@@ -329,7 +386,7 @@ impl ArrowArray for FfiBoolArray {
         P: Staged<Out = SPtr<Self>> + Clone + 'static,
     {
         // SAFETY: part of the descriptor, alive as long as it is.
-        unsafe { ValidityView::new(field_addr(array, FfiBoolArrayType::validity())) }
+        unsafe { ValidityView::new(field_addr(raw_bool(array), RawBoolArrayType::validity())) }
     }
 
     unsafe fn value_of<P, I>(array: P, index: I) -> impl Staged<Out = bool> + Clone
@@ -344,13 +401,13 @@ impl ArrowArray for FfiBoolArray {
 }
 
 /// The values of the Boolean array at `array`.
-fn bool_values<P>(array: P) -> BitmapView<impl Staged<Out = SPtr<FfiBitmap<u8>>> + Clone, u8>
+fn bool_values<P>(array: P) -> BitmapView<impl Staged<Out = SPtr<RawBitmap<u8>>> + Clone, u8>
 where
     P: Staged<Out = SPtr<FfiBoolArray>> + Clone + 'static,
 {
-    // SAFETY: part of the descriptor, built from a `BooleanArray`'s values, which the host
-    // keeps alive and unchanged while the kernel reads them.
-    unsafe { BitmapView::new(field_addr(array, FfiBoolArrayType::values())) }
+    // SAFETY: part of the descriptor, built from the `BooleanArray`'s values it holds,
+    // shared and unchanged.
+    unsafe { BitmapView::new(field_addr(raw_bool(array), RawBoolArrayType::values())) }
 }
 
 // =============================================================================
@@ -408,25 +465,25 @@ impl<K: ArrowByteKind> ArrowArray for FfiByteViewArray<K> {
 /// Any array a kernel reads: what a batch holds per column. The host matches it; a
 /// kernel reads it as the array its column's type says ([`FfiArrayOps::downcast`]).
 ///
-/// `repr(C, u8)`: a tag, then the arrays overlaid as a union, so every array starts at
-/// the same offset (8 bytes in).
+/// `repr(C, u8)`: a tag (the discriminant below), then the arrays overlaid as a union, so
+/// every array starts at the same offset (8 bytes in).
 #[repr(C, u8)]
-#[derive(Clone, Copy, Debug, StagedType)]
+#[derive(Clone, Debug, StagedType)]
 #[staged(opaque)]
 pub enum FfiArray {
-    Int8(FfiPrimArray<i8>),
-    Int16(FfiPrimArray<i16>),
-    Int32(FfiPrimArray<i32>),
-    Int64(FfiPrimArray<i64>),
-    UInt8(FfiPrimArray<u8>),
-    UInt16(FfiPrimArray<u16>),
-    UInt32(FfiPrimArray<u32>),
-    UInt64(FfiPrimArray<u64>),
-    Float32(FfiPrimArray<f32>),
-    Float64(FfiPrimArray<f64>),
-    Boolean(FfiBoolArray),
-    Utf8View(FfiByteViewArray<Utf8>),
-    BinaryView(FfiByteViewArray<Binary>),
+    Int8(FfiPrimArray<i8>) = 0,
+    Int16(FfiPrimArray<i16>) = 1,
+    Int32(FfiPrimArray<i32>) = 2,
+    Int64(FfiPrimArray<i64>) = 3,
+    UInt8(FfiPrimArray<u8>) = 4,
+    UInt16(FfiPrimArray<u16>) = 5,
+    UInt32(FfiPrimArray<u32>) = 6,
+    UInt64(FfiPrimArray<u64>) = 7,
+    Float32(FfiPrimArray<f32>) = 8,
+    Float64(FfiPrimArray<f64>) = 9,
+    Boolean(FfiBoolArray) = 10,
+    Utf8View(FfiByteViewArray<Utf8>) = 11,
+    BinaryView(FfiByteViewArray<Binary>) = 12,
 }
 
 macro_rules! arrow_native {
@@ -519,6 +576,30 @@ impl FfiArray {
     pub fn null_count(&self) -> u64 {
         each_array!(self, array => array.null_count())
     }
+
+    /// Its tag: the byte a kernel reads first, which says which array it holds.
+    pub(crate) fn tag(&self) -> u8 {
+        match self {
+            Self::Int8(_) => 0,
+            Self::Int16(_) => 1,
+            Self::Int32(_) => 2,
+            Self::Int64(_) => 3,
+            Self::UInt8(_) => 4,
+            Self::UInt16(_) => 5,
+            Self::UInt32(_) => 6,
+            Self::UInt64(_) => 7,
+            Self::Float32(_) => 8,
+            Self::Float64(_) => 9,
+            Self::Boolean(_) => 10,
+            Self::Utf8View(_) => 11,
+            Self::BinaryView(_) => 12,
+        }
+    }
+
+    /// The tag of an array of `data_type`; `None` if no array has that type.
+    pub(crate) fn tag_of(data_type: &DataType) -> Option<u8> {
+        Self::empty(data_type).map(|array| array.tag())
+    }
 }
 
 /// Where every array starts in an [`FfiArray`]. `repr(C, u8)` lays the enum out as a
@@ -529,8 +610,15 @@ pub(crate) const PAYLOAD: usize = std::mem::align_of::<FfiArray>();
 /// The array an [`FfiArray`] holds, as a field of it: an `A` at [`PAYLOAD`]. Reading it
 /// is valid only when the enum holds an `A` (see [`downcast_ptr`]), so only that unsafe
 /// fn makes one.
-#[derive(Clone, Copy)]
 struct Payload<A>(PhantomData<fn() -> A>);
+
+impl<A> Clone for Payload<A> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<A> Copy for Payload<A> {}
 
 // SAFETY: every variant's array starts at `PAYLOAD` (see there), inside the enum, and is
 // aligned there: the checks below. That it is an `A` is `downcast_ptr`'s contract.
@@ -546,12 +634,22 @@ unsafe impl<A: ArrowArray> Field for Payload<A> {
 }
 
 const _: () = {
-    // `repr(C, u8)` overlays the arrays, so every one starts at `PAYLOAD`; the largest
-    // decides the size.
+    // `repr(C, u8)` overlays the arrays, so every one starts at `PAYLOAD`.
     assert!(PAYLOAD == 8);
-    assert!(std::mem::size_of::<FfiArray>() == PAYLOAD + 72);
     assert!(std::mem::align_of::<FfiArray>() == 8);
 };
+
+/// An [`FfiArray`]'s tag, as a field of it: the `u8` at its start (`repr(C, u8)`).
+#[derive(Clone, Copy)]
+pub(crate) struct Tag;
+
+// SAFETY: `repr(C, u8)` puts the `u8` tag at offset 0 of every `FfiArray`.
+unsafe impl Field for Tag {
+    type Parent = FfiArray;
+    type Out = u8;
+    const OFFSET: usize = 0;
+    const INDEX: usize = 0;
+}
 
 /// Staged reads of a `&FfiArray`.
 pub trait FfiArrayOps: Staged<Out = SRef<FfiArray>> + Clone + 'static {

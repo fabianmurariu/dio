@@ -50,14 +50,16 @@ impls (`T: Num`, `S::Out: MutSliceType`, lifetime bounds) — that's the type sy
 
 - `rust-lms/` — the library and Cranelift backend (the heart of the project).
 - `rust-lms-derive/` — `#[derive(StagedType)]` and `#[extern_fn]` proc macros.
-- `arrow-lms/` — staged Apache Arrow interop, read-only: lifetime-free `#[repr(C)]`
-  descriptors that kernels read Arrow arrays through without copying. One typed array
-  per Arrow type (`FfiPrimArray<T>`, `FfiBoolArray`, `FfiByteViewArray<K>`), each built
-  only from an Arrow array of that type; validity is an `FfiBitmap<u8>` plus a null
-  count (`FfiValidity`). Generic code is generic in the `ArrowArray` trait at stage 0.
-  A batch (`FfiBatch`) holds `FfiArray`s, an enum of the arrays; `FfiRecordBatch::new`
-  checks a batch against the schema on the host, and the kernel reads each column as
-  its own type through `SchemaBatch::column::<A>`, checked while staging. Rows are read
+- `arrow-lms/` — staged Apache Arrow interop, read-only: descriptors that kernels read
+  Arrow arrays through without copying. One typed array per Arrow type (`FfiPrimArray<T>`,
+  `FfiBoolArray`, `FfiByteViewArray<K>`), each built only from an Arrow array of that type
+  and holding it (a reference-counted clone), so a kernel given one by reference reads
+  live data; a `#[repr(C)]` layout the kernel reads comes first. Validity is a bitmap plus
+  a null count (`FfiValidity`). Generic code is generic in the `ArrowArray` trait at
+  stage 0. A batch (`FfiBatch`) owns `FfiArray`s, an enum of the arrays;
+  `SchemaBatch::new` checks a batch's column types against the schema where it enters
+  the kernel (a trap otherwise), and the kernel reads each column as its own type through
+  `SchemaBatch::column::<A>`, checked while staging. Rows are read
   through a `Column<'s, A>` at branded indices (`SchemaBatch::rows`, or
   `rows.column(..)` on any `Indices`), with no `unsafe` and no per-row check. `Bitmap<W>`
   reads bitmaps kernels keep for themselves (db4's sets of positions). Output is not

@@ -10,7 +10,7 @@
 //! [`FfiValidity`] is an Arrow array's validity: a bitmap of valid rows and the null
 //! count. With no nulls the bitmap is empty and never read.
 
-use std::fmt;
+use std::{fmt, sync::Arc};
 
 use arrow::buffer::NullBuffer;
 use rust_lms::prelude::*;
@@ -71,36 +71,38 @@ macro_rules! bitmap_word {
 
 bitmap_word!(u8, u16, u32, u64, u128);
 
-/// Bits `bit_offset..bit_offset + bit_len` of `words`, least significant bit first.
+/// Bits `bit_offset..bit_offset + bit_len` of `words`, least significant bit first: the
+/// layout a kernel reads. Its words belong to whoever holds it: an [`FfiBitmap`], or an
+/// array's descriptor.
 #[repr(C)]
 #[derive(StagedType)]
-pub struct FfiBitmap<W: BitmapWord> {
+pub(crate) struct RawBitmap<W: BitmapWord> {
     words: FfiSlice<W>,
     bit_offset: u64,
     bit_len: u64,
 }
 
-impl<W: BitmapWord> Clone for FfiBitmap<W> {
+impl<W: BitmapWord> Clone for RawBitmap<W> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<W: BitmapWord> Copy for FfiBitmap<W> {}
+impl<W: BitmapWord> Copy for RawBitmap<W> {}
 
-impl<W: BitmapWord> fmt::Debug for FfiBitmap<W> {
+impl<W: BitmapWord> fmt::Debug for RawBitmap<W> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("FfiBitmap")
-            .field("words", &self.words)
+        f.debug_struct("RawBitmap")
             .field("bit_offset", &self.bit_offset)
             .field("bit_len", &self.bit_len)
             .finish()
     }
 }
 
-impl<W: BitmapWord> FfiBitmap<W> {
-    /// Bits `bit_offset..bit_offset + bit_len` of `words`, which must hold them.
-    pub fn new(words: &[W], bit_offset: usize, bit_len: usize) -> Self {
+impl<W: BitmapWord> RawBitmap<W> {
+    /// Bits `bit_offset..bit_offset + bit_len` of `words`, which must hold them. The
+    /// caller keeps `words` alive and unchanged for as long as the result is read.
+    pub(crate) fn new(words: &[W], bit_offset: usize, bit_len: usize) -> Self {
         let bits = words.len() << W::SHIFT;
         assert!(
             bit_offset + bit_len <= bits,
@@ -114,13 +116,8 @@ impl<W: BitmapWord> FfiBitmap<W> {
         }
     }
 
-    /// Every bit of `words`, from bit 0.
-    pub fn from_words(words: &[W]) -> Self {
-        Self::new(words, 0, words.len() << W::SHIFT)
-    }
-
     /// No bits.
-    pub const fn empty() -> Self {
+    pub(crate) const fn empty() -> Self {
         Self {
             words: FfiSlice::empty(),
             bit_offset: 0,
@@ -129,52 +126,96 @@ impl<W: BitmapWord> FfiBitmap<W> {
     }
 
     /// How many bits.
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.bit_len as usize
+    }
+}
+
+/// A run of bits a kernel reads as a [`Bitmap`]: bits `bit_offset..bit_offset + bit_len`
+/// of its words, least significant bit first. It owns its words, so a kernel given
+/// `&FfiBitmap<W>` reads them for as long as the call borrows it.
+#[repr(C)]
+#[derive(Clone, StagedType)]
+#[staged(opaque)]
+pub struct FfiBitmap<W: BitmapWord> {
+    /// What a kernel reads: the first field, at the bitmap's address.
+    raw: RawBitmap<W>,
+    words: Arc<[W]>,
+}
+
+impl<W: BitmapWord> fmt::Debug for FfiBitmap<W> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.raw.fmt(f)
+    }
+}
+
+impl<W: BitmapWord> FfiBitmap<W> {
+    /// Bits `bit_offset..bit_offset + bit_len` of `words`.
+    ///
+    /// # Panics
+    ///
+    /// If `words` does not hold them.
+    pub fn new(words: impl Into<Arc<[W]>>, bit_offset: usize, bit_len: usize) -> Self {
+        let words = words.into();
+        Self {
+            raw: RawBitmap::new(&words, bit_offset, bit_len),
+            words,
+        }
+    }
+
+    /// Every bit of `words`, from bit 0.
+    pub fn from_words(words: impl Into<Arc<[W]>>) -> Self {
+        let words = words.into();
+        let bits = words.len() << W::SHIFT;
+        Self::new(words, 0, bits)
+    }
+
+    /// No bits.
+    pub fn empty() -> Self {
+        Self::from_words([])
+    }
+
+    /// How many bits.
+    pub fn len(&self) -> usize {
+        self.raw.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.bit_len == 0
+        self.len() == 0
     }
 
-    /// Bit `i` of the run, read on the host; `None` past it. For tests, which check a
-    /// kernel's reads against the descriptors it was given.
-    ///
-    /// # Safety
-    ///
-    /// The words are alive.
-    #[cfg(any(test, feature = "test-utils"))]
-    pub unsafe fn get(&self, i: usize) -> Option<bool> {
-        let bit = self.bit_offset as usize + i;
-        // SAFETY: the words are alive (the caller); a bit of the run is in them (`new`).
-        let words = unsafe { self.words.as_slice() };
-        (i < self.len()).then(|| words[bit >> W::SHIFT].bit(bit & ((1 << W::SHIFT) - 1)))
+    /// Bit `i` of the run, read on the host; `None` past it.
+    pub fn get(&self, i: usize) -> Option<bool> {
+        let bit = self.raw.bit_offset as usize + i;
+        (i < self.len()).then(|| self.words[bit >> W::SHIFT].bit(bit & ((1 << W::SHIFT) - 1)))
     }
 }
 
 /// An Arrow array's validity: a bitmap of valid rows and how many are null. With no
-/// nulls the bitmap is empty, whatever the row count, and never read.
+/// nulls the bitmap is empty, whatever the row count, and never read. Part of an array's
+/// descriptor, which owns the bitmap; only this crate makes one.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, StagedType)]
 pub struct FfiValidity {
-    bits: FfiBitmap<u8>,
+    bits: RawBitmap<u8>,
     null_count: u64,
 }
 
 impl FfiValidity {
     /// Every row valid: no bits, no nulls.
-    pub const fn all_valid() -> Self {
+    pub(crate) const fn all_valid() -> Self {
         Self {
-            bits: FfiBitmap::empty(),
+            bits: RawBitmap::empty(),
             null_count: 0,
         }
     }
 
-    /// The validity of an Arrow array of `nulls`.
+    /// The validity of an Arrow array of `nulls`, which the caller keeps alive and
+    /// unchanged for as long as the result is read.
     pub(crate) fn from_nulls(nulls: Option<&NullBuffer>) -> Self {
         match nulls {
             Some(nulls) if nulls.null_count() != 0 => Self {
-                bits: FfiBitmap::new(nulls.inner().values(), nulls.offset(), nulls.len()),
+                bits: RawBitmap::new(nulls.inner().values(), nulls.offset(), nulls.len()),
                 null_count: nulls.null_count() as u64,
             },
             _ => Self::all_valid(),
@@ -219,14 +260,15 @@ impl<W: BitmapWord> Bitmap<W> {
     where
         B: Staged<Out = SRef<FfiBitmap<W>>> + Clone + 'static,
     {
-        let bitmap = ref_as_ptr(bitmap);
-        // SAFETY: a shared reference to a live descriptor, whose owner keeps the words it
-        // addresses alive and unchanged while the kernel reads them.
+        // The raw bitmap is the first field, and a bitmap is aligned for it.
+        let bitmap = ptr_cast::<RawBitmap<W>, FfiBitmap<W>, _>(ref_as_ptr(bitmap));
+        // SAFETY: the raw bitmap of a live `FfiBitmap`, which owns the words it addresses
+        // (unchanged: they are shared) for as long as the reference lives.
         let (offset, len, words) = unsafe {
             (
-                load_field_unchecked(bitmap.clone(), FfiBitmapType::bit_offset::<W>()),
-                load_field_unchecked(bitmap.clone(), FfiBitmapType::bit_len::<W>()),
-                field_addr(bitmap, FfiBitmapType::words::<W>())
+                load_field_unchecked(bitmap.clone(), RawBitmapType::bit_offset::<W>()),
+                load_field_unchecked(bitmap.clone(), RawBitmapType::bit_len::<W>()),
+                field_addr(bitmap, RawBitmapType::words::<W>())
                     .into_raw_slice::<W>()
                     .assume_shared(),
             )
@@ -252,7 +294,7 @@ impl<W: BitmapWord> Bitmap<W> {
             let bit = ctx.bind(add::<u64, _, _>(i, self.shift));
             let at = add::<u64, _, _>(self.first, shr::<u64, _, _>(bit, W::SHIFT));
             // SAFETY: `i < len`, so `shift + i` is a bit of the run, which is inside
-            // `words` (`FfiBitmap::new`).
+            // `words` (`RawBitmap::new`).
             let word = unsafe { element(self.words, at) };
             let in_word = int_cast::<W, u64, _>(bitand::<u64, _, _>(bit, Self::BITS - 1));
             // Shifted down to bit 0 in the word's own width, then the low byte.
@@ -370,7 +412,7 @@ pub(crate) struct BitmapView<P, W> {
 
 impl<P, W> BitmapView<P, W>
 where
-    P: Staged<Out = SPtr<FfiBitmap<W>>> + Clone + 'static,
+    P: Staged<Out = SPtr<RawBitmap<W>>> + Clone + 'static,
     W: BitmapWord,
 {
     /// The bitmap at `bitmap`.
@@ -389,7 +431,7 @@ where
     /// How many bits.
     pub(crate) fn len(&self) -> impl Staged<Out = u64> + Clone + use<P, W> {
         // SAFETY: `P` addresses an `FfiBitmap<W>` (its type).
-        unsafe { load_field_unchecked(self.bitmap.clone(), FfiBitmapType::bit_len::<W>()) }
+        unsafe { load_field_unchecked(self.bitmap.clone(), RawBitmapType::bit_len::<W>()) }
     }
 
     /// Bit `index` of the run.
@@ -404,15 +446,15 @@ where
     {
         // SAFETY: `P` addresses an `FfiBitmap<W>` (its type).
         let offset =
-            unsafe { load_field_unchecked(self.bitmap.clone(), FfiBitmapType::bit_offset::<W>()) };
+            unsafe { load_field_unchecked(self.bitmap.clone(), RawBitmapType::bit_offset::<W>()) };
         let bit = add::<u64, _, _>(offset, index.into_staged());
         let word_index = shr::<u64, _, _>(bit.clone(), W::SHIFT);
         // SAFETY: the descriptor and its words are alive (`new`'s contract); the read is
         // shared, and `bit_offset + index` is inside the run (the caller's bound), which
-        // is inside `words` (`FfiBitmap::new`).
+        // is inside `words` (`RawBitmap::new`).
         let word = unsafe {
             element(
-                field_addr(self.bitmap.clone(), FfiBitmapType::words::<W>())
+                field_addr(self.bitmap.clone(), RawBitmapType::words::<W>())
                     .into_raw_slice::<W>()
                     .assume_shared(),
                 word_index,
@@ -530,8 +572,7 @@ mod tests {
                 let compiled = compiler.compile(f).expect("compile");
                 for bitmap in runs(words) {
                     for i in 0..bitmap.len() + 3 {
-                        // SAFETY: `words` is alive.
-                        let want = unsafe { bitmap.get(i) }.unwrap_or(false);
+                        let want = bitmap.get(i).unwrap_or(false);
                         assert_eq!(compiled.call(&bitmap, i as u64), want, "{bitmap:?} bit {i}");
                     }
                 }
@@ -564,8 +605,7 @@ mod tests {
                 for bitmap in runs(words) {
                     for w in 0..words.len() + 1 {
                         let want = (0..width)
-                            // SAFETY: `words` is alive.
-                            .filter(|k| unsafe { bitmap.get(w * width + k) } == Some(true))
+                            .filter(|k| bitmap.get(w * width + k) == Some(true))
                             .fold(0u64, |word, k| word | 1 << k);
                         assert_eq!(
                             compiled.call(&bitmap, w as u64),
@@ -617,8 +657,7 @@ mod tests {
                 for (x, y) in runs(a).into_iter().zip(runs(b).into_iter().rev()) {
                     let bits = x.len().max(y.len()) as u64;
                     for (start, end) in [(0, bits), (3, width + 2), (width - 1, bits + 9), (5, 2)] {
-                        // SAFETY: `a` and `b` are alive.
-                        let set = |i: u64| unsafe {
+                        let set = |i: u64| {
                             x.get(i as usize) == Some(true) || y.get(i as usize) == Some(true)
                         };
                         let want = hash((start..end.min(bits)).filter(|&i| set(i)));
@@ -641,7 +680,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "bits 30..34 are past the 32 bits given")]
     fn a_bitmap_holds_its_bits() {
-        FfiBitmap::<u32>::new(&[0], 30, 4);
+        FfiBitmap::<u32>::new([0u32], 30, 4);
     }
 
     /// Every bit of a run starting mid-word, in words of every width, against the
@@ -654,8 +693,9 @@ mod tests {
                 let f = compiler.fun2(
                     "bit",
                     |_ctx, bitmap: Var<SRef<FfiBitmap<W>>>, i: Var<u64>| {
+                        let raw = ptr_cast::<RawBitmap<W>, FfiBitmap<W>, _>(ref_as_ptr(bitmap));
                         // SAFETY: the test's bitmap is alive and `i` inside it.
-                        unsafe { BitmapView::<_, W>::new(ref_as_ptr(bitmap)).bit(i) }
+                        unsafe { BitmapView::<_, W>::new(raw).bit(i) }
                     },
                 );
                 let compiled = compiler.compile(f).expect("compile");

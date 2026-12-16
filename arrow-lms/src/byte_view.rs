@@ -5,13 +5,9 @@
 //! `i` is `ByteView { views[i], table }`: a copy of the view, never a conversion, so
 //! describing an array costs one table entry per data buffer and nothing per row.
 //!
-//! Arrow's `data_buffers()` is `&[Buffer]`, not `repr(C)`, so the table has to be built,
-//! and a `Copy` descriptor cannot own it. [`ByteViewDescriptors<K>`] does: it builds one
-//! table for a set of arrays and the descriptors that point into it. That self-reference
-//! is sound because a `Box`'s heap memory does not move with its owner and nothing ever
-//! mutates either box; it is confined to this type, behind private fields.
-
-use std::marker::PhantomData;
+//! Arrow's `data_buffers()` is `&[Buffer]`, not `repr(C)`, so the table has to be built.
+//! The descriptor owns it, and the Arrow array it points into: both live on the heap, so
+//! they stay put when the descriptor moves, and nothing changes them.
 
 use arrow::{
     array::{Array, GenericByteViewArray},
@@ -57,7 +53,7 @@ macro_rules! arrow_byte_kind {
 
 arrow_byte_kind!(Utf8 => StringViewType, Utf8View; Binary => BinaryViewType, BinaryView);
 
-/// The layout of a [`FfiByteViewArray<K>`], whatever its kind.
+/// The layout of a [`FfiByteViewArray<K>`] a kernel reads, whatever its kind.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, StagedType)]
 struct RawByteViewArray {
@@ -68,33 +64,73 @@ struct RawByteViewArray {
     buffers: FfiSlice<ByteBuffer>,
 }
 
-/// One Arrow byte-view array of kind `K`, as a kernel reads it. Built only by
-/// [`ByteViewDescriptors`] (or [`empty`](Self::empty)), so its kind is the array's.
-#[repr(transparent)]
-#[derive(Clone, Copy, Debug, StagedType)]
-#[staged(transparent)]
-pub struct FfiByteViewArray<K: ByteKind> {
+/// One Arrow byte-view array of kind `K`, as a kernel reads it. It holds the Arrow array
+/// (a reference-counted clone) and the buffer table built for it, so a kernel given
+/// `&FfiByteViewArray<K>` reads both for as long as the call borrows it. Built only from
+/// an Arrow array of kind `K`, whose values are UTF-8 for `Utf8` (Arrow checks).
+#[repr(C)]
+#[derive(StagedType)]
+#[staged(opaque)]
+pub struct FfiByteViewArray<K: ArrowByteKind> {
+    /// What a kernel reads: the first field, at the descriptor's address.
     raw: RawByteViewArray,
-    _kind: PhantomData<fn() -> K>,
+    array: GenericByteViewArray<K::Arrow>,
+    /// One entry per data buffer of `array`, on the heap: its entries stay put when the
+    /// descriptor moves (or is cloned), and nothing changes them.
+    table: std::sync::Arc<[ByteBuffer]>,
 }
 
-impl<K: ByteKind> FfiByteViewArray<K> {
-    /// No rows: what a consumer stands in where a column is missing, so a row lookup
-    /// finds no value instead of branching on presence. Its buffers are null.
-    pub const fn empty() -> Self {
+impl<K: ArrowByteKind> Clone for FfiByteViewArray<K> {
+    fn clone(&self) -> Self {
         Self {
-            raw: RawByteViewArray {
-                views: FfiSlice::empty(),
-                validity: FfiValidity::all_valid(),
-                buffers: FfiSlice::empty(),
-            },
-            _kind: PhantomData,
+            raw: self.raw,
+            array: self.array.clone(),
+            table: self.table.clone(),
         }
+    }
+}
+
+impl<K: ArrowByteKind> std::fmt::Debug for FfiByteViewArray<K> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FfiByteViewArray")
+            .field("len", &self.len())
+            .field("num_buffers", &self.num_buffers())
+            .finish()
+    }
+}
+
+impl<K: ArrowByteKind> FfiByteViewArray<K> {
+    /// `array`'s views, validity and data buffers. Costs one table entry per data buffer
+    /// and nothing per row.
+    pub fn new(array: &GenericByteViewArray<K::Arrow>) -> Self {
+        let array = array.clone();
+        let table: std::sync::Arc<[ByteBuffer]> = (array.data_buffers().iter())
+            // SAFETY: the clone holds every data buffer, shared and unchanged (Arrow's
+            // buffers are immutable), for as long as the descriptor, and so the table,
+            // lives.
+            .map(|buffer| unsafe { ByteBuffer::new(buffer.as_slice()) })
+            .collect();
+        Self {
+            // The clone's buffers and the table are what the descriptor keeps alive.
+            raw: RawByteViewArray {
+                views: FfiSlice::new(array.views().as_ref()),
+                validity: FfiValidity::from_nulls(array.nulls()),
+                buffers: FfiSlice::new(&table),
+            },
+            array,
+            table,
+        }
+    }
+
+    /// No rows: what a consumer stands in where a column is missing, so a row lookup
+    /// finds no value instead of branching on presence.
+    pub fn empty() -> Self {
+        Self::new(&GenericByteViewArray::new_null(0))
     }
 
     /// The row count.
     pub fn len(&self) -> usize {
-        self.raw.views.len()
+        self.array.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -107,67 +143,7 @@ impl<K: ByteKind> FfiByteViewArray<K> {
 
     /// How many data buffers its views index.
     pub fn num_buffers(&self) -> usize {
-        self.raw.buffers.len()
-    }
-}
-
-/// Descriptors for a set of Arrow byte-view arrays of kind `K`, and the buffer table
-/// they point into. Built once, never mutated; see the `byte_view` module docs.
-///
-/// Nothing is copied: the table and descriptors point into the arrays' own buffers, so
-/// they are read only while those arrays are alive (as [`FfiArray`](crate::FfiArray)'s).
-#[derive(Debug)]
-pub struct ByteViewDescriptors<K: ByteKind> {
-    /// Every array's data buffers, back to back. Read only through `arrays`.
-    #[allow(dead_code)]
-    buffers: Box<[ByteBuffer]>,
-    /// One per array given, in order; each one's `buffers` is a window of `buffers`.
-    arrays: Box<[FfiByteViewArray<K>]>,
-}
-
-impl<K: ArrowByteKind> ByteViewDescriptors<K> {
-    /// Describe `arrays`, in order; `None` (no such column) is
-    /// [`FfiByteViewArray::empty`]. Costs one table entry per data buffer.
-    pub fn new<'a>(
-        arrays: impl IntoIterator<Item = Option<&'a GenericByteViewArray<K::Arrow>>>,
-    ) -> Self {
-        let arrays: Vec<_> = arrays.into_iter().collect();
-        // The table first, boxed, so the windows below point at where it stays.
-        let buffers: Box<[ByteBuffer]> = arrays
-            .iter()
-            .flatten()
-            .flat_map(|array| array.data_buffers())
-            // SAFETY: an Arrow buffer is immutable, and the descriptors are read only
-            // while the arrays are alive (the type's contract, as `FfiArray`'s).
-            .map(|buffer| unsafe { ByteBuffer::new(buffer.as_slice()) })
-            .collect();
-        let mut start = 0;
-        let arrays = arrays
-            .into_iter()
-            .map(|array| {
-                let Some(array) = array else {
-                    return FfiByteViewArray::empty();
-                };
-                let window = &buffers[start..start + array.data_buffers().len()];
-                start += window.len();
-                FfiByteViewArray {
-                    raw: RawByteViewArray {
-                        views: FfiSlice::new(array.views().as_ref()),
-                        validity: FfiValidity::from_nulls(array.nulls()),
-                        buffers: FfiSlice::new(window),
-                    },
-                    _kind: PhantomData,
-                }
-            })
-            .collect();
-        Self { buffers, arrays }
-    }
-}
-
-impl<K: ByteKind> ByteViewDescriptors<K> {
-    /// The descriptors, one per array given: what a kernel reads.
-    pub fn arrays(&self) -> &[FfiByteViewArray<K>] {
-        &self.arrays
+        self.table.len()
     }
 }
 
@@ -176,7 +152,7 @@ impl<K: ByteKind> ByteViewDescriptors<K> {
 // =============================================================================
 
 /// The staged reads behind [`ArrowArray`](crate::ArrowArray), for any kind.
-impl<K: ByteKind> FfiByteViewArray<K> {
+impl<K: ArrowByteKind> FfiByteViewArray<K> {
     /// The array at `array` as its kind-free layout.
     fn raw<P>(array: P) -> impl Staged<Out = SPtr<RawByteViewArray>> + Clone
     where
@@ -236,8 +212,7 @@ impl<K: ByteKind> FfiByteViewArray<K> {
         I: IntoStaged<u64>,
         I::Staged: Clone,
     {
-        // SAFETY: a window of its `ByteViewDescriptors`' table, alive and unchanged for
-        // the kernel run.
+        // SAFETY: the descriptor's own table, alive and unchanged while it is.
         let table = || unsafe {
             field_addr(Self::raw(array.clone()), RawByteViewArrayType::buffers())
                 .into_raw_slice::<ByteBuffer>()

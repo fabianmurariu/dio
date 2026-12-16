@@ -8,8 +8,8 @@
 //! - [`ColumnOps::column`] puts any array under a row range, comparing their lengths
 //!   once — one compare per column, none per row;
 //! - [`SchemaBatch::rows`](crate::SchemaBatch::rows) gives a batch's rows, and each of
-//!   its columns comes under them with no compare at all: every column of a batch has
-//!   its row count ([`SchemaBatch::new`](crate::SchemaBatch::new)'s contract).
+//!   its columns comes under them with no compare at all: every column of an
+//!   [`FfiBatch`](crate::FfiBatch) has its row count.
 //!
 //! ```ignore
 //! batch.rows(ctx, |ctx, rows| {
@@ -135,12 +135,12 @@ impl<'s> ColumnOps<'s> for Indices<'s> {
 
 /// A batch's rows: their [`Indices`] (by `Deref`), and its columns under them with no
 /// check. Lent by [`SchemaBatch::rows`](crate::SchemaBatch::rows).
-pub struct BatchRows<'s, 'r, B> {
+pub struct BatchRows<'s, 'r> {
     pub(crate) rows: &'r Indices<'s>,
-    pub(crate) batch: &'r crate::SchemaBatch<B>,
+    pub(crate) batch: &'r crate::SchemaBatch,
 }
 
-impl<'s, B> std::ops::Deref for BatchRows<'s, '_, B> {
+impl<'s> std::ops::Deref for BatchRows<'s, '_> {
     type Target = Indices<'s>;
 
     fn deref(&self) -> &Indices<'s> {
@@ -148,7 +148,7 @@ impl<'s, B> std::ops::Deref for BatchRows<'s, '_, B> {
     }
 }
 
-impl<'s, B: crate::FfiBatchOps> BatchRows<'s, '_, B> {
+impl<'s> BatchRows<'s, '_> {
     /// Column `index`, read as an `A`, under these rows: no check, every column of the
     /// batch has its row count.
     ///
@@ -157,7 +157,7 @@ impl<'s, B: crate::FfiBatchOps> BatchRows<'s, '_, B> {
     /// While staging, as [`SchemaBatch::column`](crate::SchemaBatch::column).
     pub fn column<A: ArrowArray>(&self, ctx: &Ctx, index: usize) -> Column<'s, A> {
         // The batch's row count is `'s`'s length (`SchemaBatch::rows`), and every column
-        // has as many rows (`SchemaBatch::new`).
+        // of an `FfiBatch` has as many rows (`FfiBatch::new`).
         Column::new(ctx, self.batch.column::<A>(index))
     }
 }
