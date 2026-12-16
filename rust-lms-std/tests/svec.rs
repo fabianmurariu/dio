@@ -1,6 +1,7 @@
 //! `SVec` round-trips: a JIT kernel pushes into a host-backed vector that *grows*
-//! mid-run (reallocating its buffer), and we verify the data survives — proving the
-//! control-block handle indirection keeps the baked pointer valid across growth.
+//! mid-run (reallocating its buffer), and we verify the data survives — proving that
+//! reloading the buffer pointer from the vector keeps it valid across growth. The vector
+//! is a parameter of every call (`&mut host`), so building its handle needs no `unsafe`.
 
 use rust_lms::prelude::*;
 mod common;
@@ -22,22 +23,22 @@ fn zero_sized_elements_are_rejected() {
 fn push_grows_and_reads_back() {
     for_each_backend(|mut compiler| {
         let mut host = HostVec::<i64>::new();
+        let grow = compiler.extern_fn::<SvecGrowExtern<i64>>();
 
-        let grow = compiler.extern_fn::<SvecGrowExtern>();
-        // SAFETY: `host` owns an i64 control block and outlives compilation and
-        // every call through `compiled`.
-        let mut svec = unsafe { SVec::<i64>::new(host.handle(), grow) };
-
-        let fill = compiler.fun1("fill", move |ctx, n: Var<u64>| {
-            range(0u64, n).for_each(ctx, |ctx, i| {
-                let v = ctx.bind(mul(int_cast::<i64, u64, _>(i), 10i64));
-                svec.push(ctx, v);
-            });
-            svec.len(ctx)
-        });
+        let fill = compiler.fun2(
+            "fill",
+            move |ctx, vec: Var<SRefMut<HostVec<i64>>>, n: Var<u64>| {
+                let mut svec = SVec::new(ctx, vec, grow);
+                range(0u64, n).for_each(ctx, |ctx, i| {
+                    let v = ctx.bind(mul(int_cast::<i64, u64, _>(i), 10i64));
+                    svec.push(ctx, v);
+                });
+                svec.len(ctx)
+            },
+        );
         let compiled = compiler.compile(fill).expect("compile");
 
-        let len = compiled.call(10);
+        let len = compiled.call(&mut host, 10);
         assert_eq!(len, 10);
         assert_eq!(host.len(), 10);
         assert_eq!(host.as_slice(), &[0, 10, 20, 30, 40, 50, 60, 70, 80, 90]);
@@ -51,25 +52,25 @@ fn push_grows_and_reads_back() {
 fn get_after_grow() {
     for_each_backend(|mut compiler| {
         let mut host = HostVec::<i64>::new();
+        let grow = compiler.extern_fn::<SvecGrowExtern<i64>>();
 
-        let grow = compiler.extern_fn::<SvecGrowExtern>();
-        // SAFETY: `host` owns an i64 control block and outlives compilation and
-        // every call through `compiled`.
-        let mut svec = unsafe { SVec::<i64>::new(host.handle(), grow) };
-
-        let sum_fn = compiler.fun1("sum", move |ctx, n: Var<u64>| {
-            // push 0..n
-            range(0u64, n).for_each(ctx, |ctx, i| {
-                let v = ctx.bind(int_cast::<i64, u64, _>(i));
-                svec.push(ctx, v);
-            });
-            // sum through a view
-            svec.as_slice().staged_iter().sum(ctx)
-        });
+        let sum_fn = compiler.fun2(
+            "sum",
+            move |ctx, vec: Var<SRefMut<HostVec<i64>>>, n: Var<u64>| {
+                let mut svec = SVec::new(ctx, vec, grow);
+                // push 0..n
+                range(0u64, n).for_each(ctx, |ctx, i| {
+                    let v = ctx.bind(int_cast::<i64, u64, _>(i));
+                    svec.push(ctx, v);
+                });
+                // sum through a view
+                svec.as_slice().staged_iter().sum(ctx)
+            },
+        );
         let compiled = compiler.compile(sum_fn).expect("compile");
 
         // 0+1+…+99 = 4950
-        let sum = compiled.call(100);
+        let sum = compiled.call(&mut host, 100);
         assert_eq!(sum, 4950);
         assert_eq!(host.len(), 100);
     });
@@ -81,13 +82,10 @@ fn get_after_grow() {
 fn set_overwrites() {
     for_each_backend(|mut compiler| {
         let mut host = HostVec::<u64>::new();
+        let grow = compiler.extern_fn::<SvecGrowExtern<u64>>();
 
-        let grow = compiler.extern_fn::<SvecGrowExtern>();
-        // SAFETY: `host` owns a u64 control block and outlives compilation and
-        // every call through `compiled`.
-        let mut svec = unsafe { SVec::<u64>::new(host.handle(), grow) };
-
-        let build = compiler.fun0("build", move |ctx| {
+        let build = compiler.fun1("build", move |ctx, vec: Var<SRefMut<HostVec<u64>>>| {
+            let mut svec = SVec::new(ctx, vec, grow);
             // push 5 zeros
             range(0u64, 5u64).for_each(ctx, |ctx, _i| {
                 let zero = ctx.var(0u64);
@@ -102,7 +100,7 @@ fn set_overwrites() {
         });
         let compiled = compiler.compile(build).expect("compile");
 
-        let len = compiled.call();
+        let len = compiled.call(&mut host);
         assert_eq!(len, 5);
         assert_eq!(host.as_slice(), &[0, 0, 42, 0, 7]);
     });
@@ -124,11 +122,10 @@ fn set_overwrites() {
 fn shared_views_coexist() {
     let mut host = HostVec::<i64>::new();
     let mut compiler = Compiler::new();
-    let grow = compiler.extern_fn::<SvecGrowExtern>();
-    // SAFETY: `host` owns the control block and outlives this staging scope.
-    let svec = unsafe { SVec::<i64>::new(host.handle(), grow) };
+    let grow = compiler.extern_fn::<SvecGrowExtern<i64>>();
 
-    let f = compiler.fun0("three_views", |ctx| {
+    let f = compiler.fun1("three_views", |ctx, vec: Var<SRefMut<HostVec<i64>>>| {
+        let mut svec = SVec::new(ctx, vec, grow);
         let a = svec.as_slice();
         let b = svec.as_slice();
         let c = a;
@@ -138,18 +135,12 @@ fn shared_views_coexist() {
         let la = ctx.bind_lt(a.len());
         let lb = ctx.bind_lt(b.len());
         let lc = ctx.bind_lt(c.len());
+        // The shared borrows ended at their last use, so a unique view is available.
+        let _unique = svec.as_mut_slice();
         ctx.bind(add(add(la, lb), lc))
     });
     let compiled = compiler.compile(f).expect("compile");
-    assert_eq!(compiled.call(), 0); // three views of an empty vec
-
-    // The shared borrows ended at their last use, so a unique view is available.
-    let mut host2 = HostVec::<i64>::new();
-    let mut compiler2 = Compiler::new();
-    let grow2 = compiler2.extern_fn::<SvecGrowExtern>();
-    // SAFETY: `host2` owns the control block and outlives this scope.
-    let mut svec2 = unsafe { SVec::<i64>::new(host2.handle(), grow2) };
-    let _unique = svec2.as_mut_slice();
+    assert_eq!(compiled.call(&mut host), 0); // three views of an empty vec
 }
 
 /// Take a view, finish with it, then grow. Non-lexical lifetimes end the borrow
@@ -160,11 +151,10 @@ fn shared_views_coexist() {
 fn view_released_then_grow() {
     for_each_backend(|mut compiler| {
         let mut host = HostVec::<i64>::new();
-        let grow = compiler.extern_fn::<SvecGrowExtern>();
-        // SAFETY: `host` owns the control block and outlives compilation and the call.
-        let mut svec = unsafe { SVec::<i64>::new(host.handle(), grow) };
+        let grow = compiler.extern_fn::<SvecGrowExtern<i64>>();
 
-        let f = compiler.fun0("grow_after_view", |ctx| {
+        let f = compiler.fun1("grow_after_view", |ctx, vec: Var<SRefMut<HostVec<i64>>>| {
+            let mut svec = SVec::new(ctx, vec, grow);
             let n = {
                 let view = svec.as_slice();
                 ctx.bind_lt(view.len())
@@ -174,7 +164,7 @@ fn view_released_then_grow() {
             svec.len(ctx)
         });
         let compiled = compiler.compile(f).expect("compile");
-        assert_eq!(compiled.call(), 1);
+        assert_eq!(compiled.call(&mut host), 1);
         assert_eq!(host.as_slice(), &[7i64]);
     });
 }
@@ -207,26 +197,28 @@ where
 fn one_helper_serves_a_parameter_and_an_svec_view() {
     for_each_backend(|mut compiler| {
         let mut host = HostVec::<i64>::new();
-        let grow = compiler.extern_fn::<SvecGrowExtern>();
-        // SAFETY: `host` outlives compilation and the call below.
-        let mut svec = unsafe { SVec::<i64>::new(host.handle(), grow) };
+        let grow = compiler.extern_fn::<SvecGrowExtern<i64>>();
 
-        let f = compiler.fun1("both", |ctx, arg: Var<SRef<Slice<i64>>>| {
-            for k in 1..=3i64 {
-                let v = ctx.var(k);
-                svec.push(ctx, v);
-            }
-            let from_param = total(ctx, arg);
-            let from_view = {
-                let view = svec.as_slice();
-                total(ctx, view)
-            };
-            add(from_param, from_view)
-        });
+        let f = compiler.fun2(
+            "both",
+            |ctx, vec: Var<SRefMut<HostVec<i64>>>, arg: Var<SRef<Slice<i64>>>| {
+                let mut svec = SVec::new(ctx, vec, grow);
+                for k in 1..=3i64 {
+                    let v = ctx.var(k);
+                    svec.push(ctx, v);
+                }
+                let from_param = total(ctx, arg);
+                let from_view = {
+                    let view = svec.as_slice();
+                    total(ctx, view)
+                };
+                add(from_param, from_view)
+            },
+        );
 
         let compiled = compiler.compile(f).expect("compile");
         // 30 from the parameter, 1+2+3 from the SVec view
-        assert_eq!(compiled.call(&[10i64, 20]), 36);
+        assert_eq!(compiled.call(&mut host, &[10i64, 20]), 36);
     });
 }
 
@@ -236,11 +228,10 @@ fn one_helper_serves_a_parameter_and_an_svec_view() {
 fn mutable_view_writes_through_the_common_api() {
     for_each_backend(|mut compiler| {
         let mut host = HostVec::<i64>::new();
-        let grow = compiler.extern_fn::<SvecGrowExtern>();
-        // SAFETY: `host` outlives compilation and the call below.
-        let mut svec = unsafe { SVec::<i64>::new(host.handle(), grow) };
+        let grow = compiler.extern_fn::<SvecGrowExtern<i64>>();
 
-        let f = compiler.fun0("fill", |ctx| {
+        let f = compiler.fun1("fill", |ctx, vec: Var<SRefMut<HostVec<i64>>>| {
+            let mut svec = SVec::new(ctx, vec, grow);
             for _ in 0..3 {
                 let z = ctx.var(0i64);
                 svec.push(ctx, z);
@@ -257,7 +248,7 @@ fn mutable_view_writes_through_the_common_api() {
         });
 
         let compiled = compiler.compile(f).expect("compile");
-        assert_eq!(compiled.call(), 3);
+        assert_eq!(compiled.call(&mut host), 3);
         assert_eq!(host.as_slice(), &[7i64, 0, 9]);
     });
 }
@@ -268,11 +259,10 @@ fn mutable_view_writes_through_the_common_api() {
 fn svec_view_iterates() {
     for_each_backend(|mut compiler| {
         let mut host = HostVec::<i64>::new();
-        let grow = compiler.extern_fn::<SvecGrowExtern>();
-        // SAFETY: `host` outlives compilation and the call below.
-        let mut svec = unsafe { SVec::<i64>::new(host.handle(), grow) };
+        let grow = compiler.extern_fn::<SvecGrowExtern<i64>>();
 
-        let f = compiler.fun0("sum_view", |ctx| {
+        let f = compiler.fun1("sum_view", |ctx, vec: Var<SRefMut<HostVec<i64>>>| {
+            let mut svec = SVec::new(ctx, vec, grow);
             for k in 1..=5i64 {
                 let v = ctx.var(k);
                 svec.push(ctx, v);
@@ -281,7 +271,7 @@ fn svec_view_iterates() {
             view.staged_iter().sum(ctx)
         });
         let compiled = compiler.compile(f).expect("compile");
-        assert_eq!(compiled.call(), 15); // 1+2+3+4+5
+        assert_eq!(compiled.call(&mut host), 15); // 1+2+3+4+5
     });
 }
 
@@ -307,22 +297,24 @@ fn svec_view_iterates() {
 fn slice_of_a_filled_svec_is_the_normal_use() {
     for_each_backend(|mut compiler| {
         let mut host = HostVec::<i64>::new();
-        let grow = compiler.extern_fn::<SvecGrowExtern>();
-        // SAFETY: `host` outlives compilation and the call below.
-        let mut svec = unsafe { SVec::<i64>::new(host.handle(), grow) };
+        let grow = compiler.extern_fn::<SvecGrowExtern<i64>>();
 
-        let f = compiler.fun1("sum_filled", |ctx, n: Var<u64>| {
-            range(0u64, n).for_each(ctx, |ctx, i| {
-                let v = ctx.bind(int_cast::<i64, u64, _>(i));
-                svec.push(ctx, v);
-            });
-            // All growth is behind us; the view is the natural way to read back.
-            let view = svec.as_slice();
-            total(ctx, view)
-        });
+        let f = compiler.fun2(
+            "sum_filled",
+            |ctx, vec: Var<SRefMut<HostVec<i64>>>, n: Var<u64>| {
+                let mut svec = SVec::new(ctx, vec, grow);
+                range(0u64, n).for_each(ctx, |ctx, i| {
+                    let v = ctx.bind(int_cast::<i64, u64, _>(i));
+                    svec.push(ctx, v);
+                });
+                // All growth is behind us; the view is the natural way to read back.
+                let view = svec.as_slice();
+                total(ctx, view)
+            },
+        );
 
         let compiled = compiler.compile(f).expect("compile");
-        assert_eq!(compiled.call(10), 45); // 0+1+…+9
+        assert_eq!(compiled.call(&mut host, 10), 45); // 0+1+…+9
         assert_eq!(host.len(), 10);
     });
 }
@@ -338,37 +330,39 @@ fn slice_of_a_filled_svec_is_the_normal_use() {
 fn push_then_bind_then_use_inside_a_loop() {
     for_each_backend(|mut compiler| {
         let mut host = HostVec::<i64>::new();
-        let grow = compiler.extern_fn::<SvecGrowExtern>();
-        // SAFETY: `host` outlives compilation and the call below.
-        let mut svec = unsafe { SVec::<i64>::new(host.handle(), grow) };
+        let grow = compiler.extern_fn::<SvecGrowExtern<i64>>();
 
         // Each iteration appends `i`, then reads back the element just written
         // through a freshly bound slice, accumulating the total.
-        let f = compiler.fun1("push_then_read", |ctx, n: Var<u64>| {
-            let acc = ctx.var(0i64);
-            range(0u64, n).for_each(ctx, |ctx, i| {
-                let v = ctx.bind(int_cast::<i64, u64, _>(i));
-                svec.push(ctx, v);
+        let f = compiler.fun2(
+            "push_then_read",
+            |ctx, vec: Var<SRefMut<HostVec<i64>>>, n: Var<u64>| {
+                let mut svec = SVec::new(ctx, vec, grow);
+                let acc = ctx.var(0i64);
+                range(0u64, n).for_each(ctx, |ctx, i| {
+                    let v = ctx.bind(int_cast::<i64, u64, _>(i));
+                    svec.push(ctx, v);
 
-                let last = {
-                    let view = svec.as_slice();
-                    view.with_indices(ctx, |ctx, s| {
-                        let last = ctx.var(0i64);
-                        // The push above makes `len >= 1`: the check always passes.
-                        s.check(ctx, sub(s.len(), 1u64), |ctx, at| {
-                            ctx.store(last, s.get(at))
-                        });
-                        last
-                    })
-                };
-                ctx.store(acc, add(acc, last));
-            });
-            acc
-        });
+                    let last = {
+                        let view = svec.as_slice();
+                        view.with_indices(ctx, |ctx, s| {
+                            let last = ctx.var(0i64);
+                            // The push above makes `len >= 1`: the check always passes.
+                            s.check(ctx, sub(s.len(), 1u64), |ctx, at| {
+                                ctx.store(last, s.get(at))
+                            });
+                            last
+                        })
+                    };
+                    ctx.store(acc, add(acc, last));
+                });
+                acc
+            },
+        );
 
         let compiled = compiler.compile(f).expect("compile");
         // Reads back 0,1,…,9 across ~3 reallocations.
-        assert_eq!(compiled.call(10), 45);
+        assert_eq!(compiled.call(&mut host, 10), 45);
         assert_eq!(host.as_slice(), &[0i64, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
     });
 }
@@ -383,32 +377,34 @@ fn push_then_bind_then_use_inside_a_loop() {
 fn bound_slice_hoists_the_descriptor_load_safely() {
     for_each_backend(|mut compiler| {
         let mut host = HostVec::<i64>::new();
-        let grow = compiler.extern_fn::<SvecGrowExtern>();
-        // SAFETY: `host` outlives compilation and the call below.
-        let mut svec = unsafe { SVec::<i64>::new(host.handle(), grow) };
+        let grow = compiler.extern_fn::<SvecGrowExtern<i64>>();
 
-        let f = compiler.fun1("hoist", |ctx, n: Var<u64>| {
-            let acc = ctx.var(0i64);
-            range(0u64, n).for_each(ctx, |ctx, i| {
-                let v = ctx.bind(int_cast::<i64, u64, _>(i));
-                svec.push(ctx, v);
-                let last = {
-                    let view = svec.as_slice();
-                    view.with_indices(ctx, |ctx, s| {
-                        let idx = ctx.bind(sub(s.len(), 1u64));
-                        let last = ctx.var(0i64);
-                        // The push above makes `len >= 1`: the check always passes.
-                        s.check(ctx, idx, |ctx, at| ctx.store(last, s.get(at)));
-                        last
-                    })
-                };
-                ctx.store(acc, add(acc, last));
-            });
-            acc
-        });
+        let f = compiler.fun2(
+            "hoist",
+            |ctx, vec: Var<SRefMut<HostVec<i64>>>, n: Var<u64>| {
+                let mut svec = SVec::new(ctx, vec, grow);
+                let acc = ctx.var(0i64);
+                range(0u64, n).for_each(ctx, |ctx, i| {
+                    let v = ctx.bind(int_cast::<i64, u64, _>(i));
+                    svec.push(ctx, v);
+                    let last = {
+                        let view = svec.as_slice();
+                        view.with_indices(ctx, |ctx, s| {
+                            let idx = ctx.bind(sub(s.len(), 1u64));
+                            let last = ctx.var(0i64);
+                            // The push above makes `len >= 1`: the check always passes.
+                            s.check(ctx, idx, |ctx, at| ctx.store(last, s.get(at)));
+                            last
+                        })
+                    };
+                    ctx.store(acc, add(acc, last));
+                });
+                acc
+            },
+        );
 
         let compiled = compiler.compile(f).expect("compile");
-        assert_eq!(compiled.call(10), 45);
+        assert_eq!(compiled.call(&mut host, 10), 45);
         assert_eq!(host.as_slice(), &[0i64, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
     });
 }

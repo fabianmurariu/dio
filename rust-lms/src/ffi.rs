@@ -24,6 +24,7 @@
 use std::{marker::PhantomData, slice};
 
 use crate::{
+    opaque::Opaque,
     refer::{SMutPtr, SPtr, SRef, SRefMut},
     slice::Slice,
     staged::{
@@ -748,6 +749,39 @@ where
     T: StagedType,
 {
     type Staged = ExternArgCast<VarUse<SRefMut<T>>, SRef<T>>;
+
+    fn into_extern_arg(self) -> Self::Staged {
+        ExternArgCast {
+            arg: self.use_once(),
+            _expected: PhantomData,
+        }
+    }
+}
+
+/// A typed unique reference passed where the extern declares `&mut T`, which
+/// `#[extern_fn]` stages as `SRefMut<Opaque<T>>`: the referent is the same `T`, so
+/// only the marker changes. For host state a kernel reads by field and hands back to
+/// its owner's externs (an `SVec`'s vector, say).
+impl<T> IntoExternArg<SRefMut<Opaque<T>>> for &mut Var<SRefMut<T>>
+where
+    T: StagedType<RuntimeValue = T>,
+{
+    type Staged = ExternArgCast<VarUse<SRefMut<T>>, SRefMut<Opaque<T>>>;
+
+    fn into_extern_arg(self) -> Self::Staged {
+        ExternArgCast {
+            arg: self.use_once(),
+            _expected: PhantomData,
+        }
+    }
+}
+
+/// As above, for an extern that declares `&T`.
+impl<T> IntoExternArg<SRef<Opaque<T>>> for &mut Var<SRefMut<T>>
+where
+    T: StagedType<RuntimeValue = T>,
+{
+    type Staged = ExternArgCast<VarUse<SRefMut<T>>, SRef<Opaque<T>>>;
 
     fn into_extern_arg(self) -> Self::Staged {
         ExternArgCast {

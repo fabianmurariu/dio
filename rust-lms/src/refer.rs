@@ -193,7 +193,7 @@ pub struct LoadRef<P> {
 impl<P, T> Staged for LoadRef<P>
 where
     P: Staged<Out = SRef<T>>,
-    T: StagedType,
+    T: CopyType,
 {
     type Out = T;
 
@@ -204,6 +204,18 @@ where
 }
 
 /// Create a load operation from an immutable reference.
+///
+/// Only a [`CopyType`] is read by value: a copy of a value that owns host memory (an
+/// opaque `Vec`, a `HostVec`) stored over another would leave two owners of one
+/// buffer, a double free:
+///
+/// ```compile_fail
+/// use rust_lms::prelude::*;
+///
+/// fn duplicate(a: Var<SRefMut<Opaque<Vec<u8>>>>, b: Var<SRef<Opaque<Vec<u8>>>>) {
+///     let _ = store_ref(a, load_ref(b)); // `Opaque<Vec<u8>>` is not `CopyType`
+/// }
+/// ```
 ///
 /// Raw pointers cannot use this safe reference operation:
 ///
@@ -217,7 +229,7 @@ where
 pub fn load_ref<P, T>(ptr: P) -> LoadRef<P>
 where
     P: Staged<Out = SRef<T>>,
-    T: StagedType,
+    T: CopyType,
 {
     LoadRef { ptr }
 }
@@ -506,7 +518,7 @@ impl<P, V, T> Staged for StoreRef<P, V>
 where
     P: Staged<Out = SRefMut<T>>,
     V: Staged<Out = T>,
-    T: StagedType,
+    T: CopyType,
 {
     type Out = ();
 
@@ -525,7 +537,7 @@ pub fn store_ref<P, V, T>(ptr: P, val: V) -> StoreRef<P::Staged, V>
 where
     P: IntoMutRef<T>,
     V: Staged<Out = T>,
-    T: StagedType,
+    T: CopyType,
 {
     StoreRef {
         ptr: ptr.into_mut_ref(),

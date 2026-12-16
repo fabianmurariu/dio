@@ -438,11 +438,13 @@ pub fn derive_staged_type(input: TokenStream) -> TokenStream {
     // prove the representation facts those traits require. Ordinary fields use
     // exact RuntimeValue equality. The small allowlist above covers the existing
     // pointer/usize-to-integer erasures and is checked by LAYOUT_VALID below.
+    //
+    // The struct need not be `Copy`: a staged by-value read or write needs `CopyType`,
+    // which requires it, and so do passing and returning it by value (`value_where`) and
+    // zeroing it. A non-`Copy` struct (one that owns host memory, say) is then only
+    // reached through references, and read and written by `Copy` field.
     let mut trusted_generics = input.generics.clone();
-    trusted_generics
-        .make_where_clause()
-        .predicates
-        .push(parse_quote!(#struct_name #ty_generics: ::core::marker::Copy));
+    trusted_generics.make_where_clause();
     for (field, staged_ty) in named_fields.iter().zip(&staged_types) {
         let field_ty = &field.ty;
         if !is_supported_erased_field(field_ty, staged_ty)
@@ -548,8 +550,16 @@ pub fn derive_staged_type(input: TokenStream) -> TokenStream {
     // All-zero bytes are a valid struct exactly when they are for every field. The
     // `for<'__zv>` keeps a bound on a concrete field type (`SRef<i64>: ZeroValid`, false)
     // from being a hard error: the impl then simply does not apply.
+    let value_where = {
+        let mut preds: Vec<proc_macro2::TokenStream> = vec![quote! { Self: ::core::marker::Copy }];
+        if let Some(wc) = trusted_where_clause {
+            preds.extend(wc.predicates.iter().map(|p| quote! { #p }));
+        }
+        quote! { where #(#preds),* }
+    };
+
     let zero_where = {
-        let mut preds: Vec<proc_macro2::TokenStream> = Vec::new();
+        let mut preds: Vec<proc_macro2::TokenStream> = vec![quote! { Self: ::core::marker::Copy }];
         if let Some(wc) = trusted_where_clause {
             preds.extend(wc.predicates.iter().map(|p| quote! { #p }));
         }
@@ -610,11 +620,11 @@ pub fn derive_staged_type(input: TokenStream) -> TokenStream {
             }
         }
 
-        unsafe impl #trusted_impl_generics ::rust_lms::types::RuntimeParam for #struct_name #ty_generics #trusted_where_clause {
+        unsafe impl #trusted_impl_generics ::rust_lms::types::RuntimeParam for #struct_name #ty_generics #value_where {
             type Arg<'call> = #struct_name #ty_generics;
         }
 
-        unsafe impl #trusted_impl_generics ::rust_lms::types::RuntimeResult for #struct_name #ty_generics #trusted_where_clause {
+        unsafe impl #trusted_impl_generics ::rust_lms::types::RuntimeResult for #struct_name #ty_generics #value_where {
             type Output<'call> = #struct_name #ty_generics;
         }
 

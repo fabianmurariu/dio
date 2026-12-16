@@ -370,6 +370,7 @@ where
     pub fn store<V>(&mut self, value: V) -> StoreRef<FieldAddr<VarUse<SRefMut<T>>, F>, V::Staged>
     where
         V: IntoStaged<F::Out>,
+        F::Out: CopyType,
     {
         store_ref(self.use_once(), value.into_staged())
     }

@@ -1,8 +1,8 @@
-//! [`SVec`] — a growable dynamic array proving **handle indirection**: bake a
-//! pointer to a stable [`RawVec`] control block, never to the movable buffer;
-//! every access reloads the buffer pointer from the block, and growth (the
-//! [`svec_grow`] extern) reallocs and writes the new pointer back. See the crate
-//! docs for the why.
+//! [`SVec`] — a growable dynamic array proving **handle indirection**: the kernel
+//! holds the address of a [`HostVec`], a parameter of the call, never of the movable
+//! buffer; every access reloads the buffer pointer from it, and growth (the
+//! [`svec_grow`] extern) reallocs and writes the new pointer back. See the crate docs
+//! for the why.
 
 use std::{
     alloc::{Layout, alloc, dealloc, handle_alloc_error, realloc},
@@ -11,157 +11,103 @@ use std::{
 
 use rust_lms::prelude::*;
 
-/// The stable control block: buffer pointer, element length, element capacity.
-/// `#[repr(C)]` + `StagedType` so the kernel reads/writes `ptr`/`len`/`cap` by
-/// field; `elem_size`/`elem_align` are host bookkeeping (the monomorphic
-/// `svec_grow` extern and [`HostVec`]'s allocation math), never touched by the
-/// kernel. Lives at a fixed host address ([`HostVec`] boxes it); its address is
-/// baked into the kernel.
+/// A growable vector the host owns and kernels push to: the buffer pointer, the element
+/// length and the capacity, `#[repr(C)]` so a kernel reads them by field. `T` is the
+/// **staged** element type; the buffer holds `T::RuntimeValue`s.
+///
+/// A kernel takes it as a parameter, `Var<SRefMut<HostVec<T>>>`, and the host passes
+/// `&mut host_vec` to each call: the borrow checker proves that the vector is live and
+/// unshared for the call, and the parameter's type that its elements are `T`'s. Between
+/// calls the vector may move; nothing holds its address.
 ///
 /// The fields are private, and so are their staged field tokens: code outside this
-/// module cannot point `ptr` somewhere else and have `svec_grow` reallocate it.
+/// module cannot point `ptr` somewhere else and have [`svec_grow`] reallocate it.
 ///
 /// ```compile_fail
-/// let _ = rust_lms_std::RawVecType::ptr();
+/// let _ = rust_lms_std::HostVecType::ptr::<i64>();
 /// ```
 #[repr(C)]
-#[derive(Clone, Copy, StagedType)]
-pub struct RawVec {
-    #[staged(SMutPtr<u8>)]
-    ptr: *mut u8,
+#[derive(StagedType)]
+pub struct HostVec<T: StagedType> {
+    #[staged(SMutPtr<T>)]
+    ptr: *mut T::RuntimeValue,
     #[staged(u64)]
     len: usize,
     #[staged(u64)]
     cap: usize,
-    #[staged(u64)]
-    elem_size: usize,
-    #[staged(u64)]
-    elem_align: usize,
 }
 
-fn allocation_layout(cap: usize, elem_size: usize, elem_align: usize) -> Layout {
-    let Some(bytes) = cap.checked_mul(elem_size) else {
+/// The layout of `cap` elements of `R`. Aborts on overflow: a capacity that does not
+/// fit `isize` bytes cannot have been allocated.
+fn allocation_layout<R>(cap: usize) -> Layout {
+    let Ok(layout) = Layout::array::<R>(cap) else {
         std::process::abort();
     };
-    let Ok(layout) = Layout::from_size_align(bytes, elem_align) else {
-        std::process::abort();
-    };
-    // `alloc`/`realloc` of zero bytes is undefined behaviour. A control block only
-    // reaches here with a zero size if it was not made by `HostVec` (a zeroed `RawVec`
-    // returned by a kernel, say): refuse it rather than trust it.
-    if layout.size() == 0 {
-        std::process::abort();
-    }
     layout
 }
 
-/// An element-typed handle to a [`HostVec`]'s stable control block.
-///
-/// This prevents the ordinary [`SVec`] constructor from pairing a host vector
-/// with the wrong staged runtime element type. It deliberately does not borrow
-/// the host owner because staged values are retained by [`Ctx`]; the lifetime
-/// requirement therefore remains part of [`SVec::new`]'s safety contract.
-pub struct HostVecHandle<R> {
-    ctrl: *mut RawVec,
-    _r: PhantomData<fn() -> R>,
-}
-
-impl<R> Clone for HostVecHandle<R> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<R> Copy for HostVecHandle<R> {}
-
-/// Host owner of an [`SVec`]'s storage: allocates the buffer, keeps the control
-/// block at a stable address (in a `Box`), and frees on drop. The host allocates
-/// it before the kernel is compiled and keeps it alive across the run — the same
-/// "host outlives the kernel" contract as the string [`BytesPool`] and the GROUP
-/// BY state. `R` is the **runtime** element type; the kernel-side [`SVec<T>`] uses
-/// the matching staged type `T` (with `T::size_of() == size_of::<R>()`).
-pub struct HostVec<R> {
-    raw: Box<RawVec>,
-    _r: PhantomData<R>,
-}
-
-impl<R> HostVec<R> {
+impl<T: StagedType> HostVec<T> {
     /// An empty vec (no allocation until the first `push` grows it).
     pub fn new() -> Self {
         assert!(
-            std::mem::size_of::<R>() != 0,
+            std::mem::size_of::<T::RuntimeValue>() != 0,
             "HostVec does not support zero-sized element types"
         );
         HostVec {
-            raw: Box::new(RawVec {
-                ptr: std::ptr::null_mut(),
-                len: 0,
-                cap: 0,
-                elem_size: std::mem::size_of::<R>(),
-                elem_align: std::mem::align_of::<R>(),
-            }),
-            _r: PhantomData,
-        }
-    }
-
-    /// A typed handle to the stable control block for [`SVec::new`].
-    pub fn handle(&mut self) -> HostVecHandle<R> {
-        HostVecHandle {
-            ctrl: &mut *self.raw,
-            _r: PhantomData,
+            ptr: std::ptr::null_mut(),
+            len: 0,
+            cap: 0,
         }
     }
 
     /// The current element count (as the kernel last left it).
     pub fn len(&self) -> usize {
-        self.raw.len
+        self.len
     }
 
     pub fn is_empty(&self) -> bool {
-        self.raw.len == 0
+        self.len == 0
     }
 
     /// The populated elements, for host-side read-back.
-    pub fn as_slice(&self) -> &[R] {
-        if self.raw.ptr.is_null() {
+    pub fn as_slice(&self) -> &[T::RuntimeValue] {
+        if self.ptr.is_null() {
             &[]
         } else {
-            // SAFETY: `ptr` is valid for `len` elements of `R` (the kernel only
-            // wrote indices `< len`, each sized `size_of::<R>()`).
-            unsafe { std::slice::from_raw_parts(self.raw.ptr as *const R, self.raw.len) }
+            // SAFETY: `ptr` holds `cap >= len` elements, the first `len` written by
+            // kernels through `SVec::push`, the only writer.
+            unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
         }
     }
 }
 
-impl<R> Default for HostVec<R> {
+impl<T: StagedType> Default for HostVec<T> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<R> Drop for HostVec<R> {
+impl<T: StagedType> Drop for HostVec<T> {
     fn drop(&mut self) {
-        if !self.raw.ptr.is_null() {
-            // SAFETY: `ptr`/`cap` came from `svec_grow` using this same
-            // `elem_size`/`elem_align`, so the layout matches the allocation.
+        if !self.ptr.is_null() {
+            // SAFETY: `ptr`/`cap` came from `svec_grow`, with this layout.
             unsafe {
-                let layout =
-                    allocation_layout(self.raw.cap, self.raw.elem_size, self.raw.elem_align);
-                dealloc(self.raw.ptr, layout);
-            }
+                dealloc(
+                    self.ptr.cast(),
+                    allocation_layout::<T::RuntimeValue>(self.cap),
+                )
+            };
         }
     }
 }
 
 /// Grow `v`'s buffer (double the capacity, or 4 from empty), reallocating and
-/// writing the new `ptr`/`cap` back into the control block. The **cold path** of
-/// [`SVec::push`] — the kernel calls this only when `len == cap`. Monomorphic
-/// (element size/align ride in the control block), so it serves any `SVec<T>`.
+/// writing the new `ptr`/`cap` back. The **cold path** of [`SVec::push`]: the kernel
+/// calls this only when `len == cap`.
 #[extern_fn]
-#[unsafe(no_mangle)]
-// Not `pub`: host code has no business growing a control block; kernels reach it
-// through `SvecGrowExtern`.
-pub(crate) extern "C" fn svec_grow(v: &mut RawVec) {
+// Not `pub`: host code has no business growing a vector; kernels reach it through
+// `SvecGrowExtern<T>`.
+pub(crate) extern "C" fn svec_grow<T: StagedType + 'static>(v: &mut HostVec<T>) {
     let new_cap = if v.cap == 0 {
         4
     } else {
@@ -170,21 +116,22 @@ pub(crate) extern "C" fn svec_grow(v: &mut RawVec) {
         };
         new_cap
     };
-    // SAFETY: sizes/aligns are the ones the buffer was (or will be) allocated with.
-    unsafe {
-        let new_layout = allocation_layout(new_cap, v.elem_size, v.elem_align);
-        let new_ptr = if v.ptr.is_null() {
+    let new_layout = allocation_layout::<T::RuntimeValue>(new_cap);
+    // SAFETY: the element is not zero-sized (`HostVec::new`), so neither layout is
+    // empty; the old one is the one `ptr` was allocated with.
+    let new_ptr = unsafe {
+        if v.ptr.is_null() {
             alloc(new_layout)
         } else {
-            let old_layout = allocation_layout(v.cap, v.elem_size, v.elem_align);
-            realloc(v.ptr, old_layout, new_layout.size())
-        };
-        if new_ptr.is_null() {
-            handle_alloc_error(new_layout);
+            let old_layout = allocation_layout::<T::RuntimeValue>(v.cap);
+            realloc(v.ptr.cast(), old_layout, new_layout.size())
         }
-        v.ptr = new_ptr;
-        v.cap = new_cap;
+    };
+    if new_ptr.is_null() {
+        handle_alloc_error(new_layout);
     }
+    v.ptr = new_ptr.cast();
+    v.cap = new_cap;
 }
 
 /// A shared borrow of an [`SVec`]'s storage.
@@ -196,16 +143,16 @@ pub(crate) extern "C" fn svec_grow(v: &mut RawVec) {
 /// to: `Ctx` retains staged expressions under a `'static` bound, so a view that
 /// itself implemented `Staged` would have its borrow pinned to `'static` and
 /// could never be released.
-pub struct SVecSlice<'a, T> {
+pub struct SVecSlice<'a, T: StagedType> {
     expr: SVecSliceExpr<T>,
     _borrow: PhantomData<&'a T>,
 }
 
 // Manual, so the derives do not impose a spurious `T: Copy` (the element is a
 // staged *marker*, not a runtime value).
-impl<T> Copy for SVecSlice<'_, T> {}
+impl<T: StagedType> Copy for SVecSlice<'_, T> {}
 
-impl<T> Clone for SVecSlice<'_, T> {
+impl<T: StagedType> Clone for SVecSlice<'_, T> {
     /// Shared views coexist, like `&[T]`.
     fn clone(&self) -> Self {
         *self
@@ -232,37 +179,34 @@ impl<'a, T: StagedType + 'static> LifetimeErased for SVecSlice<'a, T> {
 
 /// A unique borrow of an [`SVec`]'s storage. Neither `Copy` nor `Clone`:
 /// duplicating it would duplicate the exclusive capability.
-pub struct SVecSliceMut<'a, T> {
+pub struct SVecSliceMut<'a, T: StagedType> {
     expr: SVecSliceExprMut<T>,
     _borrow: PhantomData<&'a mut T>,
 }
 
-/// The buffer of the control block `block`, typed to `T`: reloaded, so it reflects the
-/// latest growth. The one place the type-erased buffer pointer is re-typed.
-fn raw_vec_data<T: StagedType + 'static>(
-    block: impl Staged<Out = SMutPtr<RawVec>> + Copy + 'static,
+/// The vector's buffer, typed: reloaded, so it reflects the latest growth.
+fn data<T: StagedType + 'static>(
+    at: Var<SMutPtr<HostVec<T>>>,
 ) -> impl Staged<Out = SMutPtr<T>> + Copy {
-    // SAFETY: every view/handle constructor guarantees `block` addresses a live control
-    // block of a `HostVec<T::RuntimeValue>`, and `ptr` is its declared staged field.
-    let ptr = unsafe { load_field_unchecked(block, RawVecType::ptr()) };
-    // SAFETY: aligned for `T`: that `HostVec` allocates its buffer with
-    // `elem_align = align_of::<T::RuntimeValue>()`, and an empty one holds null.
-    unsafe { ptr_cast_aligned_mut::<T, u8, _>(ptr) }
+    // SAFETY: `at` is the address of the `HostVec<T>` an `SVec` was built from, which
+    // the kernel's `SRefMut` parameter keeps live and unshared for the call.
+    unsafe { load_field_unchecked(at, HostVecType::ptr::<T>()) }
 }
 
-/// The staged `(ptr, len)` of an `SVec`'s storage, **reloaded** from the control
-/// block. A raw descriptor: it says nothing about validity, which is what the
-/// promotions in [`SVecSliceExpr`]/[`SVecSliceExprMut`] assert.
+/// The vector's length, reloaded.
+fn len<T: StagedType + 'static>(at: Var<SMutPtr<HostVec<T>>>) -> impl Staged<Out = u64> + Copy {
+    // SAFETY: as `data`.
+    unsafe { load_field_unchecked(at, HostVecType::len::<T>()) }
+}
+
+/// The staged `(ptr, len)` of the vector's storage, **reloaded**. A raw descriptor:
+/// it says nothing about validity, which is what the promotions in
+/// [`SVecSliceExpr`]/[`SVecSliceExprMut`] assert.
 fn raw_svec_slice<T: StagedType + 'static>(
-    ctrl: *mut RawVec,
+    at: Var<SMutPtr<HostVec<T>>>,
 ) -> impl Staged<Out = RawSliceMut<T>> + Copy {
-    let block = const_mut_ptr::<RawVec>(ctrl);
-    let data = raw_vec_data::<T>(block);
-    // SAFETY: every view/handle constructor guarantees `ctrl` addresses a live
-    // control block, and `len` is its declared staged field.
-    let len = unsafe { load_field_unchecked(block, RawVecType::len()) };
-    // SAFETY: `ptr`/`len` are exactly the descriptor the host maintains.
-    unsafe { slice_from_raw_parts_mut::<T, _, _>(data, len) }
+    // SAFETY: `ptr` holds `len` initialized elements: `push` is the only writer.
+    unsafe { slice_from_raw_parts_mut::<T, _, _>(data(at), len(at)) }
 }
 
 /// A shared staged slice over an [`SVec`]'s storage — the `Deref` target of
@@ -273,46 +217,44 @@ fn raw_svec_slice<T: StagedType + 'static>(
 /// `'static` bound, so a lifetime here would be forced to `'static` and would
 /// pin the view's borrow forever. The borrow lives on the guard instead.
 ///
-/// **Reloading on purpose.** Each use re-reads `(ptr, len)` from the control
-/// block, so even a copy that outlives its guard observes the current buffer
-/// after a growth rather than a stale pointer.
-pub(crate) struct SVecSliceExpr<T> {
-    ctrl: *mut RawVec,
-    _t: PhantomData<T>,
+/// **Reloading on purpose.** Each use re-reads `(ptr, len)` from the vector, so even
+/// a copy that outlives its guard observes the current buffer after a growth rather
+/// than a stale pointer.
+pub(crate) struct SVecSliceExpr<T: StagedType> {
+    at: Var<SMutPtr<HostVec<T>>>,
 }
 
-impl<T> Clone for SVecSliceExpr<T> {
+impl<T: StagedType> Clone for SVecSliceExpr<T> {
     fn clone(&self) -> Self {
         *self
     }
 }
-impl<T> Copy for SVecSliceExpr<T> {}
+impl<T: StagedType> Copy for SVecSliceExpr<T> {}
 
-// Lowers to the `(ptr, len)` pair the host control block maintains.
+// Lowers to the `(ptr, len)` pair the vector holds.
 impl<T: StagedType + 'static> Staged for SVecSliceExpr<T> {
     type Out = BorrowedSlice<'static, T>;
 
     fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
-        // SAFETY: `SVec`'s constructors require the host storage to outlive every
-        // generated use, and the guard that produced this expression borrows the
-        // handle, so no growth can be emitted while it is live.
-        unsafe { raw_svec_slice::<T>(self.ctrl).assume_borrowed() }.codegen(ctx)
+        // SAFETY: the vector is live for the call (the kernel's parameter), and the
+        // guard that produced this expression borrows the handle, so no growth can be
+        // emitted while it is live.
+        unsafe { raw_svec_slice::<T>(self.at).assume_borrowed() }.codegen(ctx)
     }
 }
 
 /// The unique twin of [`SVecSliceExpr`] — an [`SRefMut<Slice<T>>`] expression,
 /// so it carries the writing ops as well.
-pub(crate) struct SVecSliceExprMut<T> {
-    ctrl: *mut RawVec,
-    _t: PhantomData<T>,
+pub(crate) struct SVecSliceExprMut<T: StagedType> {
+    at: Var<SMutPtr<HostVec<T>>>,
 }
 
-impl<T> Clone for SVecSliceExprMut<T> {
+impl<T: StagedType> Clone for SVecSliceExprMut<T> {
     fn clone(&self) -> Self {
         *self
     }
 }
-impl<T> Copy for SVecSliceExprMut<T> {}
+impl<T: StagedType> Copy for SVecSliceExprMut<T> {}
 
 // As `SVecSliceExpr`, and the guard that produced it borrows the handle
 // mutably, so no other view of the same handle can coexist.
@@ -321,16 +263,8 @@ impl<T: StagedType + 'static> Staged for SVecSliceExprMut<T> {
 
     fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         // SAFETY: see the type-level note; exclusivity comes from the guard.
-        unsafe { raw_svec_slice::<T>(self.ctrl).assume_borrowed_mut() }.codegen(ctx)
+        unsafe { raw_svec_slice::<T>(self.at).assume_borrowed_mut() }.codegen(ctx)
     }
-}
-
-/// Load `len` from a control block. Shared by the views and [`SVec::len`] so the
-/// field offset lives in exactly one place.
-fn raw_vec_len(ctx: &Ctx, ctrl: *mut RawVec) -> Var<u64> {
-    // SAFETY: every constructor of a view or handle guarantees `ctrl` points at
-    // a live control block; `len` is one of its declared staged fields.
-    ctx.bind(unsafe { load_field_unchecked(const_mut_ptr::<RawVec>(ctrl), RawVecType::len()) })
 }
 
 // As `SVecSlice`, and the guard's `&mut` borrow gives exclusivity.
@@ -351,59 +285,28 @@ impl<'a, T: StagedType + 'static> LifetimeErased for SVecSliceMut<'a, T> {
     }
 }
 
-/// The kernel-side, typed handle to a [`HostVec`]'s storage. Generic over the
-/// **staged** element type `T`; carries the baked control-block address and the
-/// registered [`svec_grow`] extern handle. All ops emit staged code; only `push`'s
-/// grow branch calls the extern.
-pub struct SVec<T> {
-    ctrl: *mut RawVec,
-    grow: ExternRef<SvecGrowExtern>,
-    _t: PhantomData<T>,
+/// The kernel-side handle to a [`HostVec<T>`] parameter: it pushes, and lends the
+/// elements as slices. All ops emit staged code; only `push`'s grow branch calls the
+/// extern.
+pub struct SVec<T: StagedType + 'static> {
+    /// The parameter, kept for the grow call, which takes it back as `&mut HostVec<T>`.
+    vec: Var<SRefMut<HostVec<T>>>,
+    /// The same address, which the views reload `(ptr, len)` through.
+    at: Var<SMutPtr<HostVec<T>>>,
+    grow: ExternRef<SvecGrowExtern<T>>,
 }
 
 impl<T: StagedType + CopyType + 'static> SVec<T> {
-    /// Build a handle from a typed host-vector handle and the registered grow
-    /// extern (`compiler.extern_fn::<SvecGrowExtern>()`).
-    ///
-    /// # Safety
-    ///
-    /// The source [`HostVec`] must remain live and exclusively available to
-    /// generated code for every use of the returned handle.
-    pub unsafe fn new(
-        handle: HostVecHandle<T::RuntimeValue>,
-        grow: ExternRef<SvecGrowExtern>,
+    /// The handle to the kernel's vector parameter `vec`, with the registered grow
+    /// extern (`compiler.extern_fn::<SvecGrowExtern<T>>()`). It takes the parameter,
+    /// so there is one handle per vector.
+    pub fn new(
+        ctx: &Ctx,
+        mut vec: Var<SRefMut<HostVec<T>>>,
+        grow: ExternRef<SvecGrowExtern<T>>,
     ) -> Self {
-        // SAFETY: the typed handle establishes the element layout relationship;
-        // the caller supplies the remaining lifetime and exclusivity guarantee.
-        unsafe { Self::from_raw_unchecked(handle.ctrl, grow) }
-    }
-
-    /// Build a handle from an untyped, baked control-block pointer.
-    ///
-    /// This is the one documented escape hatch, for SQL code generation, where
-    /// the staged type is selected dynamically alongside the matching host
-    /// vector.
-    ///
-    /// # Safety
-    ///
-    /// `ctrl` must point to a live [`RawVec`] whose element layout exactly
-    /// matches `T::RuntimeValue`. The control block and its allocation must
-    /// remain live and exclusively available to generated code for every use
-    /// of the returned handle.
-    ///
-    /// **Borrow checking is per-handle.** Views borrow the handle they came
-    /// from, so a second handle reconstructed over the same control block
-    /// borrows independently and the compiler cannot relate the two. Callers
-    /// must therefore not reconstruct a handle while a view from an existing one
-    /// is live — that is the one aliasing rule this API cannot check for you.
-    /// (Reconstructing a handle *to push*, with no view outstanding, is fine and
-    /// is what `sql-gen` does per output column.)
-    pub unsafe fn from_raw_unchecked(ctrl: *mut RawVec, grow: ExternRef<SvecGrowExtern>) -> Self {
-        SVec {
-            ctrl,
-            grow,
-            _t: PhantomData,
-        }
+        let at = ctx.bind(ref_mut_as_ptr(vec.reborrow()));
+        SVec { vec, at, grow }
     }
 
     /// Borrow the storage as a shared view. Blocks growth through this handle
@@ -443,10 +346,7 @@ impl<T: StagedType + CopyType + 'static> SVec<T> {
     /// ```
     pub fn as_slice(&self) -> SVecSlice<'_, T> {
         SVecSlice {
-            expr: SVecSliceExpr {
-                ctrl: self.ctrl,
-                _t: PhantomData,
-            },
+            expr: SVecSliceExpr { at: self.at },
             _borrow: PhantomData,
         }
     }
@@ -455,28 +355,14 @@ impl<T: StagedType + CopyType + 'static> SVec<T> {
     /// view through this handle until it is dropped.
     pub fn as_mut_slice(&mut self) -> SVecSliceMut<'_, T> {
         SVecSliceMut {
-            expr: SVecSliceExprMut {
-                ctrl: self.ctrl,
-                _t: PhantomData,
-            },
+            expr: SVecSliceExprMut { at: self.at },
             _borrow: PhantomData,
         }
     }
 
-    /// A staged `*mut RawVec` to the control block (baked address, typed pointee).
-    fn ctrl(&self) -> ConstPtr<SMutPtr<RawVec>> {
-        const_mut_ptr::<RawVec>(self.ctrl)
-    }
-
-    /// The buffer pointer, typed to `T` — reloaded from the control block so it
-    /// reflects the latest growth. `*(ctrl.ptr) as *mut T`.
-    fn data(&self) -> impl Staged<Out = SMutPtr<T>> + Copy + use<T> {
-        raw_vec_data::<T>(self.ctrl())
-    }
-
     /// Current element count.
     pub fn len(&self, ctx: &Ctx) -> Var<u64> {
-        raw_vec_len(ctx, self.ctrl)
+        ctx.bind(len(self.at))
     }
 
     /// Append `v`, growing the buffer if full. `if len==cap { grow }; data[len]=v; len++`.
@@ -489,11 +375,10 @@ impl<T: StagedType + CopyType + 'static> SVec<T> {
     /// use rust_lms::prelude::*;
     /// use rust_lms_std::{HostVec, SVec, SvecGrowExtern};
     ///
-    /// let mut host = HostVec::<i64>::new();
     /// let mut compiler = Compiler::new();
-    /// let grow = compiler.extern_fn::<SvecGrowExtern>();
-    /// let mut svec = unsafe { SVec::<i64>::new(host.handle(), grow) };
-    /// let _f = compiler.fun0("k", |ctx| {
+    /// let grow = compiler.extern_fn::<SvecGrowExtern<i64>>();
+    /// let _f = compiler.fun1("k", |ctx, v: Var<SRefMut<HostVec<i64>>>| {
+    ///     let mut svec = SVec::new(ctx, v, grow);
     ///     let view = svec.as_slice();
     ///     let n = ctx.bind(view.len());
     ///     let v = ctx.bind(int_cast::<i64, u64, _>(n));
@@ -509,33 +394,27 @@ impl<T: StagedType + CopyType + 'static> SVec<T> {
     /// use rust_lms::prelude::*;
     /// use rust_lms_std::{HostVec, SVec, SvecGrowExtern};
     ///
-    /// let mut host = HostVec::<i64>::new();
     /// let mut compiler = Compiler::new();
-    /// let grow = compiler.extern_fn::<SvecGrowExtern>();
-    /// let mut svec = unsafe { SVec::<i64>::new(host.handle(), grow) };
-    /// let unique = svec.as_mut_slice();
-    /// let shared = svec.as_slice();
-    /// drop((unique, shared));
+    /// let grow = compiler.extern_fn::<SvecGrowExtern<i64>>();
+    /// let _f = compiler.fun1("k", |ctx, v: Var<SRefMut<HostVec<i64>>>| {
+    ///     let mut svec = SVec::new(ctx, v, grow);
+    ///     let unique = svec.as_mut_slice();
+    ///     let shared = svec.as_slice();
+    ///     drop((unique, shared));
+    ///     unit()
+    /// });
     /// ```
     pub fn push(&mut self, ctx: &Ctx, v: Var<T>) {
-        let len = self.len(ctx);
-        // SAFETY: guaranteed by `SVec::new`; `cap` is a field of the live
-        // control block.
-        let cap = ctx.bind(unsafe { load_field_unchecked(self.ctrl(), RawVecType::cap()) });
-        let ctrl = self.ctrl;
-        let grow = self.grow;
-        ctx.if_then(eq(len, cap), move |ctx| {
-            let ctrl_ptr = const_mut_ptr::<Opaque<RawVec>>(ctrl);
-            // SAFETY: `HostVec` owns this stable control block for the kernel
-            // call, and generated code is its only accessor during growth.
-            ctx.emit(unsafe { call_extern1_unchecked(grow, ctrl_ptr) });
-        });
-        // `grow` leaves `len` unchanged but may move the buffer — reload `data`.
-        let idx = ctx.bind(int_cast::<i64, u64, _>(len));
-        // SAFETY: growth establishes `len < cap`, so `data[len]` is writable.
-        ctx.emit(unsafe { store(ptr_offset_mut(self.data(), idx), v) });
-        let next = ctx.bind(add(len, 1u64));
-        // SAFETY: `len` is a writable field of the live control block.
-        ctx.emit(unsafe { store(field_addr(self.ctrl(), RawVecType::len()), next) });
+        let n = self.len(ctx);
+        // SAFETY: as `data`.
+        let cap = ctx.bind(unsafe { load_field_unchecked(self.at, HostVecType::cap::<T>()) });
+        let (vec, grow) = (&mut self.vec, self.grow);
+        ctx.if_then(eq(n, cap), move |ctx| ctx.emit(call_extern1(grow, vec)));
+        // `grow` leaves `len` unchanged but may move the buffer: `data` reloads it.
+        let idx = ctx.bind(int_cast::<i64, u64, _>(n));
+        // SAFETY: `n < cap` now, so `data[n]` is inside the allocation.
+        ctx.emit(unsafe { store(ptr_offset_mut(data(self.at), idx), v) });
+        // SAFETY: `len` is a field of the live vector.
+        ctx.emit(unsafe { store(field_addr(self.at, HostVecType::len::<T>()), add(n, 1u64)) });
     }
 }

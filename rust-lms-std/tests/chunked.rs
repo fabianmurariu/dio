@@ -279,21 +279,23 @@ fn empty_producer_yields_nothing() {
 fn filter_map_into_output_svec() {
     for_each_backend(|mut compiler| {
         let mut out = HostVec::<u64>::new();
-        let grow = compiler.extern_fn::<SvecGrowExtern>();
-        // SAFETY: `out` owns a u64 control block and outlives every call.
-        let mut svec = unsafe { SVec::<u64>::new(out.handle(), grow) };
+        let grow = compiler.extern_fn::<SvecGrowExtern<u64>>();
         let nodes = ChunkedIterFns::<Nodes>::register(&mut compiler);
         let neigh = ChunkedIterFns::<Neighbours>::register(&mut compiler);
-        let f = compiler.fun1("pipeline", move |ctx, g: Var<G>| {
-            nodes.iter1(g).for_each(ctx, |ctx, n| {
-                neigh
-                    .iter2(g, n)
-                    .filter(|_, b| eq(bitand(b, 1u64), 1u64))
-                    .map(move |_, b| add(mul(n, 1000u64), b))
-                    .for_each(ctx, |ctx, row| svec.push(ctx, row));
-            });
-            svec.len(ctx)
-        });
+        let f = compiler.fun2(
+            "pipeline",
+            move |ctx, vec: Var<SRefMut<HostVec<u64>>>, g: Var<G>| {
+                let mut svec = SVec::new(ctx, vec, grow);
+                nodes.iter1(g).for_each(ctx, |ctx, n| {
+                    neigh
+                        .iter2(g, n)
+                        .filter(|_, b| eq(bitand(b, 1u64), 1u64))
+                        .map(move |_, b| add(mul(n, 1000u64), b))
+                        .for_each(ctx, |ctx, row| svec.push(ctx, row));
+                });
+                svec.len(ctx)
+            },
+        );
         let compiled = compiler.compile(f).expect("compile");
         let g = boundary_graph();
         let expected: Vec<u64> = g
@@ -306,7 +308,7 @@ fn filter_map_into_output_svec() {
                     .map(move |b| n as u64 * 1000 + b)
             })
             .collect();
-        assert_eq!(compiled.call(&g), expected.len() as u64);
+        assert_eq!(compiled.call(&mut out, &g), expected.len() as u64);
         assert_eq!(out.as_slice(), expected.as_slice());
     });
 }
