@@ -73,12 +73,9 @@ pub extern "C" fn ch_nodes(g: &Graph, slot: &mut ChunkStart<u64>) {
 }
 
 /// Neighbours of `n`.
-///
-/// # Safety
-///
-/// `g` must outlive the kernel call that runs the traversal.
 #[extern_fn]
-pub unsafe extern "C" fn ch_neighbours(g: &Graph, n: u64, slot: &mut ChunkStart<u64>) {
+pub extern "C" fn ch_neighbours(g: &Graph, n: u64, slot: &mut ChunkStart<u64>) {
+    // SAFETY: the kernels only read `g`, which outlives their call.
     unsafe { slot.start_borrowed(g.adj[n as usize].iter().copied()) };
 }
 
@@ -110,14 +107,11 @@ impl Drop for Tracked<'_> {
 }
 
 /// Neighbours of `n` through `Tracked`.
-///
-/// # Safety
-///
-/// `g` must outlive the kernel call that runs the traversal.
 #[extern_fn]
-pub unsafe extern "C" fn ch_tracked(g: &Graph, n: u64, slot: &mut ChunkStart<u64>) {
+pub extern "C" fn ch_tracked(g: &Graph, n: u64, slot: &mut ChunkStart<u64>) {
     g.live.set(g.live.get() + 1);
     let items = g.adj[n as usize].clone().into_iter();
+    // SAFETY: the kernels only read `g`, which outlives their call.
     unsafe {
         slot.start_borrowed(Tracked {
             g,

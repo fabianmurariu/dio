@@ -221,13 +221,10 @@ pub trait Staged {                       // no longer `unsafe`
     (O(columns)), so `SchemaBatch::new` and `column::<A>` are safe.
 - Byte literals live in storage owned by the `Compiled` executable
   (`ctx.byte_literal::<Utf8>(&str)`), so a literal cannot outlive its kernel.
-- Opaque iterators: the producer extern returns a typed owning `OwnedIter<'a, K>`
-  (built only by `box_dyn_iter`), so `OpaqueIterFns::iter` is safe and `into_raw`
-  disappears.
-  - Producer slots are lifetime-branded (`SlotInit<'a, T>`, `ChunkStart<'a, R>`) and
-    share `'a` with the extern's borrowed arguments, so `emplace_iter`/`start_borrowed`
-    are safe.
-  - The iterator kinds are sealed to `DynIter`/`DynExactIter`.
+- Opaque iterators: the producer extern returns a typed owning `OwnedIter<T>`, so
+  building the staged iterator is safe and `into_raw` disappears. The iterator kinds are
+  sealed. (As done in M4.6: an iterator that borrows host data stays an `unsafe`
+  constructor; see M4.)
 
 ### R6. FFI: the macro holds the only `unsafe`
 
@@ -442,9 +439,10 @@ from the plan:
 
 ### M4: Host state as typed per-call parameters (R5, R2)
 
-**Status: items 1–5 done** (2026-12-16; commits 619de3b, 0d239f3, bf17512, 7f9336d and
-the one that records item 5). Items 6–8 are next. Since M3 (09c1040), counted the same
-way: rust-lms −11, derive +1, rust-lms-std −9, arrow-lms −3, tests and benches −44.
+**Status: items 1–6 done** (2026-12-16; commits 619de3b, 0d239f3, bf17512, 7f9336d,
+0207c16 and the one that records item 6). Items 7–8 are next. Since M3 (09c1040),
+counted the same way: rust-lms −15, derive +1, rust-lms-std −9, arrow-lms −3,
+tests and benches −98.
 Differences from the plan:
 
 - **A staged `assert`** (`control::assert`, a trap on both backends) checks what a
@@ -499,6 +497,31 @@ Differences from the plan:
     host when it is built.
   - `FfiValidity` keeps a `Copy`, by-value layout, but only this crate makes one, as part
     of an array's descriptor.
+- **Opaque iterators (item 6): owned iterators are safe; borrowing ones stay `unsafe`.**
+  - A producer returns `OwnedIter<T>` / `OwnedExactIter<T>`. These are the kinds, sealed,
+    and their `next`/`drop` externs come with them. `OwnedIter::new` takes a `'static`
+    iterator and is safe. `DynIter`, `box_dyn_iter`, `OpaqueIterOwner::into_raw` and
+    user-written kinds are gone.
+  - **The iterator calls its producer** (`fns.iter1(producer, g)`), and the handle is
+    never a staged value the kernel holds. A staged value is affine while staging, but the
+    code runs many times in a loop: a handle bound outside a loop and iterated inside it
+    would be freed once per iteration. `OwnedIter` is not `CopyType`, `RuntimeParam` or
+    `RuntimeResult`, so a handle from a direct `call_extern` can only leak.
+  - Reused slots: the producer gets `&mut SlotInit<T>` and calls `emplace` (safe,
+    `'static`) or `emplace_borrowed` (`unsafe`). The kernel empties the slot's vtable
+    before the producer runs, and treats an empty slot as no items, so
+    `ReusedOpaqueIterKind` is a safe trait. A second `emplace` drops the first.
+  - Chunked iterators (rust-lms-std): the producer must be a `SafeExternFn`, so the
+    kernel's arguments to it are checked. `ChunkStart::start_borrowed` stays `unsafe`.
+  - **Why borrowing stays `unsafe` (the plan was wrong).** The plan branded the slot with
+    the producer's argument lifetime (`SlotInit<'a, T>`). But that `'a` is only the
+    producer call. A kernel can pass `&G` to the producer from a `&mut G` it holds, then
+    pass `&mut G` to another extern while the iterator still reads `G`; staged references
+    carry no lifetime that could stop it. This is the reason `#[extern_fn]` already leaves
+    reference results unchecked. The contract of `OwnedIter::borrowing` /
+    `emplace_borrowed` / `start_borrowed` says it: nothing the kernel calls while it
+    iterates may take `&mut` to, or free, what the iterator borrows. M4.8's lend scopes are
+    the tool that could make this safe.
 
 1. `SVec`: the handle is built from `Var<SRefMut<Opaque<RawVec>>>`; `new` is safe; the
    `grow` call is a checked `call_extern1`. Field loads use `field_mut`.
@@ -515,9 +538,9 @@ Differences from the plan:
    primitive; descriptor methods take `SRef<Self>` (so `ValidityView::new`,
    `BitmapView::new` and the field loads are safe); `SchemaBatch` checks tags at entry;
    `column` uses a checked `get_ref`.
-6. Opaque iterators: `OwnedIter<'a, K>`, safe `iter`, sealed kinds; `SlotInit<'a, T>` and
-   `ChunkStart<'a, R>` make `emplace_iter`/`start_borrowed` safe and
-   `ReusedOpaqueIterKind` a safe trait.
+6. Opaque iterators: `OwnedIter<T>`, safe `iter1`/`iter2`, sealed kinds; `SlotInit<T>`
+   makes `ReusedOpaqueIterKind` a safe trait. Borrowing iterators keep an `unsafe`
+   constructor (see the status notes above).
 7. **Argument structs whose shape depends on the plan** (needed by sql-gen, §8). A kernel
    whose set of host states depends on the query plan takes **one** borrowed
    `#[derive(StagedType)]` argument struct:

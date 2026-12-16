@@ -43,32 +43,26 @@ pub struct Nums {
 /// Outer producer: node ids `0..len`. `Range<u64>` (16 B) → lives inline.
 #[extern_fn]
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nums_nodes(g: &Nums, slot: *mut ()) {
-    unsafe {
-        emplace_iter(slot as *mut OpaqueIterSlot<u64>, 0u64..g.adj.len() as u64);
-    }
+pub extern "C" fn nums_nodes(g: &Nums, slot: &mut SlotInit<u64>) {
+    slot.emplace(0u64..g.adj.len() as u64);
 }
 
 /// Inner producer: neighbours of `n`. `Copied<slice::Iter<u64>>` (16 B) → inline.
 #[extern_fn]
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nums_neighbours(g: &Nums, n: u64, slot: *mut ()) {
-    unsafe {
-        emplace_iter(
-            slot as *mut OpaqueIterSlot<u64>,
-            g.adj[n as usize].iter().copied(),
-        );
-    }
+pub extern "C" fn nums_neighbours(g: &Nums, n: u64, slot: &mut SlotInit<u64>) {
+    // SAFETY: the kernel only reads `g`, which outlives its call.
+    unsafe { slot.emplace_borrowed(g.adj[n as usize].iter().copied()) };
 }
 
 struct NodesK;
-unsafe impl ReusedOpaqueIterKind for NodesK {
+impl ReusedOpaqueIterKind for NodesK {
     type Item = u64;
     type Init = NumsNodesExtern;
 }
 
 struct NeighK;
-unsafe impl ReusedOpaqueIterKind for NeighK {
+impl ReusedOpaqueIterKind for NeighK {
     type Item = u64;
     type Init = NumsNeighboursExtern;
 }
@@ -107,5 +101,45 @@ fn nested_traversal_sums_neighbours_with_zero_allocation() {
             allocs, 0,
             "nested traversal allocated {allocs} times (expected 0 — iterators live in the reused slots)"
         );
+    });
+}
+
+/// Emplaces only for even `n`: on odd ones the slot is left empty.
+#[extern_fn]
+#[unsafe(no_mangle)]
+pub extern "C" fn nums_even_neighbours(g: &Nums, n: u64, slot: &mut SlotInit<u64>) {
+    if n.is_multiple_of(2) {
+        // SAFETY: the kernel only reads `g`, which outlives its call.
+        unsafe { slot.emplace_borrowed(g.adj[n as usize].iter().copied()) };
+    }
+}
+
+struct EvenNeighK;
+impl ReusedOpaqueIterKind for EvenNeighK {
+    type Item = u64;
+    type Init = NumsEvenNeighboursExtern;
+}
+
+/// A producer that emplaces nothing yields no items, even in a slot an earlier
+/// traversal filled (the slot is reused for every node).
+#[test]
+fn an_empty_slot_yields_nothing() {
+    for_each_backend(|mut compiler| {
+        let nodes = compiler.reused_opaque_iter_fns::<NodesK>();
+        let neigh = compiler.reused_opaque_iter_fns::<EvenNeighK>();
+        let f = compiler.fun1("sum_even", move |ctx, g: Var<SRef<Opaque<Nums>>>| {
+            let total = ctx.var(0u64);
+            nodes.iter1(g).for_each(ctx, move |ctx, n| {
+                neigh.iter2(g, n).for_each(ctx, move |ctx, dst| {
+                    ctx.store(total, add(total, dst));
+                });
+            });
+            total
+        });
+        let compiled = compiler.compile(f).expect("compile");
+        let g = Nums {
+            adj: vec![vec![1, 2], vec![40], vec![3], vec![50, 60]],
+        };
+        assert_eq!(compiled.as_fn().call(&g), 1 + 2 + 3);
     });
 }

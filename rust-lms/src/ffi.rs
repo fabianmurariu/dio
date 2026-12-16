@@ -696,6 +696,16 @@ pub struct ExternArgCast<A, T> {
     _expected: PhantomData<T>,
 }
 
+impl<A, T> ExternArgCast<A, T> {
+    /// `arg` as a `T`, which the caller has checked has `arg`'s ABI.
+    pub(crate) fn new(arg: A) -> Self {
+        Self {
+            arg,
+            _expected: PhantomData,
+        }
+    }
+}
+
 impl<A, T> Staged for ExternArgCast<A, T>
 where
     A: Staged,

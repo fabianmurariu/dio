@@ -217,10 +217,11 @@ pub type ChunkStartRef<T> = SRefMut<Opaque<ChunkStart<Rt<T>>>>;
 /// `init(args.., slot: &mut ChunkStart<R>)`, which calls [`ChunkStart::start`].
 ///
 /// Safe to implement: a producer that starts nothing yields an empty iteration,
-/// and the slot's type fixes the item type it may start.
+/// the slot's type fixes the item type it may start, and the producer is a safe extern,
+/// so the kernel's arguments to it are checked as any call's are.
 pub trait ChunkedIterKind: 'static {
     type Item: OpaqueIterItem;
-    type Init: ExternFn<Ret = ()>;
+    type Init: SafeExternFn<Ret = ()>;
 }
 
 /// The registered externs for a kind. `Copy`, so capture it into kernel closures.
@@ -260,7 +261,9 @@ where
         let init = self.init;
         ChunkedIter {
             fns: self,
-            // SAFETY: `slot` is this traversal's reset stack slot (see `SlotView`).
+            // SAFETY: `slot` is this traversal's reset stack slot (see `SlotView`), the
+            // `&mut ChunkStart` the producer takes; `Init` is a safe extern, so `a` is
+            // an argument it accepts.
             init: Box::new(move |slot| Box::new(unsafe { call_extern2_unchecked(init, a, slot) })),
         }
     }

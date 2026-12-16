@@ -1,81 +1,228 @@
-//! Opaque external iterators: drive a heap-allocated Rust iterator (e.g.
-//! `Box<dyn Iterator<Item = u64>>`) from staged code via `extern "C"` calls.
+//! Opaque external iterators: drive a heap-allocated Rust iterator from staged code
+//! through extern calls.
 //!
-//! A producer extern fn returns an opaque handle ([`OpaqueHandle`] — a thin
-//! `*mut ()`); a *kind* bundles the `next`/`drop` (and optionally
-//! `len`/`next_value`) extern fns that operate on it. The resulting source is a
-//! [`StagedIterator`], so every combinator/terminal applies.
+//! A producer extern returns the iterator as an [`OwnedIter<T>`] (or an
+//! [`OwnedExactIter<T>`], which also knows its length). The kind (the returned type)
+//! supplies the `next`/`drop` (and `len`/`next_value`) externs that drive it, so the
+//! staged iterator is safe to build: the producer's return type says what the handle is.
 //!
 //! ```ignore
-//! let all_nodes = compiler.extern_fn::<IterAllNodes>();       // producer
-//! let nodes = compiler.opaque_iter_fns::<NodesKind>();        // next + drop
-//! let f = compiler.fun1("count", move |ctx, g: Var<FFIGraph>| {
-//!     nodes.iter(call_extern1(all_nodes, g)).count(ctx)
+//! #[extern_fn]
+//! pub extern "C" fn all_nodes(g: &Graph) -> OwnedIter<u64> {
+//!     OwnedIter::new(g.node_ids())                                // a `'static` iterator
+//! }
+//!
+//! let all_nodes = compiler.extern_fn::<AllNodesExtern>();
+//! let nodes = compiler.opaque_iter_fns::<OwnedIter<u64>>();     // next + drop
+//! let f = compiler.fun1("count", move |ctx, g: Var<SRef<Opaque<Graph>>>| {
+//!     nodes.iter1(all_nodes, g).count(ctx)
 //! });
 //! ```
+//!
+//! **The iterator calls its producer.** The handle never becomes a staged value the
+//! kernel holds: a staged value is used once while staging, but code in a loop runs many
+//! times, and a handle held outside the loop would be freed once per iteration.
 //!
 //! **Single-pass:** an external iterator is consumed once, so each source drives
 //! exactly one terminal (no `zip`/replay). The handle is freed by `drop` on
 //! every loop exit, including early `break` from `any`/`find`/`take_while`.
 
-use std::marker::PhantomData;
+use std::{marker::PhantomData, ptr::NonNull};
 
 use crate::{
     control::not,
     ctx::Ctx,
-    ffi::{ExternFn, ExternRef, call_extern1_unchecked, stack_array},
+    ffi::{
+        CallExtern1, CallExtern2, ExternArgCast, ExternFn, ExternRef, IntoExternArg, SafeExternFn,
+        call_extern1, call_extern1_unchecked, call_extern2, stack_array,
+    },
     label::{Label, zeroed},
     num::{add, ge},
+    opaque::Opaque,
     option::{COption, COptionType, is_none, payload_unchecked},
-    refer::{SMutPtr, load_mut, ptr_cast_mut, ptr_is_null},
+    refer::{SMutPtr, SRefMut, load_mut, ptr_cast_mut, ptr_is_null},
     staged::{RawValue, SigSpec, Staged, Value, ValueId, Var},
     types::{CopyType, ScalarType, StagedType},
 };
 
 use super::traits::{Close, Cursor, StagedIterator};
 
-/// The staged type of an opaque iterator handle: a thin `*mut ()` pointer.
-///
-/// Producer/`next`/`drop`/… extern fns all take or return `*mut ()`, which
-/// `#[extern_fn]` maps to this type.
+/// The staged type of an opaque iterator handle inside rust-lms: a thin `*mut ()`.
 pub type OpaqueHandle = SMutPtr<()>;
 
+type Rt<T> = <T as StagedType>::RuntimeValue;
+type DynBox<T> = Box<dyn Iterator<Item = Rt<T>>>;
+type DynExactBox<T> = Box<dyn ExactSizeIterator<Item = Rt<T>>>;
+
 // =============================================================================
-// Kinds: bundle the extern fns that operate on a handle
+// What a producer returns
 // =============================================================================
 
-/// An opaque-iterator kind: the `next`/`drop` extern fns over its handle.
+/// An iterator over `T`s that a producer extern hands to a kernel, which drives it and
+/// drops it. Owned: dropping it on the host (a producer that never returns it) frees it.
 ///
-/// - `Next`: `extern "C" fn(*mut ()) -> COption<Item>`
-/// - `Drop`: `extern "C" fn(*mut ())`
-/// # Safety
-///
-/// `Next` and `Drop` must operate on the same handle representation. `Next`
-/// may only read or mutate the handle and `Drop` must consume it exactly once.
-pub unsafe trait OpaqueIterKind: 'static {
+/// One thin pointer (`Box<Box<dyn Iterator>>`). Not `Copy`, and a kernel can neither
+/// store it, return it, nor take it as an argument: only the [`OpaqueIterFns`] that
+/// called its producer drives it.
+#[repr(transparent)]
+pub struct OwnedIter<T: OpaqueIterItem> {
+    raw: NonNull<DynBox<T>>,
+}
+
+impl<T: OpaqueIterItem> OwnedIter<T> {
+    /// `it`, which owns what it reads. An iterator that borrows needs
+    /// [`borrowing`](Self::borrowing):
+    ///
+    /// ```compile_fail
+    /// use rust_lms::prelude::*;
+    ///
+    /// fn producer(data: &[u64]) -> OwnedIter<u64> {
+    ///     OwnedIter::new(data.iter().copied()) // error: `data` must be 'static
+    /// }
+    /// ```
+    pub fn new(it: impl Iterator<Item = Rt<T>> + 'static) -> Self {
+        Self::from_box(Box::new(it))
+    }
+
+    /// `it`, which borrows host data: typically what the producer was given.
+    ///
+    /// # Safety
+    ///
+    /// Everything `it` borrows stays valid, and is changed by nothing `it` does not
+    /// expect, until the kernel drops it, which it does before its call returns. The
+    /// producer's arguments are borrowed only for its own call, so this is the
+    /// producer's claim about the kernel: in particular, no call the kernel makes while
+    /// it iterates takes `&mut` to, or frees, what `it` borrows.
+    pub unsafe fn borrowing<'a>(it: impl Iterator<Item = Rt<T>> + 'a) -> Self {
+        let it: Box<dyn Iterator<Item = Rt<T>> + 'a> = Box::new(it);
+        // SAFETY: only the trait object's lifetime bound changes, so the layout is the
+        // same; the caller keeps what it borrows valid until it is dropped.
+        Self::from_box(unsafe {
+            std::mem::transmute::<Box<dyn Iterator<Item = Rt<T>> + 'a>, DynBox<T>>(it)
+        })
+    }
+
+    fn from_box(it: DynBox<T>) -> Self {
+        Self {
+            raw: NonNull::from(Box::leak(Box::new(it))),
+        }
+    }
+}
+
+impl<T: OpaqueIterItem> Drop for OwnedIter<T> {
+    fn drop(&mut self) {
+        // SAFETY: `raw` is the box `from_box` leaked, owned by `self`.
+        drop(unsafe { Box::from_raw(self.raw.as_ptr()) });
+    }
+}
+
+/// An [`OwnedIter`] that knows its length: the kernel runs a counted loop, and its
+/// `count` is one call.
+#[repr(transparent)]
+pub struct OwnedExactIter<T: OpaqueIterItem> {
+    raw: NonNull<DynExactBox<T>>,
+}
+
+impl<T: OpaqueIterItem> OwnedExactIter<T> {
+    /// `it`, which owns what it reads.
+    pub fn new(it: impl ExactSizeIterator<Item = Rt<T>> + 'static) -> Self {
+        Self::from_box(Box::new(it))
+    }
+
+    /// `it`, which borrows host data.
+    ///
+    /// # Safety
+    ///
+    /// As [`OwnedIter::borrowing`].
+    pub unsafe fn borrowing<'a>(it: impl ExactSizeIterator<Item = Rt<T>> + 'a) -> Self {
+        let it: Box<dyn ExactSizeIterator<Item = Rt<T>> + 'a> = Box::new(it);
+        // SAFETY: as in `OwnedIter::borrowing`.
+        Self::from_box(unsafe {
+            std::mem::transmute::<Box<dyn ExactSizeIterator<Item = Rt<T>> + 'a>, DynExactBox<T>>(it)
+        })
+    }
+
+    fn from_box(it: DynExactBox<T>) -> Self {
+        Self {
+            raw: NonNull::from(Box::leak(Box::new(it))),
+        }
+    }
+}
+
+impl<T: OpaqueIterItem> Drop for OwnedExactIter<T> {
+    fn drop(&mut self) {
+        // SAFETY: `raw` is the box `from_box` leaked, owned by `self`.
+        drop(unsafe { Box::from_raw(self.raw.as_ptr()) });
+    }
+}
+
+// SAFETY: each is one non-null pointer, as `SMutPtr<()>` is. Neither is `CopyType`,
+// `ZeroValid`, `ConstantType`, `RuntimeParam` nor `RuntimeResult`: a kernel gets one only
+// from its producer's call, and the iterator that made the call consumes it.
+unsafe impl<T: OpaqueIterItem> StagedType for OwnedIter<T> {
+    type RuntimeValue = Self;
+
+    fn scalar_type() -> ScalarType {
+        ScalarType::Ptr
+    }
+}
+
+// SAFETY: as for `OwnedIter`.
+unsafe impl<T: OpaqueIterItem> StagedType for OwnedExactIter<T> {
+    type RuntimeValue = Self;
+
+    fn scalar_type() -> ScalarType {
+        ScalarType::Ptr
+    }
+}
+
+// =============================================================================
+// Kinds: the externs that drive what a producer returns
+// =============================================================================
+
+mod kind_sealed {
+    pub trait Sealed {}
+}
+
+/// What a producer returns, with the `next`/`drop` externs that drive it: [`OwnedIter`]
+/// and [`OwnedExactIter`]. Sealed: the externs must match the handle.
+pub trait OpaqueIterKind: StagedType + kind_sealed::Sealed + 'static {
     /// The element type returned by `next`.
     type Item: OpaqueIterItem;
-    /// `next(it) -> COption<Item>`.
+    #[doc(hidden)]
     type Next: ExternFn<Args = (OpaqueHandle,), Ret = COptionType<Self::Item>>;
-    /// `drop(it)`.
+    #[doc(hidden)]
     type Drop: ExternFn<Args = (OpaqueHandle,), Ret = ()>;
 }
 
-/// An [`OpaqueIterKind`] that also knows its length, enabling a tighter counted
-/// loop and an O(1) `count`.
-///
-/// - `Len`: `extern "C" fn(*mut ()) -> u64`
-/// - `NextValue`: `extern "C" fn(*mut ()) -> Item` (valid for `len` calls)
-/// # Safety
-///
-/// `Len` and `NextValue` must use the same handle representation as
-/// [`OpaqueIterKind`]. `NextValue` must return one initialized item for every
-/// call up to the length reported by `Len`.
-pub unsafe trait ExactSizeOpaqueIterKind: OpaqueIterKind {
-    /// `len(it) -> u64`.
+/// An [`OpaqueIterKind`] that also knows its length: a counted loop and a one-call
+/// `count`. Sealed: [`OwnedExactIter`].
+pub trait ExactSizeOpaqueIterKind: OpaqueIterKind {
+    #[doc(hidden)]
     type Len: ExternFn<Args = (OpaqueHandle,), Ret = u64>;
-    /// `next_value(it) -> Item`, called exactly `len` times (no `Option`).
+    /// `next_value(it) -> Item`, called at most `len` times.
+    #[doc(hidden)]
     type NextValue: ExternFn<Args = (OpaqueHandle,), Ret = Self::Item>;
+}
+
+impl<T: OpaqueIterItem> kind_sealed::Sealed for OwnedIter<T> {}
+impl<T: OpaqueIterItem> kind_sealed::Sealed for OwnedExactIter<T> {}
+
+impl<T: OpaqueIterItem> OpaqueIterKind for OwnedIter<T> {
+    type Item = T;
+    type Next = DynNext<T>;
+    type Drop = DynDrop<T>;
+}
+
+impl<T: OpaqueIterItem> OpaqueIterKind for OwnedExactIter<T> {
+    type Item = T;
+    type Next = DynExactNext<T>;
+    type Drop = DynExactDrop<T>;
+}
+
+impl<T: OpaqueIterItem> ExactSizeOpaqueIterKind for OwnedExactIter<T> {
+    type Len = DynLen<T>;
+    type NextValue = DynNextValue<T>;
 }
 
 // =============================================================================
@@ -97,19 +244,40 @@ impl<K: OpaqueIterKind> Clone for OpaqueIterFns<K> {
 impl<K: OpaqueIterKind> Copy for OpaqueIterFns<K> {}
 
 impl<K: OpaqueIterKind> OpaqueIterFns<K> {
-    /// Wrap a handle expression (the producer's result) into a source.
-    ///
-    /// # Safety
-    ///
-    /// The expression must evaluate to a fresh live handle for `K`. Ownership
-    /// is transferred to the returned iterator, which will call `K::Drop`
-    /// exactly once when its staged traversal exits.
-    pub unsafe fn iter<H>(self, handle: H) -> OpaqueIter<K, H>
+    /// The iterator `producer(a)` returns, called once per traversal.
+    pub fn iter1<P, A, AType>(
+        self,
+        producer: ExternRef<P>,
+        a: A,
+    ) -> OpaqueIter<K, CallExtern1<P, A::Staged>>
     where
-        H: Staged<Out = OpaqueHandle> + 'static,
+        P: SafeExternFn<Args = (AType,), Ret = K>,
+        A: IntoExternArg<AType>,
+        AType: StagedType,
     {
+        self.source(call_extern1(producer, a))
+    }
+
+    /// The iterator `producer(a, b)` returns, called once per traversal.
+    pub fn iter2<P, A, B, AType, BType>(
+        self,
+        producer: ExternRef<P>,
+        a: A,
+        b: B,
+    ) -> OpaqueIter<K, CallExtern2<P, A::Staged, B::Staged>>
+    where
+        P: SafeExternFn<Args = (AType, BType), Ret = K>,
+        A: IntoExternArg<AType>,
+        B: IntoExternArg<BType>,
+        AType: StagedType,
+        BType: StagedType,
+    {
+        self.source(call_extern2(producer, a, b))
+    }
+
+    fn source<H: Staged<Out = K>>(self, call: H) -> OpaqueIter<K, H> {
         OpaqueIter {
-            handle,
+            call,
             next: self.next,
             drop: self.drop,
             _kind: PhantomData,
@@ -117,7 +285,7 @@ impl<K: OpaqueIterKind> OpaqueIterFns<K> {
     }
 }
 
-/// `len`/`next_value`/`next`/`drop` extern refs for an ExactSize kind, via
+/// `len`/`next_value`/`drop` extern refs for an ExactSize kind, via
 /// [`Compiler::exact_opaque_iter_fns`].
 pub struct ExactSizeOpaqueIterFns<K: ExactSizeOpaqueIterKind> {
     len: ExternRef<K::Len>,
@@ -133,19 +301,40 @@ impl<K: ExactSizeOpaqueIterKind> Clone for ExactSizeOpaqueIterFns<K> {
 impl<K: ExactSizeOpaqueIterKind> Copy for ExactSizeOpaqueIterFns<K> {}
 
 impl<K: ExactSizeOpaqueIterKind> ExactSizeOpaqueIterFns<K> {
-    /// Wrap a handle expression into an ExactSize source (counted loop).
-    ///
-    /// # Safety
-    ///
-    /// The expression must evaluate to a fresh live handle for `K`. Ownership
-    /// is transferred to the returned iterator, which will call `K::Drop`
-    /// exactly once after its final use.
-    pub unsafe fn iter<H>(self, handle: H) -> ExactSizeOpaqueIter<K, H>
+    /// The iterator `producer(a)` returns, as a counted loop.
+    pub fn iter1<P, A, AType>(
+        self,
+        producer: ExternRef<P>,
+        a: A,
+    ) -> ExactSizeOpaqueIter<K, CallExtern1<P, A::Staged>>
     where
-        H: Staged<Out = OpaqueHandle> + 'static,
+        P: SafeExternFn<Args = (AType,), Ret = K>,
+        A: IntoExternArg<AType>,
+        AType: StagedType,
     {
+        self.source(call_extern1(producer, a))
+    }
+
+    /// The iterator `producer(a, b)` returns, as a counted loop.
+    pub fn iter2<P, A, B, AType, BType>(
+        self,
+        producer: ExternRef<P>,
+        a: A,
+        b: B,
+    ) -> ExactSizeOpaqueIter<K, CallExtern2<P, A::Staged, B::Staged>>
+    where
+        P: SafeExternFn<Args = (AType, BType), Ret = K>,
+        A: IntoExternArg<AType>,
+        B: IntoExternArg<BType>,
+        AType: StagedType,
+        BType: StagedType,
+    {
+        self.source(call_extern2(producer, a, b))
+    }
+
+    fn source<H: Staged<Out = K>>(self, call: H) -> ExactSizeOpaqueIter<K, H> {
         ExactSizeOpaqueIter {
-            handle,
+            call,
             len: self.len,
             next_value: self.next_value,
             drop: self.drop,
@@ -175,13 +364,22 @@ impl Compiler {
     }
 }
 
+/// Bind the producer's result as the handle the kind's externs take: the call is made
+/// here, once per traversal, and its result is used by nothing else.
+fn bind_handle<K: OpaqueIterKind, H: Staged<Out = K> + 'static>(
+    ctx: &Ctx,
+    call: H,
+) -> Var<OpaqueHandle> {
+    ctx.bind(ExternArgCast::<H, OpaqueHandle>::new(call))
+}
+
 // =============================================================================
 // OpaqueIter: next/drop source (storage-pointer loop)
 // =============================================================================
 
-/// A [`StagedIterator`] over an opaque external iterator, driven by `next`/`drop`.
+/// A [`StagedIterator`] over the iterator a producer returns, driven by `next`/`drop`.
 pub struct OpaqueIter<K: OpaqueIterKind, H> {
-    handle: H,
+    call: H,
     next: ExternRef<K::Next>,
     drop: ExternRef<K::Drop>,
     _kind: PhantomData<K>,
@@ -190,15 +388,15 @@ pub struct OpaqueIter<K: OpaqueIterKind, H> {
 impl<K, H> StagedIterator for OpaqueIter<K, H>
 where
     K: OpaqueIterKind,
-    H: Staged<Out = OpaqueHandle> + 'static,
+    H: Staged<Out = K> + 'static,
 {
     type Item = K::Item;
     type Cursor = OpaqueCursor<K>;
 
     fn open(self, ctx: &Ctx) -> OpaqueCursor<K> {
-        // Bind the handle once; every step and the final drop use it.
+        // Call the producer once; every step and the final drop use its handle.
         OpaqueCursor {
-            handle: ctx.bind(self.handle),
+            handle: bind_handle(ctx, self.call),
             next: self.next,
             drop: self.drop,
         }
@@ -224,7 +422,7 @@ impl<K: OpaqueIterKind> Cursor for OpaqueCursor<K> {
     fn next(self, ctx: &Ctx, done: Label<'_>) -> (Var<K::Item>, Self::Close) {
         // A closed handle is null (see `DropHandle::close`): it has no more items.
         ctx.exit_if(ptr_is_null(self.handle), done);
-        // SAFETY: `handle` is non-null, so it is the live handle this kind's producer
+        // SAFETY: `handle` is non-null, so it is the live handle of `K` the producer
         // returned: `DropHandle::close` nulls it when it frees it.
         let mut opt = ctx.bind(unsafe {
             call_extern1_unchecked::<K::Next, _, OpaqueHandle>(self.next, self.handle)
@@ -276,10 +474,10 @@ where
 // ExactSizeOpaqueIter: counted loop via len/next_value
 // =============================================================================
 
-/// A [`StagedIterator`] over an opaque external iterator with a known length:
-/// a counted loop calling `next_value`, and an O(1) [`count`](Self::count).
+/// A [`StagedIterator`] over the iterator a producer returns, with a known length:
+/// a counted loop calling `next_value`, and a one-call [`count`](Self::count).
 pub struct ExactSizeOpaqueIter<K: ExactSizeOpaqueIterKind, H> {
-    handle: H,
+    call: H,
     len: ExternRef<K::Len>,
     next_value: ExternRef<K::NextValue>,
     drop: ExternRef<K::Drop>,
@@ -289,16 +487,15 @@ pub struct ExactSizeOpaqueIter<K: ExactSizeOpaqueIterKind, H> {
 impl<K, H> ExactSizeOpaqueIter<K, H>
 where
     K: ExactSizeOpaqueIterKind,
-    H: Staged<Out = OpaqueHandle> + 'static,
+    H: Staged<Out = K> + 'static,
 {
-    /// O(1) element count: `len(it)`, then `drop(it)` — no iteration.
+    /// The element count: `len(it)`, then `drop(it)`, with no iteration.
     pub fn count(self, ctx: &Ctx) -> Var<u64> {
-        let handle = ctx.bind(self.handle);
-        // SAFETY: `handle` came from this iterator kind's producer and remains
-        // live until the matching drop call below.
+        let handle = bind_handle(ctx, self.call);
+        // SAFETY: the live handle of `K` the producer just returned, dropped below.
         let n = ctx
             .bind(unsafe { call_extern1_unchecked::<K::Len, _, OpaqueHandle>(self.len, handle) });
-        // SAFETY: this is the matching drop for the same live handle.
+        // SAFETY: the matching drop for the same live handle, which nothing uses after.
         ctx.emit(unsafe { call_extern1_unchecked::<K::Drop, _, OpaqueHandle>(self.drop, handle) });
         n
     }
@@ -307,14 +504,14 @@ where
 impl<K, H> StagedIterator for ExactSizeOpaqueIter<K, H>
 where
     K: ExactSizeOpaqueIterKind,
-    H: Staged<Out = OpaqueHandle> + 'static,
+    H: Staged<Out = K> + 'static,
 {
     type Item = K::Item;
     type Cursor = ExactSizeOpaqueCursor<K>;
 
     fn open(self, ctx: &Ctx) -> ExactSizeOpaqueCursor<K> {
-        let handle = ctx.bind(self.handle);
-        // SAFETY: `handle` is the live handle produced for this iterator kind.
+        let handle = bind_handle(ctx, self.call);
+        // SAFETY: the live handle of `K` the producer just returned.
         let len = ctx
             .bind(unsafe { call_extern1_unchecked::<K::Len, _, OpaqueHandle>(self.len, handle) });
         ExactSizeOpaqueCursor {
@@ -347,7 +544,8 @@ impl<K: ExactSizeOpaqueIterKind> Cursor for ExactSizeOpaqueCursor<K> {
         ctx.exit_if(ge(pos, self.len), done);
         // A closed handle is null (see `DropHandle::close`).
         ctx.exit_if(ptr_is_null(self.handle), done);
-        // SAFETY: `pos < len`, so `next_value` is never called past the end.
+        // SAFETY: the live handle (non-null), and `pos < len`, so `next_value` is never
+        // called past the end.
         let elem = ctx.bind(unsafe {
             call_extern1_unchecked::<K::NextValue, _, OpaqueHandle>(self.next_value, self.handle)
         });
@@ -363,13 +561,11 @@ impl<K: ExactSizeOpaqueIterKind> Cursor for ExactSizeOpaqueCursor<K> {
 }
 
 // =============================================================================
-// Generic kinds over `Box<dyn Iterator>` / `Box<dyn ExactSizeIterator>`
+// The library's externs over `OwnedIter` / `OwnedExactIter`
 // =============================================================================
 //
-// The library supplies the `next`/`drop`/`len`/`next_value` extern fns
-// generically (monomorphized per item type), so a user only writes the
-// domain-specific producer that boxes their iterator. Structured values such as
-// fat slices are reconstructed from the `COption<Item>` payload by the neutral layer.
+// Monomorphized per item type. Structured values such as fat slices are reconstructed
+// from the `COption<Item>` payload by the neutral layer.
 
 /// A copyable staged item that can cross an opaque iterator's storage-pointer ABI.
 pub trait OpaqueIterItem: StagedType + CopyType + Copy + 'static
@@ -385,93 +581,9 @@ where
 {
 }
 
-/// RAII owner for a thin, double-boxed dynamic iterator handle.
-///
-/// Dropping this value releases an iterator that was never transferred to
-/// generated code. Use [`into_raw`](Self::into_raw) only at the extern boundary
-/// that returns the handle to a matching [`DynIter<T>`].
-pub struct OpaqueIterOwner<'a, T: 'a> {
-    raw: *mut Box<dyn Iterator<Item = T> + 'a>,
-}
-
-impl<T> Drop for OpaqueIterOwner<'_, T> {
-    fn drop(&mut self) {
-        // SAFETY: `raw` comes from `Box::into_raw` below and ownership has not
-        // been transferred while this owner still exists.
-        unsafe { drop(Box::from_raw(self.raw)) };
-    }
-}
-
-impl<'a, T> OpaqueIterOwner<'a, T> {
-    /// Transfer ownership into an erased handle returned by an extern producer.
-    ///
-    /// # Safety
-    ///
-    /// The handle must be consumed exactly once by the `next`/`drop` functions
-    /// for [`DynIter<T>`], before any data borrowed by the iterator expires. It
-    /// must not be reconstructed or freed through any other type.
-    pub unsafe fn into_raw(self) -> *mut () {
-        let raw = self.raw.cast();
-        std::mem::forget(self);
-        raw
-    }
-}
-
-/// Double-box an iterator into an RAII-owned thin handle (the inner
-/// `Box<dyn ..>` is a fat pointer; the outer box makes the handle one pointer).
-///
-/// The owner retains the iterator's borrow lifetime and frees it unless raw
-/// ownership is explicitly transferred at an extern producer boundary. Pair
-/// the transferred handle with [`DynIter<T>`].
-pub fn box_dyn_iter<'a, T: 'a>(it: impl Iterator<Item = T> + 'a) -> OpaqueIterOwner<'a, T> {
-    let inner: Box<dyn Iterator<Item = T> + 'a> = Box::new(it);
-    OpaqueIterOwner {
-        raw: Box::into_raw(Box::new(inner)),
-    }
-}
-
-/// RAII owner for a thin, double-boxed exact-size iterator handle.
-pub struct ExactOpaqueIterOwner<'a, T: 'a> {
-    raw: *mut Box<dyn ExactSizeIterator<Item = T> + 'a>,
-}
-
-impl<T> Drop for ExactOpaqueIterOwner<'_, T> {
-    fn drop(&mut self) {
-        // SAFETY: `raw` comes from `Box::into_raw` below and ownership has not
-        // been transferred while this owner still exists.
-        unsafe { drop(Box::from_raw(self.raw)) };
-    }
-}
-
-impl<'a, T> ExactOpaqueIterOwner<'a, T> {
-    /// Transfer ownership into an erased handle returned by an extern producer.
-    ///
-    /// # Safety
-    ///
-    /// The handle must be consumed exactly once by the `len`/`next_value`/`drop`
-    /// functions for [`DynExactIter<T>`], before any borrowed data expires. It
-    /// must not be reconstructed or freed through any other type.
-    pub unsafe fn into_raw(self) -> *mut () {
-        let raw = self.raw.cast();
-        std::mem::forget(self);
-        raw
-    }
-}
-
-/// Like [`box_dyn_iter`] but preserves `ExactSizeIterator` for the `len` /
-/// counted-loop fast path. Pair a transferred handle with [`DynExactIter<T>`].
-pub fn box_dyn_exact_iter<'a, T: 'a>(
-    it: impl ExactSizeIterator<Item = T> + 'a,
-) -> ExactOpaqueIterOwner<'a, T> {
-    let inner: Box<dyn ExactSizeIterator<Item = T> + 'a> = Box::new(it);
-    ExactOpaqueIterOwner {
-        raw: Box::into_raw(Box::new(inner)),
-    }
-}
-
-// SAFETY for all of the below: `it` is a handle from `box_dyn_iter` /
-// `box_dyn_exact_iter` for the matching trait object and item type, used only
-// within the call window where the boxed iterator is alive.
+// SAFETY for all of the below: `it` is the pointer of a live `OwnedIter<T>` /
+// `OwnedExactIter<T>` (a `Box<dyn ..>` behind a box), as the kind that names these fns
+// requires, and each `*_drop` is called once, after which nothing uses it.
 
 unsafe extern "C" fn dyn_next<T: Copy>(it: *mut ()) -> COption<T> {
     unsafe { (*(it as *mut Box<dyn Iterator<Item = T>>)).next().into() }
@@ -557,38 +669,6 @@ dyn_extern!(DynExactDrop, dyn_exact_drop, dyn_exact_drop_thunk, ());
 dyn_extern!(DynLen, dyn_len, dyn_len_thunk, u64);
 dyn_extern!(DynNextValue, dyn_next_value, dyn_next_value_thunk, T);
 
-/// Kind for a `Box<dyn Iterator<Item = T>>` (scalar `T`). Drive it with
-/// [`Compiler::opaque_iter_fns`] over the producer's handle.
-pub struct DynIter<T>(PhantomData<T>);
-unsafe impl<T: OpaqueIterItem> OpaqueIterKind for DynIter<T>
-where
-    T::RuntimeValue: Copy,
-{
-    type Item = T;
-    type Next = DynNext<T>;
-    type Drop = DynDrop<T>;
-}
-
-/// Kind for a `Box<dyn ExactSizeIterator<Item = T>>` (scalar `T`): the counted
-/// loop and O(1) `count` via [`Compiler::exact_opaque_iter_fns`] (also usable via
-/// the plain next/drop path).
-pub struct DynExactIter<T>(PhantomData<T>);
-unsafe impl<T: OpaqueIterItem> OpaqueIterKind for DynExactIter<T>
-where
-    T::RuntimeValue: Copy,
-{
-    type Item = T;
-    type Next = DynExactNext<T>;
-    type Drop = DynExactDrop<T>;
-}
-unsafe impl<T: OpaqueIterItem> ExactSizeOpaqueIterKind for DynExactIter<T>
-where
-    T::RuntimeValue: Copy,
-{
-    type Len = DynLen<T>;
-    type NextValue = DynNextValue<T>;
-}
-
 // =============================================================================
 // Reused-storage opaque iterators (no per-call allocation in nested loops)
 // =============================================================================
@@ -597,8 +677,7 @@ where
 // iterator is created once *per outer element*. Instead of boxing each time, we
 // reserve one slot per nesting level (a JIT stack slot) and reconstruct the
 // iterator in place. Because the slot is type-erased, it carries its own
-// 2-entry vtable (`next`/`drop` fn pointers) that the producer fills — see the
-// module/`OpaqueIterSlot` docs.
+// 2-entry vtable (`next`/`drop` fn pointers) that the producer fills.
 
 use crate::{compiler::Compiler, staged::CompilationContext};
 use std::mem::MaybeUninit;
@@ -607,92 +686,119 @@ use std::mem::MaybeUninit;
 /// fit live in the slot (zero allocation); larger ones fall back to one heap box.
 pub const OPAQUE_ITER_INLINE_CAP: usize = 256;
 
-/// Reused per-nesting-level storage for one type-erased iterator.
+type SlotFn = unsafe extern "C" fn(*const u8, *mut u8);
+
+/// The storage one reused-storage traversal keeps one iterator in: what a producer's
+/// `init` extern receives (`&mut SlotInit<T>`) and fills with [`emplace`](Self::emplace).
 ///
 /// Layout (`#[repr(C)]`, storage first so it gets the 16-byte alignment):
 /// `[ storage: [u8; CAP] | next: fn | drop: fn | data: *mut u8 ]`.
-/// `next`/`drop` are the hand-rolled mini-vtable filled by [`emplace_iter`];
-/// `data` points into `storage` (inline) or at a heap box (fallback).
+/// `next`/`drop` are the hand-rolled mini-vtable `emplace` fills; `data` points into
+/// `storage` (inline) or at a heap box (fallback). The kernel empties the vtable before
+/// the producer runs, so a producer that emplaces nothing yields no items.
 #[repr(C, align(16))]
-pub struct OpaqueIterSlot<T> {
+pub struct SlotInit<T> {
     storage: [MaybeUninit<u8>; OPAQUE_ITER_INLINE_CAP],
-    next: Option<unsafe extern "C" fn(*const u8, *mut u8)>,
-    drop: Option<unsafe extern "C" fn(*const u8, *mut u8)>,
+    next: Option<SlotFn>,
+    drop: Option<SlotFn>,
     data: *mut u8,
     _item: PhantomData<T>,
 }
 
-/// Build `it` into `slot`: placed inline if it fits [`OPAQUE_ITER_INLINE_CAP`],
-/// else one heap box. Fills the slot's mini-vtable with monomorphic `next`/`drop`
-/// for `it`'s concrete type. Call this from a producer's `init` extern fn.
-///
-/// # Safety
-///
-/// `slot` must point to valid, properly aligned, exclusively writable storage
-/// for an otherwise-uninitialized `OpaqueIterSlot<T>`. Once this function
-/// returns, the caller must drive and drop the initialized iterator exactly
-/// once before reusing the storage.
-pub unsafe fn emplace_iter<T, I>(slot: *mut OpaqueIterSlot<T>, it: I)
-where
-    T: Copy,
-    I: Iterator<Item = T>,
-{
-    unsafe {
+impl<T: Copy> SlotInit<T> {
+    /// Keep `it` in the slot: inline if it fits [`OPAQUE_ITER_INLINE_CAP`], else in one
+    /// heap box. An iterator already there is dropped first.
+    pub fn emplace<I: Iterator<Item = T> + 'static>(&mut self, it: I) {
+        self.put(it)
+    }
+
+    /// [`emplace`](Self::emplace) for an iterator that borrows host data: typically what
+    /// the producer was given.
+    ///
+    /// # Safety
+    ///
+    /// As [`OwnedIter::borrowing`]: everything `it` borrows stays valid, and is changed by
+    /// nothing `it` does not expect, until the kernel drops it.
+    pub unsafe fn emplace_borrowed<'a, I: Iterator<Item = T> + 'a>(&mut self, it: I) {
+        self.put(it)
+    }
+
+    /// `it` into the slot, behind the mini-vtable. Whoever calls `drop` must keep what
+    /// `it` borrows alive until then (`emplace`'s bound, or `emplace_borrowed`'s caller).
+    fn put<I: Iterator<Item = T>>(&mut self, it: I) {
         // Monomorphic mini-vtable thunks for the concrete `I` (known here in the
         // producer, type-erased on the staged side). Non-capturing → coerce to fn.
         unsafe extern "C" fn next_thunk<T: Copy, I: Iterator<Item = T>>(
             data: *const u8,
             output: *mut u8,
         ) {
-            let data = unsafe { data.cast::<*mut u8>().read() };
-            let result: COption<T> = unsafe { (*(data as *mut I)).next().into() };
-            unsafe { output.cast::<COption<T>>().write(result) };
+            // SAFETY: the kernel passes the address of a slot's `data` and of a
+            // `COption<T>`; `data` points at the live `I` this slot's `put` stored.
+            unsafe {
+                let data = data.cast::<*mut u8>().read();
+                let result: COption<T> = (*(data as *mut I)).next().into();
+                output.cast::<COption<T>>().write(result);
+            }
         }
         unsafe extern "C" fn drop_inline<I>(data: *const u8, _output: *mut u8) {
-            let data = unsafe { data.cast::<*mut u8>().read() };
-            unsafe { std::ptr::drop_in_place(data as *mut I) };
+            // SAFETY: as in `next_thunk`; the `I` is in the slot's storage, dropped once.
+            unsafe {
+                let data = data.cast::<*mut u8>().read();
+                std::ptr::drop_in_place(data as *mut I);
+            }
         }
         unsafe extern "C" fn drop_heap<I>(data: *const u8, _output: *mut u8) {
-            let data = unsafe { data.cast::<*mut u8>().read() };
-            unsafe { drop(Box::from_raw(data as *mut I)) };
+            // SAFETY: as in `next_thunk`; the `I` is a leaked box, freed once.
+            unsafe {
+                let data = data.cast::<*mut u8>().read();
+                drop(Box::from_raw(data as *mut I));
+            }
         }
 
-        // Treat the complete slot as uninitialized. Forming `&mut OpaqueIterSlot`
-        // here would falsely claim that its function pointers and data pointer were
-        // already initialized.
-        let slot = &mut *slot.cast::<MaybeUninit<OpaqueIterSlot<T>>>();
-        let slot = slot.as_mut_ptr();
-        std::ptr::addr_of_mut!((*slot)._item).write(PhantomData);
-        std::ptr::addr_of_mut!((*slot).next).write(Some(next_thunk::<T, I>));
-        if std::mem::size_of::<I>() <= OPAQUE_ITER_INLINE_CAP
-            && std::mem::align_of::<I>() <= std::mem::align_of::<OpaqueIterSlot<T>>()
-        {
-            let dst = std::ptr::addr_of_mut!((*slot).storage).cast::<I>();
-            std::ptr::write(dst, it);
-            std::ptr::addr_of_mut!((*slot).data).write(dst.cast());
-            std::ptr::addr_of_mut!((*slot).drop).write(Some(drop_inline::<I>));
+        self.clear();
+        let inline = std::mem::size_of::<I>() <= OPAQUE_ITER_INLINE_CAP
+            && std::mem::align_of::<I>() <= std::mem::align_of::<Self>();
+        let (data, drop): (*mut u8, SlotFn) = if inline {
+            let dst = self.storage.as_mut_ptr().cast::<I>();
+            // SAFETY: `storage` is at the slot's start, so aligned as the slot is, which
+            // is at least `I`'s alignment, and holds `size_of::<I>()` bytes; nothing is
+            // there (`clear`).
+            unsafe { dst.write(it) };
+            (dst.cast(), drop_inline::<I>)
         } else {
-            let data = Box::into_raw(Box::new(it)).cast();
-            std::ptr::addr_of_mut!((*slot).data).write(data);
-            std::ptr::addr_of_mut!((*slot).drop).write(Some(drop_heap::<I>));
+            (Box::into_raw(Box::new(it)).cast(), drop_heap::<I>)
+        };
+        self.data = data;
+        self.next = Some(next_thunk::<T, I>);
+        self.drop = Some(drop);
+    }
+
+    /// Drop the iterator in the slot, if any.
+    fn clear(&mut self) {
+        if let Some(drop) = self.drop.take() {
+            self.next = None;
+            let data = &raw const self.data;
+            // SAFETY: `drop` is the thunk `put` stored with `data`, for the live
+            // iterator there; taken, so it runs once.
+            unsafe { drop(data.cast(), std::ptr::null_mut()) };
         }
     }
 }
 
-/// A reused-storage opaque-iterator kind: just the `init` extern that builds the
-/// iterator into a caller-provided slot (`init(args.., slot: *mut ())`).
-/// # Safety
+/// A reused-storage opaque-iterator kind: the item type and the producer's `init`
+/// extern, `init(args.., slot: &mut SlotInit<R>)`, which calls [`SlotInit::emplace`].
 ///
-/// `Init` must initialize the final argument as exactly one
-/// [`OpaqueIterSlot<Self::Item>`] using [`emplace_iter`]. If it returns, every
-/// slot field must be initialized and the stored iterator must remain valid
-/// until the generated traversal calls its drop thunk exactly once.
-pub unsafe trait ReusedOpaqueIterKind: 'static {
+/// Safe to implement: a producer that emplaces nothing yields an empty iteration, and
+/// the slot's type fixes the item type it may emplace.
+pub trait ReusedOpaqueIterKind: 'static {
     /// Copyable element type yielded by the erased iterator.
     type Item: OpaqueIterItem;
-    /// `init(args.., slot: *mut ())` — calls [`emplace_iter`].
-    type Init: ExternFn<Ret = ()>;
+    /// `init(args.., slot: &mut SlotInit<R>)`.
+    type Init: SafeExternFn<Ret = ()>;
 }
+
+/// The staged type of a producer's slot parameter: `&mut SlotInit<R>`.
+pub type SlotInitRef<T> = SRefMut<Opaque<SlotInit<Rt<T>>>>;
 
 /// The resolved `init` ref for a kind, via [`Compiler::reused_opaque_iter_fns`].
 pub struct ReusedOpaqueIterFns<K: ReusedOpaqueIterKind> {
@@ -712,7 +818,7 @@ impl<K: ReusedOpaqueIterKind> ReusedOpaqueIterFns<K> {
     where
         A: Staged<Out = AType> + 'static,
         AType: StagedType,
-        K::Init: ExternFn<Args = (AType, OpaqueHandle), Ret = ()>,
+        K::Init: ExternFn<Args = (AType, SlotInitRef<K::Item>), Ret = ()>,
     {
         ReusedOpaqueIter {
             init: self.init,
@@ -733,7 +839,7 @@ impl<K: ReusedOpaqueIterKind> ReusedOpaqueIterFns<K> {
         B: Staged<Out = BType> + 'static,
         AType: StagedType,
         BType: StagedType,
-        K::Init: ExternFn<Args = (AType, BType, OpaqueHandle), Ret = ()>,
+        K::Init: ExternFn<Args = (AType, BType, SlotInitRef<K::Item>), Ret = ()>,
     {
         ReusedOpaqueIter {
             init: self.init,
@@ -776,8 +882,9 @@ impl<K: ReusedOpaqueIterKind> StagedIterator for ReusedOpaqueIter<K> {
     type Cursor = ReusedOpaqueCursor<K>;
 
     /// Reserve this traversal's slot in the JIT frame (one per nesting level,
-    /// reused every outer iteration) and let the producer build the iterator
-    /// into it — which fills the slot's `next`/`drop` mini-vtable.
+    /// reused every outer iteration), empty its mini-vtable, and let the producer build
+    /// the iterator into it, which fills the vtable. A producer that builds nothing
+    /// leaves it empty: the traversal then has no items.
     fn open(self, ctx: &Ctx) -> ReusedOpaqueCursor<K> {
         let layout = SlotLayout::of::<K>();
         let init_id = self.init.extern_id;
@@ -785,11 +892,25 @@ impl<K: ReusedOpaqueIterKind> StagedIterator for ReusedOpaqueIter<K> {
         let slot = ctx.bind_raw::<OpaqueHandle>(move |cctx| {
             let slot = cctx.alloc_stack_slot(layout.size, layout.align_shift);
             let slot_ptr = cctx.stack_addr(slot, 0);
+            // Every field but the storage is initialized before the producer sees the
+            // slot as `&mut SlotInit`: no iterator (`None`, `None`, null).
+            let null = cctx.null_ptr();
+            for offset in [layout.next, layout.drop, layout.data] {
+                cctx.store(null, slot_ptr, offset);
+            }
             let mut a = (args)(cctx);
             crate::ffi::push_extern_value::<OpaqueHandle>(cctx, &mut a, slot_ptr);
             let init_ref = cctx.declare_extern_func(init_id);
             crate::ffi::emit_extern_call::<()>(cctx, init_ref, a);
             RawValue::scalar(slot_ptr)
+        });
+        // No iterator in the slot: the traversal is closed before it starts.
+        let next = ctx.bind_raw::<OpaqueHandle>(move |cctx| {
+            let slot = cctx.resolve_var::<OpaqueHandle>(slot.id).leaf();
+            RawValue::scalar(cctx.load(ScalarType::Ptr, slot, layout.next))
+        });
+        ctx.if_then(ptr_is_null(next), move |ctx| {
+            ctx.store(slot, zeroed::<OpaqueHandle>())
         });
         // Scratch for the storage-pointer ABI of the indirect calls: the data
         // pointer argument, and the `COption<Item>` result.
@@ -810,7 +931,7 @@ impl<K: ReusedOpaqueIterKind> StagedIterator for ReusedOpaqueIter<K> {
     }
 }
 
-/// Offsets into an `OpaqueIterSlot<Item::RuntimeValue>`.
+/// Offsets into a `SlotInit<Item::RuntimeValue>`.
 #[derive(Clone, Copy)]
 struct SlotLayout {
     size: u32,
@@ -822,8 +943,7 @@ struct SlotLayout {
 
 impl SlotLayout {
     fn of<K: ReusedOpaqueIterKind>() -> Self {
-        type Slot<K> =
-            OpaqueIterSlot<<<K as ReusedOpaqueIterKind>::Item as StagedType>::RuntimeValue>;
+        type Slot<K> = SlotInit<Rt<<K as ReusedOpaqueIterKind>::Item>>;
         SlotLayout {
             size: std::mem::size_of::<Slot<K>>() as u32,
             align_shift: std::mem::align_of::<Slot<K>>().trailing_zeros() as u8,
@@ -939,28 +1059,45 @@ mod tests {
     }
 
     #[test]
-    fn iterator_owner_drops_an_untransferred_handle() {
+    fn an_iterator_no_kernel_takes_is_dropped() {
         let drops = Cell::new(0);
-        drop(box_dyn_iter(DropIter { drops: &drops }));
+        // SAFETY: `drops` outlives the iterator, dropped right here.
+        drop(unsafe { OwnedIter::<u64>::borrowing(DropIter { drops: &drops }) });
         assert_eq!(drops.get(), 1);
+        // SAFETY: as above.
+        drop(unsafe { OwnedExactIter::<u64>::borrowing(DropIter { drops: &drops }) });
+        assert_eq!(drops.get(), 2);
     }
 
     #[test]
-    fn exact_iterator_owner_drops_an_untransferred_handle() {
+    fn a_handle_is_dropped_by_its_kinds_drop() {
         let drops = Cell::new(0);
-        drop(box_dyn_exact_iter(DropIter { drops: &drops }));
-        assert_eq!(drops.get(), 1);
-    }
-
-    #[test]
-    fn transferred_handle_is_owned_by_matching_drop_function() {
-        let drops = Cell::new(0);
-        let owner = box_dyn_iter(DropIter { drops: &drops });
-        // SAFETY: the handle is immediately consumed exactly once by the
-        // matching `DynIter<u64>` drop implementation while `drops` is live.
-        let raw = unsafe { owner.into_raw() };
+        // SAFETY: `drops` outlives the iterator.
+        let it = unsafe { OwnedIter::<u64>::borrowing(DropIter { drops: &drops }) };
+        let raw = it.raw.as_ptr().cast::<()>();
+        std::mem::forget(it);
         assert_eq!(drops.get(), 0);
+        // SAFETY: the handle of a live `OwnedIter<u64>`, dropped once.
         unsafe { dyn_drop::<u64>(raw) };
         assert_eq!(drops.get(), 1);
+    }
+
+    #[test]
+    fn a_second_emplace_drops_the_first() {
+        let drops = Cell::new(0);
+        let mut slot = SlotInit::<u64> {
+            storage: [MaybeUninit::uninit(); OPAQUE_ITER_INLINE_CAP],
+            next: None,
+            drop: None,
+            data: std::ptr::null_mut(),
+            _item: PhantomData,
+        };
+        // SAFETY: `drops` outlives the slot's iterators.
+        unsafe { slot.emplace_borrowed(DropIter { drops: &drops }) };
+        // SAFETY: as above.
+        unsafe { slot.emplace_borrowed(DropIter { drops: &drops }) };
+        assert_eq!(drops.get(), 1);
+        slot.clear();
+        assert_eq!(drops.get(), 2);
     }
 }

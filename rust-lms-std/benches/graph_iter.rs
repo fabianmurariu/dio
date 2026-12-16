@@ -151,27 +151,26 @@ pub extern "C" fn ts_slice(g: &Graph, n: u64) -> FatSlice<u64> {
 }
 
 #[extern_fn]
-pub unsafe extern "C" fn reused_nbrs(g: &Graph, n: u64, slot: *mut ()) {
-    // SAFETY: `slot` is the reused slot the kernel reserved for this level, and
-    // the graph outlives every kernel call.
-    unsafe { emplace_iter(slot as *mut OpaqueIterSlot<u64>, g.nbrs(n).iter().copied()) };
+pub extern "C" fn reused_nbrs(g: &Graph, n: u64, slot: &mut SlotInit<u64>) {
+    // SAFETY: the kernels only read the graph, which outlives every kernel call.
+    unsafe { slot.emplace_borrowed(g.nbrs(n).iter().copied()) };
 }
 
 #[extern_fn]
-pub unsafe extern "C" fn reused_window(g: &Graph, n: u64, slot: *mut ()) {
+pub extern "C" fn reused_window(g: &Graph, n: u64, slot: &mut SlotInit<u64>) {
     // SAFETY: as in `reused_nbrs`.
-    unsafe { emplace_iter(slot as *mut OpaqueIterSlot<u64>, g.window_nbrs(n)) };
+    unsafe { slot.emplace_borrowed(g.window_nbrs(n)) };
 }
 
 #[extern_fn]
-pub unsafe extern "C" fn chunked_nbrs(g: &Graph, n: u64, slot: &mut ChunkStart<u64>) {
-    // SAFETY: the graph outlives every kernel call.
+pub extern "C" fn chunked_nbrs(g: &Graph, n: u64, slot: &mut ChunkStart<u64>) {
+    // SAFETY: the kernels only read the graph, which outlives every kernel call.
     unsafe { slot.start_borrowed(g.nbrs(n).iter().copied()) };
 }
 
 #[extern_fn]
-pub unsafe extern "C" fn chunked_window(g: &Graph, n: u64, slot: &mut ChunkStart<u64>) {
-    // SAFETY: the graph outlives every kernel call.
+pub extern "C" fn chunked_window(g: &Graph, n: u64, slot: &mut ChunkStart<u64>) {
+    // SAFETY: as in `chunked_nbrs`.
     unsafe { slot.start_borrowed(g.window_nbrs(n)) };
 }
 
@@ -188,13 +187,13 @@ impl ChunkedIterKind for ChunkedWindow {
 }
 
 struct ReusedNbrs;
-unsafe impl ReusedOpaqueIterKind for ReusedNbrs {
+impl ReusedOpaqueIterKind for ReusedNbrs {
     type Item = u64;
     type Init = ReusedNbrsExtern;
 }
 
 struct ReusedWindow;
-unsafe impl ReusedOpaqueIterKind for ReusedWindow {
+impl ReusedOpaqueIterKind for ReusedWindow {
     type Item = u64;
     type Init = ReusedWindowExtern;
 }

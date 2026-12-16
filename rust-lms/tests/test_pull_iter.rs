@@ -51,35 +51,34 @@ impl Drop for Counted<'_> {
     }
 }
 
-fn open_counted<'g>(g: &'g Graph, items: &'g [u64]) -> *mut () {
+fn open_counted<'g>(g: &'g Graph, items: &'g [u64]) -> OwnedIter<u64> {
     g.opened.set(g.opened.get() + 1);
     g.live.set(g.live.get() + 1);
     let it = Counted {
         inner: items.iter().copied(),
         live: &g.live,
     };
-    // SAFETY: the generated traversal transfers this handle to the matching
-    // `DynIter<u64>` next/drop exactly once, within the kernel call that `g`
-    // outlives.
-    unsafe { box_dyn_iter(it).into_raw() }
+    // SAFETY: the kernels only read `g`, which outlives their call; the kernel drops
+    // the iterator before the call returns.
+    unsafe { OwnedIter::borrowing(it) }
 }
 
 #[extern_fn]
 #[unsafe(no_mangle)]
-pub extern "C" fn pull_graph_nodes(g: &Graph) -> *mut () {
+pub extern "C" fn pull_graph_nodes(g: &Graph) -> OwnedIter<u64> {
     open_counted(g, &g.nodes)
 }
 
 #[extern_fn]
 #[unsafe(no_mangle)]
-pub extern "C" fn pull_graph_other(g: &Graph) -> *mut () {
+pub extern "C" fn pull_graph_other(g: &Graph) -> OwnedIter<u64> {
     open_counted(g, &g.other)
 }
 
 /// Neighbours of node `n` (an adjacency list per node).
 #[extern_fn]
 #[unsafe(no_mangle)]
-pub extern "C" fn pull_graph_nbrs(g: &Graph, n: u64) -> *mut () {
+pub extern "C" fn pull_graph_nbrs(g: &Graph, n: u64) -> OwnedIter<u64> {
     open_counted(g, &g.adj[n as usize])
 }
 
@@ -106,10 +105,9 @@ fn assert_all_dropped(g: &Graph, opened: u64) {
 fn zip_extern_with_slice() {
     for_each_backend(|mut compiler| {
         let nodes = compiler.extern_fn::<PullGraphNodesExtern>();
-        let it = compiler.opaque_iter_fns::<DynIter<u64>>();
+        let it = compiler.opaque_iter_fns::<OwnedIter<u64>>();
         let f = compiler.fun2("dot", move |ctx, g: Var<G>, w: Var<S>| {
-            // SAFETY: a fresh `DynIter<u64>` handle from the producer.
-            unsafe { it.iter(call_extern1(nodes, g)) }
+            it.iter1(nodes, g)
                 .zip(w)
                 .map(|_, p| p.first() * p.second())
                 .sum(ctx)
@@ -135,11 +133,10 @@ fn zip_extern_with_slice() {
 fn zip_slice_with_extern_three_arg_consumer() {
     for_each_backend(|mut compiler| {
         let nodes = compiler.extern_fn::<PullGraphNodesExtern>();
-        let it = compiler.opaque_iter_fns::<DynIter<u64>>();
+        let it = compiler.opaque_iter_fns::<OwnedIter<u64>>();
         let f = compiler.fun2("weighted", move |ctx, g: Var<G>, w: Var<S>| {
             let acc = ctx.var(0u64);
-            // SAFETY: a fresh `DynIter<u64>` handle from the producer.
-            let nodes = unsafe { it.iter(call_extern1(nodes, g)) };
+            let nodes = it.iter1(nodes, g);
             w.staged_iter().zip(nodes).for_each(ctx, move |ctx, pair| {
                 let wi = ctx.bind(pair.first());
                 let n = ctx.bind(pair.second());
@@ -160,15 +157,9 @@ fn zip_extern_with_extern() {
     for_each_backend(|mut compiler| {
         let nodes = compiler.extern_fn::<PullGraphNodesExtern>();
         let other = compiler.extern_fn::<PullGraphOtherExtern>();
-        let it = compiler.opaque_iter_fns::<DynIter<u64>>();
+        let it = compiler.opaque_iter_fns::<OwnedIter<u64>>();
         let f = compiler.fun1("pairs", move |ctx, g: Var<G>| {
-            // SAFETY: fresh `DynIter<u64>` handles from the producers.
-            let (a, b) = unsafe {
-                (
-                    it.iter(call_extern1(nodes, g)),
-                    it.iter(call_extern1(other, g)),
-                )
-            };
+            let (a, b) = (it.iter1(nodes, g), it.iter1(other, g));
             // Count pairs where the two streams agree.
             a.zip(b).count_if(ctx, |_, p| eq(p.first(), p.second()))
         });
@@ -267,10 +258,9 @@ fn chain_of_slices_preserves_order() {
 fn chain_extern_then_slice() {
     for_each_backend(|mut compiler| {
         let nodes = compiler.extern_fn::<PullGraphNodesExtern>();
-        let it = compiler.opaque_iter_fns::<DynIter<u64>>();
+        let it = compiler.opaque_iter_fns::<OwnedIter<u64>>();
         let f = compiler.fun2("mem_then_disk", move |ctx, g: Var<G>, disk: Var<S>| {
-            // SAFETY: a fresh `DynIter<u64>` handle from the producer.
-            unsafe { it.iter(call_extern1(nodes, g)) }
+            it.iter1(nodes, g)
                 .chain(disk)
                 .enumerate()
                 .map(|_, p| p.first() * p.second())
@@ -324,15 +314,9 @@ fn early_exit_in_first_half_drops_both_handles() {
     for_each_backend(|mut compiler| {
         let nodes = compiler.extern_fn::<PullGraphNodesExtern>();
         let other = compiler.extern_fn::<PullGraphOtherExtern>();
-        let it = compiler.opaque_iter_fns::<DynIter<u64>>();
+        let it = compiler.opaque_iter_fns::<OwnedIter<u64>>();
         let f = compiler.fun2("any_big", move |ctx, g: Var<G>, t: Var<u64>| {
-            // SAFETY: fresh `DynIter<u64>` handles from the producers.
-            let (a, b) = unsafe {
-                (
-                    it.iter(call_extern1(nodes, g)),
-                    it.iter(call_extern1(other, g)),
-                )
-            };
+            let (a, b) = (it.iter1(nodes, g), it.iter1(other, g));
             a.chain(b).any(ctx, move |_, x| gt(x, t))
         });
         let compiled = compiler.compile(f).expect("compile");
@@ -376,11 +360,10 @@ fn take_and_skip_on_a_slice() {
 fn take_and_skip_on_an_extern_stream() {
     for_each_backend(|mut compiler| {
         let nodes = compiler.extern_fn::<PullGraphNodesExtern>();
-        let it = compiler.opaque_iter_fns::<DynIter<u64>>();
+        let it = compiler.opaque_iter_fns::<OwnedIter<u64>>();
         let f = compiler.fun1("mid", move |ctx, g: Var<G>| {
             let acc = ctx.var(0u64);
-            // SAFETY: a fresh `DynIter<u64>` handle from the producer.
-            unsafe { it.iter(call_extern1(nodes, g)) }
+            it.iter1(nodes, g)
                 .skip(1u64)
                 .take(2u64)
                 .for_each(ctx, move |ctx, x| ctx.store(acc, acc * 10u64 + x));
@@ -442,11 +425,10 @@ fn flat_map_consumed_as_nested_loops() {
     for_each_backend(|mut compiler| {
         let nodes = compiler.extern_fn::<PullGraphNodesExtern>();
         let nbrs = compiler.extern_fn::<PullGraphNbrsExtern>();
-        let it = compiler.opaque_iter_fns::<DynIter<u64>>();
+        let it = compiler.opaque_iter_fns::<OwnedIter<u64>>();
         let f = compiler.fun1("nbr_sum", move |ctx, g: Var<G>| {
-            // SAFETY: fresh `DynIter<u64>` handles from the producers.
-            unsafe { it.iter(call_extern1(nodes, g)) }
-                .flat_map(move |_, n| unsafe { it.iter(call_extern2(nbrs, g, n)) })
+            it.iter1(nodes, g)
+                .flat_map(move |_, n| it.iter2(nbrs, g, n))
                 .sum(ctx)
         });
         let compiled = compiler.compile(f).expect("compile");
@@ -464,11 +446,10 @@ fn flat_map_early_exit_leaves_the_whole_traversal() {
     for_each_backend(|mut compiler| {
         let nodes = compiler.extern_fn::<PullGraphNodesExtern>();
         let nbrs = compiler.extern_fn::<PullGraphNbrsExtern>();
-        let it = compiler.opaque_iter_fns::<DynIter<u64>>();
+        let it = compiler.opaque_iter_fns::<OwnedIter<u64>>();
         let f = compiler.fun2("find", move |ctx, g: Var<G>, t: Var<u64>| {
-            // SAFETY: fresh `DynIter<u64>` handles from the producers.
-            unsafe { it.iter(call_extern1(nodes, g)) }
-                .flat_map(move |_, n| unsafe { it.iter(call_extern2(nbrs, g, n)) })
+            it.iter1(nodes, g)
+                .flat_map(move |_, n| it.iter2(nbrs, g, n))
                 .position(ctx, move |_, x| eq(x, t))
         });
         let compiled = compiler.compile(f).expect("compile");
@@ -496,12 +477,11 @@ fn flat_map_pulled_by_zip() {
     for_each_backend(|mut compiler| {
         let nodes = compiler.extern_fn::<PullGraphNodesExtern>();
         let nbrs = compiler.extern_fn::<PullGraphNbrsExtern>();
-        let it = compiler.opaque_iter_fns::<DynIter<u64>>();
+        let it = compiler.opaque_iter_fns::<OwnedIter<u64>>();
         let f = compiler.fun2("zip_flat", move |ctx, g: Var<G>, w: Var<S>| {
             let acc = ctx.var(0u64);
-            // SAFETY: fresh `DynIter<u64>` handles from the producers.
-            unsafe { it.iter(call_extern1(nodes, g)) }
-                .flat_map(move |_, n| unsafe { it.iter(call_extern2(nbrs, g, n)) })
+            it.iter1(nodes, g)
+                .flat_map(move |_, n| it.iter2(nbrs, g, n))
                 .zip(w)
                 .for_each(ctx, move |ctx, pair| {
                     let x = ctx.bind(pair.first());
@@ -613,13 +593,12 @@ fn merge_extern_with_slice_and_stop_early() {
     // downstream `take_while` stops mid-merge and both sides are released.
     for_each_backend(|mut compiler| {
         let nodes = compiler.extern_fn::<PullGraphNodesExtern>();
-        let it = compiler.opaque_iter_fns::<DynIter<u64>>();
+        let it = compiler.opaque_iter_fns::<OwnedIter<u64>>();
         let f = compiler.fun3(
             "window",
             move |ctx, g: Var<G>, disk: Var<S>, t1: Var<u64>| {
                 let acc = ctx.var(0u64);
-                // SAFETY: a fresh `DynIter<u64>` handle from the producer.
-                unsafe { it.iter(call_extern1(nodes, g)) }
+                it.iter1(nodes, g)
                     .merge(disk)
                     .take_while(move |t| lt(t, t1))
                     .for_each(ctx, move |ctx, x| ctx.store(acc, acc * 10u64 + x));
@@ -645,16 +624,10 @@ fn kmerge_of_extern_streams_releases_every_part() {
     // released, as when the merge runs to the end.
     for_each_backend(|mut compiler| {
         let nodes = compiler.extern_fn::<PullGraphNodesExtern>();
-        let it = compiler.opaque_iter_fns::<DynIter<u64>>();
+        let it = compiler.opaque_iter_fns::<OwnedIter<u64>>();
         let f = compiler.fun2("kmerge", move |ctx, g: Var<G>, t1: Var<u64>| {
             let acc = ctx.var(0u64);
-            let parts = (0..2)
-                .map(|_| {
-                    let handle = ctx.bind(call_extern1(nodes, g));
-                    // SAFETY: a fresh `DynIter<u64>` handle from the producer.
-                    unsafe { it.iter(handle) }
-                })
-                .collect();
+            let parts = (0..2).map(|_| it.iter1(nodes, g)).collect();
             kmerge_by(parts, |_, x| x)
                 .take_while(move |t| lt(t, t1))
                 .for_each(ctx, move |ctx, x| ctx.store(acc, acc * 10u64 + x));
@@ -700,12 +673,12 @@ fn three_level_flat_map_early_exit() {
     for_each_backend(|mut compiler| {
         let nodes = compiler.extern_fn::<PullGraphNodesExtern>();
         let nbrs = compiler.extern_fn::<PullGraphNbrsExtern>();
-        let it = compiler.opaque_iter_fns::<DynIter<u64>>();
+        let it = compiler.opaque_iter_fns::<OwnedIter<u64>>();
         let f = compiler.fun2("two_hop_find", move |ctx, g: Var<G>, t: Var<u64>| {
-            // SAFETY: fresh `DynIter<u64>` handles from the producers.
-            let (pos, found) = unsafe { it.iter(call_extern1(nodes, g)) }
-                .flat_map(move |_, n| unsafe { it.iter(call_extern2(nbrs, g, n)) })
-                .flat_map(move |_, m| unsafe { it.iter(call_extern2(nbrs, g, m)) })
+            let (pos, found) = it
+                .iter1(nodes, g)
+                .flat_map(move |_, n| it.iter2(nbrs, g, n))
+                .flat_map(move |_, m| it.iter2(nbrs, g, m))
                 .enumerate()
                 .find_map(ctx, move |_, p| eq(p.second(), t).then_some(p.first()));
             select(found, pos, 99u64)
@@ -771,12 +744,9 @@ fn intersect_extern_with_slice_releases_the_handle() {
     // The slice runs out first: the extern side is left mid-stream.
     for_each_backend(|mut compiler| {
         let nodes = compiler.extern_fn::<PullGraphNodesExtern>();
-        let it = compiler.opaque_iter_fns::<DynIter<u64>>();
+        let it = compiler.opaque_iter_fns::<OwnedIter<u64>>();
         let f = compiler.fun2("mem_disk", move |ctx, g: Var<G>, disk: Var<S>| {
-            // SAFETY: a fresh `DynIter<u64>` handle from the producer.
-            unsafe { it.iter(call_extern1(nodes, g)) }
-                .intersect(disk)
-                .count(ctx)
+            it.iter1(nodes, g).intersect(disk).count(ctx)
         });
         let compiled = compiler.compile(f).expect("compile");
         let f = compiled.as_fn();
@@ -793,16 +763,16 @@ fn triangle_count_by_intersecting_adjacency_lists() {
     for_each_backend(|mut compiler| {
         let nodes = compiler.extern_fn::<PullGraphNodesExtern>();
         let nbrs = compiler.extern_fn::<PullGraphNbrsExtern>();
-        let it = compiler.opaque_iter_fns::<DynIter<u64>>();
+        let it = compiler.opaque_iter_fns::<OwnedIter<u64>>();
         let f = compiler.fun1("triangles", move |ctx, g: Var<G>| {
             let acc = ctx.var(0u64);
-            // SAFETY: fresh `DynIter<u64>` handles from the producers.
-            unsafe { it.iter(call_extern1(nodes, g)) }.for_each(ctx, move |ctx, u| {
-                unsafe { it.iter(call_extern2(nbrs, g, u)) }
+            it.iter1(nodes, g).for_each(ctx, move |ctx, u| {
+                it.iter2(nbrs, g, u)
                     .filter(move |_, v| gt(v, u))
                     .for_each(ctx, move |ctx, v| {
-                        let c = unsafe { it.iter(call_extern2(nbrs, g, u)) }
-                            .intersect(unsafe { it.iter(call_extern2(nbrs, g, v)) })
+                        let c = it
+                            .iter2(nbrs, g, u)
+                            .intersect(it.iter2(nbrs, g, v))
                             .count_if(ctx, move |_, w| gt(w, v));
                         ctx.store(acc, acc + c);
                     });
@@ -839,11 +809,10 @@ fn triangle_count_by_intersecting_adjacency_lists() {
 fn an_opaque_close_frees_once_and_ends_the_iteration() {
     for_each_backend(|mut compiler| {
         let nodes = compiler.extern_fn::<PullGraphNodesExtern>();
-        let it = compiler.opaque_iter_fns::<DynIter<u64>>();
+        let it = compiler.opaque_iter_fns::<OwnedIter<u64>>();
         let f = compiler.fun1("close_in_loop", move |ctx, g: Var<G>| {
             let acc = ctx.var(0u64);
-            // SAFETY: a fresh `DynIter<u64>` handle from the producer.
-            let cursor = unsafe { it.iter(call_extern1(nodes, g)) }.open(ctx);
+            let cursor = it.iter1(nodes, g).open(ctx);
             ctx.iterate(move |ctx, done| {
                 let (x, close) = cursor.next(ctx, done);
                 ctx.store(acc, acc * 10u64 + x);
@@ -862,25 +831,21 @@ fn an_opaque_close_frees_once_and_ends_the_iteration() {
 }
 
 /// A node iterator for a reused slot that reports its drop back to the graph.
-///
-/// # Safety
-///
-/// `slot` is the traversal's reserved slot, and `g` outlives the kernel call.
 #[extern_fn]
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn emplace_graph_nodes(g: &Graph, slot: *mut ()) {
+pub extern "C" fn emplace_graph_nodes(g: &Graph, slot: &mut SlotInit<u64>) {
     g.opened.set(g.opened.get() + 1);
     g.live.set(g.live.get() + 1);
     let it = Counted {
         inner: g.nodes.iter().copied(),
         live: &g.live,
     };
-    // SAFETY: `slot` is the traversal's reserved slot; `g` outlives the kernel call.
-    unsafe { emplace_iter(slot as *mut OpaqueIterSlot<u64>, it) }
+    // SAFETY: the kernel only reads `g`, which outlives its call.
+    unsafe { slot.emplace_borrowed(it) }
 }
 
 struct GraphNodesK;
-unsafe impl ReusedOpaqueIterKind for GraphNodesK {
+impl ReusedOpaqueIterKind for GraphNodesK {
     type Item = u64;
     type Init = EmplaceGraphNodesExtern;
 }
