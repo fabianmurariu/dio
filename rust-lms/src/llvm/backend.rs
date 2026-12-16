@@ -954,6 +954,9 @@ impl<'c> Backend for MlirBackend<'c> {
         );
         self.blocks[self.current].append_operation(operation);
     }
+    fn trap_unless(&mut self, ok: ValueId, message: &str) {
+        MlirBackend::assert(self, ok, message);
+    }
     fn br_table(&mut self, index: ValueId, default: BlockHandle, targets: &[BlockHandle]) {
         let flag_type = scalar_to_mlir(self.context, ScalarType::I32);
         let index = self.get(index);

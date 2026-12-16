@@ -23,7 +23,7 @@ use std::collections::HashMap;
 use cranelift_codegen::{
     ir::{
         AbiParam, BlockArg, BlockCall, FuncRef, InstBuilder, JumpTableData, MemFlagsData, SigRef,
-        Signature, StackSlotData, StackSlotKind, Value, types,
+        Signature, StackSlotData, StackSlotKind, TrapCode, Value, types,
     },
     isa::TargetFrontendConfig,
 };
@@ -455,6 +455,9 @@ impl<'a, 'b> Backend for CraneliftBackend<'a, 'b> {
             else_block.cranelift(),
             &ea,
         );
+    }
+    fn trap_unless(&mut self, ok: ValueId, _message: &str) {
+        self.ins().trapz(ok.cranelift(), TrapCode::unwrap_user(1));
     }
     fn br_table(&mut self, index: ValueId, default: BlockHandle, targets: &[BlockHandle]) {
         let pool = &mut self.builder.func.dfg.value_lists;

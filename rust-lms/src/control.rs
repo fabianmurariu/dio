@@ -251,6 +251,42 @@ where
 // Not<C> - Logical negation of a boolean
 // =============================================================================
 
+/// A check the program must pass: it stops (a trap) unless `cond` holds. See [`assert`].
+#[derive(Clone)]
+pub struct Assert<C> {
+    cond: C,
+    message: &'static str,
+}
+
+impl<C> Staged for Assert<C>
+where
+    C: Staged<Out = bool>,
+{
+    type Out = ();
+
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
+        let ok = self.cond.codegen(ctx);
+        ctx.trap_unless(ok.leaf(), self.message);
+        Value::scalar(ctx.get_unit_value())
+    }
+}
+
+/// A statement that stops the program unless `cond` holds: a trap on every backend,
+/// defined behaviour, never undefined. For the one-off checks that keep a kernel's
+/// claims about its arguments honest (a table built from the layout it was compiled
+/// for, say), where carrying on would be wrong and there is no value to carry on with.
+/// `message` names the check (the LLVM backend reports it; Cranelift traps silently).
+///
+/// ```ignore
+/// ctx.emit(assert(eq(stride, 24u64), "table built from another layout"));
+/// ```
+pub fn assert<C: IntoStaged<bool>>(cond: C, message: &'static str) -> Assert<C::Staged> {
+    Assert {
+        cond: cond.into_staged(),
+        message,
+    }
+}
+
 /// Logical negation: `!cond`.
 #[derive(Clone)]
 pub struct Not<C> {

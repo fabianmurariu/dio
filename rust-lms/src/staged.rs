@@ -571,6 +571,9 @@ pub trait Backend {
     );
     /// Jump to `targets[index]`, or to `default` when `index >= targets.len()`.
     fn br_table(&mut self, index: ValueId, default: BlockHandle, targets: &[BlockHandle]);
+    /// Stop the program unless `ok` (a `bool`) holds: a trap, which is defined
+    /// behaviour, never undefined. Execution continues after it only when `ok` held.
+    fn trap_unless(&mut self, ok: ValueId, message: &str);
     // variables
     fn declare_var(&mut self, ty: ScalarType) -> VarHandle;
     fn def_var(&mut self, var: VarHandle, val: ValueId);
@@ -1065,6 +1068,12 @@ impl<'c> CompilationContext<'c> {
     ) {
         expect_type(index, ScalarType::I32, "br_table");
         self.backend.br_table(index, default, targets);
+    }
+
+    #[doc(hidden)]
+    pub(crate) fn trap_unless(&mut self, ok: ValueId, message: &str) {
+        expect_type(ok, ScalarType::Bool, "trap_unless");
+        self.backend.trap_unless(ok, message);
     }
 
     #[doc(hidden)]

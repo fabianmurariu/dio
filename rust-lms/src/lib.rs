@@ -95,7 +95,9 @@ pub mod prelude {
             Bin, Binary, ByteBuffer, ByteKind, ByteView, MAX_INLINE_LEN, MakeByteView, RawByteView,
             Str, Utf8, Utf8LenExtern, make_view, relocate_view, view_len,
         },
-        control::{IfThen, IfThenElse, Not, While, if_then, if_then_else, not, while_loop},
+        control::{
+            Assert, IfThen, IfThenElse, Not, While, assert, if_then, if_then_else, not, while_loop,
+        },
         ffi::{
             ExternArgs, ExternFn, ExternRef, FatSlice, FatSliceMut, FfiSlice, IntoExternArg,
             RawSlice, RawSliceMut, SafeExternFn, SliceFromRawParts, StackBytes, call_extern0,
