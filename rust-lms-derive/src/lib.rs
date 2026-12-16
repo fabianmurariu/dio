@@ -1072,6 +1072,27 @@ fn derive_borrowed(
 // #[extern_fn] - Attribute macro for external functions
 // =============================================================================
 
+/// `ty` with every `'_` among its path's generic arguments made `'static`, if it is a
+/// path with one (`BorrowedIter<'_, T>`); `None` otherwise.
+fn elided_to_static(ty: &Type) -> Option<Type> {
+    let Type::Path(path) = ty else { return None };
+    let mut path = path.clone();
+    let mut found = false;
+    for segment in &mut path.path.segments {
+        if let syn::PathArguments::AngleBracketed(args) = &mut segment.arguments {
+            for arg in &mut args.args {
+                if let syn::GenericArgument::Lifetime(lt) = arg
+                    && lt.ident == "_"
+                {
+                    *lt = syn::Lifetime::new("'static", lt.apostrophe);
+                    found = true;
+                }
+            }
+        }
+    }
+    found.then_some(Type::Path(path))
+}
+
 /// Convert a Rust type to its corresponding StagedType marker.
 ///
 /// Returns a token stream that evaluates to the staged type.
@@ -1439,10 +1460,21 @@ pub fn extern_fn(_attr: TokenStream, item: TokenStream) -> TokenStream {
         }
     }
 
+    // A result type with an elided lifetime (`BorrowedIter<'_, T>`) borrows from the
+    // arguments, like a reference: its staged type is the `'static` one (lifetimes are
+    // erased in staged types), and the fn is lending, not safe (see below).
+    let (return_staged_source, returns_elided_path) = match &input.sig.output {
+        ReturnType::Type(_, ty) => match elided_to_static(ty) {
+            Some(staged) => (Some(staged), true),
+            None => (Some((**ty).clone()), false),
+        },
+        ReturnType::Default => (None, false),
+    };
+
     // Extract return type
-    let return_staged_type = match &input.sig.output {
-        ReturnType::Default => quote! { () },
-        ReturnType::Type(_, ty) => match rust_type_to_staged_type(ty) {
+    let return_staged_type = match &return_staged_source {
+        None => quote! { () },
+        Some(ty) => match rust_type_to_staged_type(ty) {
             Ok(staged_type) => staged_type,
             Err(e) => {
                 errors.push(syn::Error::new_spanned(ty, e));
@@ -1514,15 +1546,30 @@ pub fn extern_fn(_attr: TokenStream, item: TokenStream) -> TokenStream {
         }
         None => quote! { where #static_bounds #(#by_value_copy)* },
     };
-    let safe_extern_impl =
-        if input.sig.unsafety.is_none() && !has_reference_return && !has_slice_reference_param {
+    let has_reference_return = has_reference_return || returns_elided_path;
+    let returns_borrow = matches!(
+        &input.sig.output,
+        ReturnType::Type(_, ty) if matches!(&**ty, Type::Reference(_))
+    ) || returns_elided_path;
+    let safe_extern_impl = if input.sig.unsafety.is_none() && !has_slice_reference_param {
+        if !has_reference_return {
             quote! {
                 unsafe impl #impl_generics ::rust_lms::ffi::SafeExternFn
                     for #type_name #ty_generics #safe_where {}
             }
+        } else if returns_borrow {
+            // Its result borrows from its reference arguments (elision: the signature
+            // names no lifetime), so a kernel takes it through a lend.
+            quote! {
+                unsafe impl #impl_generics ::rust_lms::ffi::LendingExternFn
+                    for #type_name #ty_generics #safe_where {}
+            }
         } else {
             quote! {}
-        };
+        }
+    } else {
+        quote! {}
+    };
 
     // The thunk reads each argument (and writes the result) as its declared Rust
     // type, so that type must be the runtime value of the staged type it maps to.
@@ -1551,10 +1598,8 @@ pub fn extern_fn(_attr: TokenStream, item: TokenStream) -> TokenStream {
             FnArg::Typed(pat_type) => Some(&*pat_type.ty),
             FnArg::Receiver(_) => None,
         })
-        .chain(match &input.sig.output {
-            ReturnType::Type(_, ty) => Some(&**ty),
-            ReturnType::Default => None,
-        })
+        // The result as staged: a `'_` in it is `'static` (the same layout).
+        .chain(return_staged_source.as_ref())
         .filter(|ty| self_mapped(ty))
         .map(|ty| quote! { __rust_lms_is_runtime_value::<#ty, #ty>(); })
         .collect();

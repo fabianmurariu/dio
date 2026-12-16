@@ -35,10 +35,8 @@ pub extern "C" fn graph_iter_nodes_exact(g: &Graph) -> OwnedExactIter<u64> {
 
 #[extern_fn]
 #[unsafe(no_mangle)]
-pub extern "C" fn graph_iter_slices(g: &SliceGraph) -> OwnedIter<RawSlice<i64>> {
-    let rows = g.rows.iter().map(|row| FatSlice::from_slice(row));
-    // SAFETY: the kernels below only read `g`, which outlives their call.
-    unsafe { OwnedIter::borrowing(rows) }
+pub extern "C" fn graph_iter_slices(g: &SliceGraph) -> BorrowedIter<'_, RawSlice<i64>> {
+    BorrowedIter::new(g.rows.iter().map(|row| FatSlice::from_slice(row)))
 }
 
 fn graph(nodes: Vec<u64>) -> Graph {
@@ -114,14 +112,15 @@ fn exact_size_count_is_o1_and_sum_works() {
 fn opaque_iterator_supports_fat_slice_items() {
     for_each_backend(|mut compiler| {
         let producer = compiler.extern_fn::<GraphIterSlicesExtern>();
-        let rows = compiler.opaque_iter_fns::<OwnedIter<RawSlice<i64>>>();
+        let rows = compiler.opaque_iter_fns::<BorrowedIter<'static, RawSlice<i64>>>();
         let total_len = compiler.fun1(
             "total_row_len",
             move |ctx, graph: Var<SRef<Opaque<SliceGraph>>>| {
                 let total = ctx.var(0u64);
-                rows.iter1(producer, graph).for_each(ctx, move |ctx, row| {
-                    ctx.store(total, total + row.len());
-                });
+                rows.iter1_lent(producer, graph)
+                    .for_each(ctx, move |ctx, row| {
+                        ctx.store(total, total + row.len());
+                    });
                 total
             },
         );

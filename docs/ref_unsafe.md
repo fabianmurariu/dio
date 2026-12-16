@@ -100,6 +100,7 @@ runtime test) before it is fixed. Every one has been checked against the code.
 | H11 | `StagedTable::for_each` loads `chunks` once, but a nested `find_or_insert` can reallocate the chunk `Vec` (table.rs:558, 273). Needs one `unsafe StagedTable::new`, but the contract does not forbid it. | Insert ≥ 256 keys from inside `for_each`. | Chunk directory that never moves (`Vec<Box<[u128]>>` behind a fixed-capacity directory), or reload per iteration (M0); `&mut` exclusivity in M4 |
 | H12 | A `Var` bound inside a branch, loop body or labelled block can be kept (in an outer Rust variable) and used after it. On a path that skipped its definition the backend variable reads as zero. Found during M3. | `ctx.if_then(flag, \|ctx\| kept = Some(ctx.bind(r)))`, then `load_ref(kept.unwrap())` with `flag` false dereferences null. | Codegen forgets the variables a scope first defined when it ends, so a later use is a staging panic; `flat_map` hoists its inner cursor's state with a crate-private `unsafe` marker. **Fixed** (M3, aa1f703) |
 | H13 | The safe `load_ref`/`store_ref` read and write any `StagedType` by value, `Opaque<T>` included (8 bytes, whatever `T` is). Found during M4. | With two parameters `a: SRefMut<Opaque<Vec<u8>>>`, `b: SRef<Opaque<Vec<u8>>>`, `store_ref(a, load_ref(b))` copies `b`'s first word over `a`'s: two `Vec`s share a buffer, a double free. | By-value loads and stores (and `MutField::store`) require `CopyType`. The derive no longer needs the struct to be `Copy` for `StagedType` and field access; `CopyType`, `RuntimeParam`, `RuntimeResult` and `ZeroValid` still do. **Fixed** (M4) |
+| H14 | `IntoExternArg::into_extern_arg` was public: the conversion that turns `&mut Var<SRefMut<T>>` into a one-call argument could be called and bound outside a call. Found during M4. | `let r = ctx.bind((&mut v).into_extern_arg())` gives a `Copy` `Var<SRef<T>>` while `v` stays usable: `call_extern2(f, r, &mut v)` hands an extern `&T` and `&mut T` to the same value. | The conversion takes a token only rust-lms can make, so only a staged call converts. **Fixed** (M4) |
 
 Further latent issues (not UB on their own, but fix them while you're there):
 
@@ -439,10 +440,9 @@ from the plan:
 
 ### M4: Host state as typed per-call parameters (R5, R2)
 
-**Status: items 1–7 done** (2026-12-16; commits 619de3b, 0d239f3, bf17512, 7f9336d,
-0207c16, f43fcd7 and the one that records item 7). Item 8 is next. Since M3 (09c1040),
-counted the same way: rust-lms −14, derive +2, rust-lms-std −9, arrow-lms −3,
-tests and benches −97.
+**Status: done** (2026-12-16; commits 619de3b, 0d239f3, bf17512, 7f9336d, 0207c16,
+f43fcd7, 01bc516 and the one that records item 8). Since M3 (09c1040), counted the same
+way: rust-lms −9, derive +3, rust-lms-std −9, arrow-lms −3, tests and benches −99.
 Differences from the plan:
 
 - **A staged `assert`** (`control::assert`, a trap on both backends) checks what a
@@ -520,8 +520,12 @@ Differences from the plan:
     carry no lifetime that could stop it. This is the reason `#[extern_fn]` already leaves
     reference results unchecked. The contract of `OwnedIter::borrowing` /
     `emplace_borrowed` / `start_borrowed` says it: nothing the kernel calls while it
-    iterates may take `&mut` to, or free, what the iterator borrows. M4.8's lend scopes are
-    the tool that could make this safe.
+    iterates may take `&mut` to, or free, what the iterator borrows. (Item 8 made the
+    common case safe: a producer that returns a `BorrowedIter<'_, T>`, driven by
+    `iter1_lent`, keeps its argument borrowed at stage 0 until the iterator is consumed.
+    `OwnedIter::borrowing` is now crate-private; `emplace_borrowed` and `start_borrowed`
+    stay `unsafe`, because a slot is filled through a second argument whose lifetime
+    elision cannot tie to the first.)
 
 - **Argument structs (item 7).** A borrowed struct (`Name<'a>`) may now hold `&'a T`,
   `&'a mut T`, `Option<&'a T>` and `Option<&'a mut T>` fields, staged as `SRef`,
@@ -546,6 +550,47 @@ Differences from the plan:
   - Shown in `test_structs.rs` (`an_argument_struct_lends_its_state_to_the_kernel`, one
     kernel per plan shape, and `missing_plan_state_stops_the_kernel`), and by
     compile-fail doctests on `IntoFields`.
+
+- **Lent references (item 8).** A lend scope, as planned, and the same idea for
+  iterators:
+  - **Which externs lend.** `#[extern_fn]` refuses signatures that name a lifetime, so a
+    result that borrows (`&T`, `&mut T`, or a type with `'_`, like `BorrowedIter<'_, T>`)
+    borrows, by Rust's elision, from the one argument that has a lifetime. Such a fn,
+    otherwise safe, is now a `LendingExternFn` (before, it was merely not a
+    `SafeExternFn`, so only `call_externN_unchecked` could call it).
+  - **`ctx.lend1(f, &mut owner, |ctx, x: Lent<'b, T>| …)`** (and `lend2`, `lend_mut1/2`
+    for `&mut T` results, giving a `LentMut`). The owner is an argument of the same call
+    as the body, so the body cannot capture it: the borrow checker refuses. `Lent` is
+    branded per body and is not `Staged`, so it cannot be stored, returned or written to
+    memory; its variable belongs to the body's scope, so an expression over it used after
+    the body is a staging panic (the H12 check). What leaves it holds no borrow: `get`
+    loads only `ZeroValid` fields (the trait's contract now says so), `get_ref` gives
+    another `Lent`, and the only other use is as an extern argument. `typed()` views a
+    lent `Opaque<T>` as the derived `T`, to read its fields.
+  - **Lent iterators.** `fns.iter1_lent(producer, &mut owner)` returns a
+    `Lending<'o, _>` iterator that holds the borrow of `owner` until it is consumed, so
+    nothing staged between its creation and the end of its loop can use the owner. A
+    `Copy` shared owner (`Var<SRef<G>>`, valid for the whole call) holds no borrow, so
+    `flat_map(|_, n| fns.iter2_lent(nbrs, g, n))` still works. The tests that used
+    `unsafe { OwnedIter::borrowing(..) }` now return `BorrowedIter::new(..)`, which is
+    safe.
+  - **A hole closed on the way (H14).** `IntoExternArg::into_extern_arg` was public, so
+    `ctx.bind((&mut v).into_extern_arg())` made a second handle to `v`'s unique
+    reference (or a `Copy` shared one) that outlived the call: a kernel could then pass
+    `&T` and `&mut T` to the same extern. The conversion now takes a token only rust-lms
+    can make.
+  - **Stable host storage** needs no new API here: `ChainedTable` already keeps records in
+    append-only chunks (the H11 fix), so its records stay valid for the call. An extern
+    that returns a record (sql-gen's upsert) becomes a lend, or, with stable storage and
+    M5.4's typed returns, an ordinary reference.
+  - **Not done:** lent slices (`&[T]` results; `Lent` needs `T: StagedType`, which
+    `Slice<T>` is not) and a `SchemaBatch` over a lent batch. Both are for the sql-gen
+    port: a batch's columns are reached by reference and its strings are byte views, so
+    `SchemaBatch` would need the brand on `column` and on the views it reads.
+  - Tests: `test_lend.rs` (a lent record filled in before the next push moves it, read
+    and passed on, an exact lent iterator, an iterator that ends before the owner
+    changes, and the staging panic) and compile-fail doctests in `lend.rs` and on
+    `Lending`.
 
 1. `SVec`: the handle is built from `Var<SRefMut<Opaque<RawVec>>>`; `new` is safe; the
    `grow` call is a checked `call_extern1`. Field loads use `field_mut`.
@@ -578,21 +623,24 @@ Differences from the plan:
    ```
    `args.into_fields()` splits it, and `expect_mut_ref` unwraps each optional state the
    plan uses, once, at entry.
-8. **Lent references** (needed by sql-gen, §8). Some extern results are valid only until
-   the next `&mut` call on their owner: a scan's current batch until the next
-   `scan_next`, and an upserted record until the next upsert if the record storage moves.
-   There are two tools, and both are in scope:
+8. **Lent references** (needed by sql-gen, §8). Done (see the status notes above). Some
+   extern results are valid only until the next `&mut` call on their owner: a scan's
+   current batch until the next `scan_next`, and an upserted record until the next upsert
+   if the record storage moves. The tools:
    - **Stable host storage.** Owners whose rows other code points into keep them in
      storage that never moves for the duration of a call (append-only chunks, as in the
-     H11 fix). The extern can then return an ordinary `SRef`/`SRefMut`/`RecordRef` that is
-     valid for the whole call. Use this for group records.
-   - **A branded lend scope.** `ctx.lend(call, |ctx, b: Lent<'b, T>| …)` hands out a
-     reference whose brand `'b` (invariant, fresh per closure, like `Label<'_>`) keeps it
-     from being stored in an outer `Var` or used after the closure. Use this for streamed
-     batches, so that streaming does not keep every batch alive.
+     H11 fix), so a reference into them is valid for the whole call. Use this for group
+     records.
+   - **A branded lend scope.** `ctx.lend1(f, &mut owner, |ctx, b: Lent<'b, T>| …)` hands
+     out a reference whose brand `'b` (invariant, fresh per closure, like `Label<'_>`)
+     keeps it from being stored in an outer `Var` or used after the closure, while the
+     owner stays borrowed. Use this for streamed batches, so that streaming does not keep
+     every batch alive.
+   - **Lent iterators.** `iter1_lent` over a `BorrowedIter<'_, T>` producer.
 
 Exit: no `unsafe fn new` in rust-lms-std or arrow-lms; no lifetime-free `Copy` descriptor
-with a by-value `RuntimeParam`.
+with a by-value `RuntimeParam`. **Met:** the only `unsafe fn new` left are arrow-lms's
+crate-private bitmap/validity views, and the descriptors are opaque, owned and lent.
 
 ### M5: FFI ergonomics (R6)
 
@@ -626,15 +674,17 @@ tokens in code (not comments). The M2 column is the M1 count plus the change mea
 between the two commits with one method (`git grep` on non-comment lines): −125, +8, −5,
 −6, −8. The M3 column adds, the same way, the change from the M2 commit (5172783):
 +4, 0, −4, +2, −141. M3 moved `unsafe` from public APIs into the library, where it is
-written once: the library counts barely move, while the callers' count falls by 39%.
+written once: the library counts barely move, while the callers' count falls by 39%. The M4 column adds the change from the M3 commit (09c1040): −9, +3, −9, −3, −99. M4
+moved host state into typed parameters: the callers' count falls by another 45%, and
+what remains in rust-lms-std and arrow-lms is mostly its record and table internals.
 
 | | today | after M0 | M1 | M2 | M3 | M4 | M5 | target |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| rust-lms src | 513 | 516 | 502 | 377 | 381 | | | ≤ 90 |
-| rust-lms-derive (templates) | 21 | 22 | 22 | 30 | 30 | | | ≤ 20 |
-| rust-lms-std src | 82 | 82 | 80 | 75 | 71 | | | ≤ 15 |
-| arrow-lms src | 61 | 61 | 62 | 56 | 58 | | | ≤ 10 |
-| all tests + benches | 360 | 370 | 370 | 362 | 221 | | | ≤ 20 |
+| rust-lms src | 513 | 516 | 502 | 377 | 381 | 372 | | ≤ 90 |
+| rust-lms-derive (templates) | 21 | 22 | 22 | 30 | 30 | 33 | | ≤ 20 |
+| rust-lms-std src | 82 | 82 | 80 | 75 | 71 | 62 | | ≤ 15 |
+| arrow-lms src | 61 | 61 | 62 | 56 | 58 | 55 | | ≤ 10 |
+| all tests + benches | 360 | 370 | 370 | 362 | 221 | 122 | | ≤ 20 |
 
 What legitimately remains:
 
@@ -700,8 +750,8 @@ What it needs, and where the plan now provides it:
 | sql-gen pattern today | `unsafe` it forces | plan item |
 |---|---|---|
 | `GroupState`/`JoinState`/output columns baked as `*mut` (`group_ref`/`group_mut`, `SVec::from_raw_unchecked`); how many exist depends on the plan | `call_externN_unchecked` on every state call, `from_raw_unchecked` | M4.7 (done) one borrowed argument struct with `Option<&'a mut _>` fields, split by `into_fields`, unwrapped by `expect_mut_ref` |
-| `scan_next` returns `*const FfiBatch`, valid until the next `scan_next`; null = end | `batch_ref` (`ptr_as_ref` + `SchemaBatch::new`) | M4.8 `Lent<'b, FfiBatch>` scope; M5.4 `Option<&T>` return; M4.5 entry tag check |
-| `group_upsert*` return `*mut u8` records, valid until the next upsert (the records buffer grows) | `layout.wrap(rec_ptr)` | M4.8 stable record storage; extern returns a `RecordRef` |
+| `scan_next` returns `*const FfiBatch`, valid until the next `scan_next`; null = end | `batch_ref` (`ptr_as_ref` + `SchemaBatch::new`) | M4.8 (done) `ctx.lend1` scope (a lent `SchemaBatch` is still to do); M5.4 `Option<&T>` return; M4.5 entry tag check |
+| `group_upsert*` return `*mut u8` records, valid until the next upsert (the records buffer grows) | `layout.wrap(rec_ptr)` | M4.8 (done) `lend_mut*` for a record that may move, or stable record storage; extern returns a `RecordRef` (M5.4) |
 | row loop: `array.value_unchecked(i)` + `validity().is_valid(i)` per column at the same `i` | 4 per column read | M3.7 batch-scoped `Idx<'batch>` |
 | join locators: count extern + base extern + `ptr_offset(base, i)` + `load_field_unchecked` | 5 | M5.4 extern returns `&[Locator]`; `staged_iter` + typed field `get` |
 | `group_records_base` + `group_len` (pointer and length from separate calls) | `layout.record(ctx, base, g)` | M5.4 extern returns a record array (ptr, len, layout) |

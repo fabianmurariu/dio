@@ -418,6 +418,16 @@ impl Ctx {
         out
     }
 
+    /// Stage `body` in a scope of its own: the variables it first defines are forgotten
+    /// where it ends, so a later use of one is a staging panic (as for a branch).
+    pub(crate) fn scope<R>(&self, body: impl FnOnce(&Ctx) -> R) -> R {
+        let (actions, out) = self.child(body);
+        self.push(Box::new(move |ctx| {
+            ctx.scoped(|ctx| actions.into_iter().for_each(|action| action(ctx)))
+        }));
+        out
+    }
+
     /// A forward label with no value: `'out: { body }`.
     ///
     /// [`exit`](Self::exit)`(out)` anywhere inside `body` — however deeply

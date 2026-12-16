@@ -555,7 +555,9 @@ pub unsafe trait CopyType: StagedType<RuntimeValue: Copy> + Copy {}
 /// # Safety
 ///
 /// `size_of::<Self::RuntimeValue>()` zero bytes must be a valid `Self::RuntimeValue`, and a
-/// valid value of the staged type for every staged operation on it.
+/// valid value of the staged type for every staged operation on it. And a value of it
+/// holds no borrow (no reference, optional reference or byte view, which could be read
+/// through): [`Lent::get`](crate::lend::Lent::get) lets one leave a lend.
 pub unsafe trait ZeroValid: StagedType {}
 
 macro_rules! impl_zero_valid {

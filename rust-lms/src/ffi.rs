@@ -651,6 +651,21 @@ pub unsafe trait ExternFn {
 /// `Ret` declared by [`ExternFn`].
 pub unsafe trait SafeExternFn: ExternFn {}
 
+/// An [`ExternFn`] that would be a [`SafeExternFn`] but returns a reference, or a type
+/// with an elided lifetime (`&T`, `&mut T`, `&[T]`, `BorrowedIter<'_, T>`): what it
+/// returns borrows from its reference arguments. `#[extern_fn]` refuses a signature
+/// that names a lifetime, so Rust's elision ties the result to the one argument that
+/// has one.
+///
+/// Such a result is valid only until that argument is next used, so a kernel takes it
+/// through a lend ([`Ctx::lend1`](crate::ctx::Ctx::lend1), an iterator's `iter1_lent`),
+/// which holds the borrow of the argument for as long as the result is in use.
+///
+/// # Safety
+///
+/// As [`SafeExternFn`], except for the result: `Ret` borrows from the arguments only.
+pub unsafe trait LendingExternFn: ExternFn {}
+
 // =============================================================================
 // ExternRef<S> - Handle to an external function
 // =============================================================================
@@ -725,11 +740,24 @@ where
 /// Ordinary staged expressions pass through unchanged. Borrowing a mutable
 /// reference variable creates a single-use occurrence for this call, so the
 /// original unique handle can be reborrowed by a later, sequenced call.
+///
+/// Only a staged call converts an argument: the conversion takes a token no other crate
+/// can make. Called directly, `(&mut v).into_extern_arg()` would hand out a second
+/// handle to `v`'s unique reference (or a `Copy` shared one) that outlives the call.
 pub trait IntoExternArg<T: StagedType> {
     type Staged: Staged<Out = T>;
 
-    fn into_extern_arg(self) -> Self::Staged;
+    #[doc(hidden)]
+    fn into_extern_arg(self, token: ArgToken) -> Self::Staged;
 }
+
+mod arg_token {
+    /// The token [`IntoExternArg`](super::IntoExternArg) conversions take: a public type
+    /// in a private module, so another crate can neither name it nor make one.
+    #[derive(Clone, Copy)]
+    pub struct ArgToken(pub(crate) ());
+}
+pub(crate) use arg_token::ArgToken;
 
 impl<A, T> IntoExternArg<T> for A
 where
@@ -738,7 +766,7 @@ where
 {
     type Staged = A;
 
-    fn into_extern_arg(self) -> Self::Staged {
+    fn into_extern_arg(self, _: ArgToken) -> Self::Staged {
         self
     }
 }
@@ -749,7 +777,7 @@ where
 {
     type Staged = VarUse<SRefMut<T>>;
 
-    fn into_extern_arg(self) -> Self::Staged {
+    fn into_extern_arg(self, _: ArgToken) -> Self::Staged {
         self.use_once()
     }
 }
@@ -760,7 +788,7 @@ where
 {
     type Staged = ExternArgCast<VarUse<SRefMut<T>>, SRef<T>>;
 
-    fn into_extern_arg(self) -> Self::Staged {
+    fn into_extern_arg(self, _: ArgToken) -> Self::Staged {
         ExternArgCast {
             arg: self.use_once(),
             _expected: PhantomData,
@@ -778,7 +806,7 @@ where
 {
     type Staged = ExternArgCast<VarUse<SRefMut<T>>, SRefMut<Opaque<T>>>;
 
-    fn into_extern_arg(self) -> Self::Staged {
+    fn into_extern_arg(self, _: ArgToken) -> Self::Staged {
         ExternArgCast {
             arg: self.use_once(),
             _expected: PhantomData,
@@ -793,7 +821,7 @@ where
 {
     type Staged = ExternArgCast<VarUse<SRefMut<T>>, SRef<Opaque<T>>>;
 
-    fn into_extern_arg(self) -> Self::Staged {
+    fn into_extern_arg(self, _: ArgToken) -> Self::Staged {
         ExternArgCast {
             arg: self.use_once(),
             _expected: PhantomData,
@@ -807,7 +835,7 @@ where
 {
     type Staged = VarUse<SRefMut<Slice<T>>>;
 
-    fn into_extern_arg(self) -> Self::Staged {
+    fn into_extern_arg(self, _: ArgToken) -> Self::Staged {
         self.use_once()
     }
 }
@@ -818,7 +846,7 @@ where
 {
     type Staged = ExternArgCast<VarUse<SRefMut<Slice<T>>>, SRef<Slice<T>>>;
 
-    fn into_extern_arg(self) -> Self::Staged {
+    fn into_extern_arg(self, _: ArgToken) -> Self::Staged {
         ExternArgCast {
             arg: self.use_once(),
             _expected: PhantomData,
@@ -1005,7 +1033,7 @@ where
 {
     CallExtern1 {
         func,
-        arg: arg.into_extern_arg(),
+        arg: arg.into_extern_arg(ArgToken(())),
     }
 }
 
@@ -1091,8 +1119,8 @@ where
 {
     CallExtern2 {
         func,
-        arg0: arg0.into_extern_arg(),
-        arg1: arg1.into_extern_arg(),
+        arg0: arg0.into_extern_arg(ArgToken(())),
+        arg1: arg1.into_extern_arg(ArgToken(())),
     }
 }
 
@@ -1225,9 +1253,9 @@ where
 {
     CallExtern3 {
         func,
-        arg0: arg0.into_extern_arg(),
-        arg1: arg1.into_extern_arg(),
-        arg2: arg2.into_extern_arg(),
+        arg0: arg0.into_extern_arg(ArgToken(())),
+        arg1: arg1.into_extern_arg(ArgToken(())),
+        arg2: arg2.into_extern_arg(ArgToken(())),
     }
 }
 
@@ -1327,10 +1355,10 @@ where
 {
     CallExtern4 {
         func,
-        arg0: arg0.into_extern_arg(),
-        arg1: arg1.into_extern_arg(),
-        arg2: arg2.into_extern_arg(),
-        arg3: arg3.into_extern_arg(),
+        arg0: arg0.into_extern_arg(ArgToken(())),
+        arg1: arg1.into_extern_arg(ArgToken(())),
+        arg2: arg2.into_extern_arg(ArgToken(())),
+        arg3: arg3.into_extern_arg(ArgToken(())),
     }
 }
 
@@ -1375,6 +1403,44 @@ where
 }
 
 // Additional CallExternN types can be generated via macro if needed
+
+// =============================================================================
+// Lending calls: what a lend scope or a lent iterator stages
+// =============================================================================
+
+/// A call to a one-argument [`LendingExternFn`]. Its result borrows from `arg`: the
+/// caller (a lend) holds that borrow while the result is in use.
+pub(crate) fn lending_call1<S, A, AType>(func: ExternRef<S>, arg: A) -> CallExtern1<S, A::Staged>
+where
+    S: LendingExternFn<Args = (AType,)>,
+    A: IntoExternArg<AType>,
+    AType: StagedType,
+{
+    CallExtern1 {
+        func,
+        arg: arg.into_extern_arg(ArgToken(())),
+    }
+}
+
+/// A call to a two-argument [`LendingExternFn`] (see [`lending_call1`]).
+pub(crate) fn lending_call2<S, A, B, AType, BType>(
+    func: ExternRef<S>,
+    arg0: A,
+    arg1: B,
+) -> CallExtern2<S, A::Staged, B::Staged>
+where
+    S: LendingExternFn<Args = (AType, BType)>,
+    A: IntoExternArg<AType>,
+    B: IntoExternArg<BType>,
+    AType: StagedType,
+    BType: StagedType,
+{
+    CallExtern2 {
+        func,
+        arg0: arg0.into_extern_arg(ArgToken(())),
+        arg1: arg1.into_extern_arg(ArgToken(())),
+    }
+}
 
 #[cfg(test)]
 mod tests {

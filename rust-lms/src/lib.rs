@@ -66,6 +66,7 @@ pub(crate) mod func_impl;
 pub mod index;
 pub mod iter;
 pub mod label;
+pub mod lend;
 /// LLVM/MLIR backend (docs/llvm.md, Phase 1+). Compiled only with `--features llvm`.
 #[cfg(feature = "llvm")]
 pub mod llvm;
@@ -113,17 +114,18 @@ pub mod prelude {
             FunType3, call0, call1, call2, call3,
         },
         iter::{
-            Chain, Close, Cursor, Enumerate, ExactSizeOpaqueIter, ExactSizeOpaqueIterFns,
-            ExactSizeOpaqueIterKind, Filter, FilterMap, FlatMap, FromFn, IndexedSource,
-            IndexedStagedIterator, IntoStagedIterator, KMergeBy, Map, MergeBy, MinMax,
-            OPAQUE_ITER_INLINE_CAP, OpaqueHandle, OpaqueIter, OpaqueIterFns, OpaqueIterItem,
-            OpaqueIterKind, OwnedExactIter, OwnedIter, Pair, RangeIter, RangeStep,
+            BorrowedExactIter, BorrowedIter, Chain, Close, Cursor, Enumerate, ExactSizeOpaqueIter,
+            ExactSizeOpaqueIterFns, ExactSizeOpaqueIterKind, Filter, FilterMap, FlatMap, FromFn,
+            IndexedSource, IndexedStagedIterator, IntoStagedIterator, KMergeBy, Lending, Map,
+            MergeBy, MinMax, OPAQUE_ITER_INLINE_CAP, OpaqueHandle, OpaqueIter, OpaqueIterFns,
+            OpaqueIterItem, OpaqueIterKind, OwnedExactIter, OwnedIter, Pair, RangeIter, RangeStep,
             ReusedOpaqueIter, ReusedOpaqueIterFns, ReusedOpaqueIterKind, Rev, Scan, SetBits, Skip,
             SkipWhile, SliceIter, SlotInit, SlotInitRef, StagedIterator, Take, TakeWhile, Zip,
             ZipGetAt, ZipItem, ZipItemAccess, ZipItemType, ZipLen, empty, from_fn, kmerge_by,
             range, range_step, set_bits,
         },
         label::{Again, Label},
+        lend::{Lent, LentMut},
         num::{
             BitAnd, BitOp, BitOpKind, BitOr, BitXor, Bitcast, Bits, FloatNum, FloatPromote, Ge,
             Int, IntCast, IntNum, IntToFloat, Le, Ne, Num, Ordered, Shl, Shr, add, bitand, bitcast,

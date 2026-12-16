@@ -33,8 +33,9 @@ use crate::{
     control::not,
     ctx::Ctx,
     ffi::{
-        CallExtern1, CallExtern2, ExternArgCast, ExternFn, ExternRef, IntoExternArg, SafeExternFn,
-        call_extern1, call_extern1_unchecked, call_extern2, stack_array,
+        CallExtern1, CallExtern2, ExternArgCast, ExternFn, ExternRef, IntoExternArg,
+        LendingExternFn, SafeExternFn, call_extern1, call_extern1_unchecked, call_extern2,
+        lending_call1, lending_call2, stack_array,
     },
     label::{Label, zeroed},
     num::{add, ge},
@@ -70,8 +71,7 @@ pub struct OwnedIter<T: OpaqueIterItem> {
 }
 
 impl<T: OpaqueIterItem> OwnedIter<T> {
-    /// `it`, which owns what it reads. An iterator that borrows needs
-    /// [`borrowing`](Self::borrowing):
+    /// `it`, which owns what it reads. An iterator that borrows is a [`BorrowedIter`]:
     ///
     /// ```compile_fail
     /// use rust_lms::prelude::*;
@@ -84,7 +84,7 @@ impl<T: OpaqueIterItem> OwnedIter<T> {
         Self::from_box(Box::new(it))
     }
 
-    /// `it`, which borrows host data: typically what the producer was given.
+    /// `it`, which borrows host data: what [`BorrowedIter::new`] makes, keeping `'a`.
     ///
     /// # Safety
     ///
@@ -93,7 +93,7 @@ impl<T: OpaqueIterItem> OwnedIter<T> {
     /// producer's arguments are borrowed only for its own call, so this is the
     /// producer's claim about the kernel: in particular, no call the kernel makes while
     /// it iterates takes `&mut` to, or frees, what `it` borrows.
-    pub unsafe fn borrowing<'a>(it: impl Iterator<Item = Rt<T>> + 'a) -> Self {
+    pub(crate) unsafe fn borrowing<'a>(it: impl Iterator<Item = Rt<T>> + 'a) -> Self {
         let it: Box<dyn Iterator<Item = Rt<T>> + 'a> = Box::new(it);
         // SAFETY: only the trait object's lifetime bound changes, so the layout is the
         // same; the caller keeps what it borrows valid until it is dropped.
@@ -134,7 +134,7 @@ impl<T: OpaqueIterItem> OwnedExactIter<T> {
     /// # Safety
     ///
     /// As [`OwnedIter::borrowing`].
-    pub unsafe fn borrowing<'a>(it: impl ExactSizeIterator<Item = Rt<T>> + 'a) -> Self {
+    pub(crate) unsafe fn borrowing<'a>(it: impl ExactSizeIterator<Item = Rt<T>> + 'a) -> Self {
         let it: Box<dyn ExactSizeIterator<Item = Rt<T>> + 'a> = Box::new(it);
         // SAFETY: as in `OwnedIter::borrowing`.
         Self::from_box(unsafe {
@@ -153,6 +153,69 @@ impl<T: OpaqueIterItem> Drop for OwnedExactIter<T> {
     fn drop(&mut self) {
         // SAFETY: `raw` is the box `from_box` leaked, owned by `self`.
         drop(unsafe { Box::from_raw(self.raw.as_ptr()) });
+    }
+}
+
+/// An iterator over `T`s that borrows host data for `'a`, typically what its producer
+/// was given: `fn nodes(g: &Graph) -> BorrowedIter<'_, u64>`. Such a producer is a
+/// [`LendingExternFn`], driven by [`OpaqueIterFns::iter1_lent`], which keeps its
+/// argument borrowed while the kernel iterates. Otherwise as [`OwnedIter`].
+///
+/// [`LendingExternFn`]: crate::ffi::LendingExternFn
+#[repr(transparent)]
+pub struct BorrowedIter<'a, T: OpaqueIterItem> {
+    inner: OwnedIter<T>,
+    _borrow: PhantomData<&'a ()>,
+}
+
+impl<'a, T: OpaqueIterItem> BorrowedIter<'a, T> {
+    /// `it`, which may borrow for `'a`.
+    pub fn new(it: impl Iterator<Item = Rt<T>> + 'a) -> Self {
+        Self {
+            // SAFETY: `'a` stays in this type: the producer's result borrows its argument
+            // for `'a`, and the kernel drops this before that argument is used again
+            // (`iter1_lent` keeps it borrowed until then).
+            inner: unsafe { OwnedIter::borrowing(it) },
+            _borrow: PhantomData,
+        }
+    }
+}
+
+/// A [`BorrowedIter`] that knows its length (see [`OwnedExactIter`]).
+#[repr(transparent)]
+pub struct BorrowedExactIter<'a, T: OpaqueIterItem> {
+    inner: OwnedExactIter<T>,
+    _borrow: PhantomData<&'a ()>,
+}
+
+impl<'a, T: OpaqueIterItem> BorrowedExactIter<'a, T> {
+    /// `it`, which may borrow for `'a`.
+    pub fn new(it: impl ExactSizeIterator<Item = Rt<T>> + 'a) -> Self {
+        Self {
+            // SAFETY: as in `BorrowedIter::new`.
+            inner: unsafe { OwnedExactIter::borrowing(it) },
+            _borrow: PhantomData,
+        }
+    }
+}
+
+// SAFETY: transparent over `OwnedIter<T>` / `OwnedExactIter<T>`, one pointer. A staged
+// type has no lifetime: the kind is the `'static` one, and the borrow is kept by
+// `iter1_lent` (the `'_` an extern returns is staged as `'static`).
+unsafe impl<T: OpaqueIterItem> StagedType for BorrowedIter<'static, T> {
+    type RuntimeValue = Self;
+
+    fn scalar_type() -> ScalarType {
+        ScalarType::Ptr
+    }
+}
+
+// SAFETY: as for `BorrowedIter`.
+unsafe impl<T: OpaqueIterItem> StagedType for BorrowedExactIter<'static, T> {
+    type RuntimeValue = Self;
+
+    fn scalar_type() -> ScalarType {
+        ScalarType::Ptr
     }
 }
 
@@ -225,6 +288,27 @@ impl<T: OpaqueIterItem> ExactSizeOpaqueIterKind for OwnedExactIter<T> {
     type NextValue = DynNextValue<T>;
 }
 
+// A borrowed iterator is an owned one's box, with the same externs.
+impl<T: OpaqueIterItem> kind_sealed::Sealed for BorrowedIter<'static, T> {}
+impl<T: OpaqueIterItem> kind_sealed::Sealed for BorrowedExactIter<'static, T> {}
+
+impl<T: OpaqueIterItem> OpaqueIterKind for BorrowedIter<'static, T> {
+    type Item = T;
+    type Next = DynNext<T>;
+    type Drop = DynDrop<T>;
+}
+
+impl<T: OpaqueIterItem> OpaqueIterKind for BorrowedExactIter<'static, T> {
+    type Item = T;
+    type Next = DynExactNext<T>;
+    type Drop = DynExactDrop<T>;
+}
+
+impl<T: OpaqueIterItem> ExactSizeOpaqueIterKind for BorrowedExactIter<'static, T> {
+    type Len = DynLen<T>;
+    type NextValue = DynNextValue<T>;
+}
+
 // =============================================================================
 // Resolved fn bundles (extern refs obtained from the Compiler, once)
 // =============================================================================
@@ -273,6 +357,40 @@ impl<K: OpaqueIterKind> OpaqueIterFns<K> {
         BType: StagedType,
     {
         self.source(call_extern2(producer, a, b))
+    }
+
+    /// The iterator `producer(a)` lends: it borrows from `a`, which stays borrowed (at
+    /// stage 0) until the iterator is consumed, so nothing the kernel does while it
+    /// iterates can use `a`.
+    pub fn iter1_lent<'o, P, A, AType>(
+        self,
+        producer: ExternRef<P>,
+        a: A,
+    ) -> Lending<'o, OpaqueIter<K, CallExtern1<P, A::Staged>>>
+    where
+        P: LendingExternFn<Args = (AType,), Ret = K>,
+        A: IntoExternArg<AType> + 'o,
+        AType: StagedType,
+    {
+        Lending::new(self.source(lending_call1(producer, a)))
+    }
+
+    /// The iterator `producer(a, b)` lends (see [`iter1_lent`](Self::iter1_lent)).
+    #[allow(clippy::type_complexity)]
+    pub fn iter2_lent<'o, P, A, B, AType, BType>(
+        self,
+        producer: ExternRef<P>,
+        a: A,
+        b: B,
+    ) -> Lending<'o, OpaqueIter<K, CallExtern2<P, A::Staged, B::Staged>>>
+    where
+        P: LendingExternFn<Args = (AType, BType), Ret = K>,
+        A: IntoExternArg<AType> + 'o,
+        B: IntoExternArg<BType> + 'o,
+        AType: StagedType,
+        BType: StagedType,
+    {
+        Lending::new(self.source(lending_call2(producer, a, b)))
     }
 
     fn source<H: Staged<Out = K>>(self, call: H) -> OpaqueIter<K, H> {
@@ -332,6 +450,40 @@ impl<K: ExactSizeOpaqueIterKind> ExactSizeOpaqueIterFns<K> {
         self.source(call_extern2(producer, a, b))
     }
 
+    /// The iterator `producer(a)` lends: it borrows from `a`, which stays borrowed (at
+    /// stage 0) until the iterator is consumed, so nothing the kernel does while it
+    /// iterates can use `a`.
+    pub fn iter1_lent<'o, P, A, AType>(
+        self,
+        producer: ExternRef<P>,
+        a: A,
+    ) -> Lending<'o, ExactSizeOpaqueIter<K, CallExtern1<P, A::Staged>>>
+    where
+        P: LendingExternFn<Args = (AType,), Ret = K>,
+        A: IntoExternArg<AType> + 'o,
+        AType: StagedType,
+    {
+        Lending::new(self.source(lending_call1(producer, a)))
+    }
+
+    /// The iterator `producer(a, b)` lends (see [`iter1_lent`](Self::iter1_lent)).
+    #[allow(clippy::type_complexity)]
+    pub fn iter2_lent<'o, P, A, B, AType, BType>(
+        self,
+        producer: ExternRef<P>,
+        a: A,
+        b: B,
+    ) -> Lending<'o, ExactSizeOpaqueIter<K, CallExtern2<P, A::Staged, B::Staged>>>
+    where
+        P: LendingExternFn<Args = (AType, BType), Ret = K>,
+        A: IntoExternArg<AType> + 'o,
+        B: IntoExternArg<BType> + 'o,
+        AType: StagedType,
+        BType: StagedType,
+    {
+        Lending::new(self.source(lending_call2(producer, a, b)))
+    }
+
     fn source<H: Staged<Out = K>>(self, call: H) -> ExactSizeOpaqueIter<K, H> {
         ExactSizeOpaqueIter {
             call,
@@ -376,6 +528,80 @@ fn bind_handle<K: OpaqueIterKind, H: Staged<Out = K> + 'static>(
 // =============================================================================
 // OpaqueIter: next/drop source (storage-pointer loop)
 // =============================================================================
+
+/// An iterator that borrows from its producer's arguments: it keeps them borrowed (at
+/// stage 0) for `'o`, until it is consumed. Otherwise the iterator it wraps.
+///
+/// So nothing staged while it is open can use the owner, in its body or between its
+/// creation and its use:
+///
+/// ```compile_fail
+/// use rust_lms::{prelude::*, refer::SRefMut};
+/// # fn main() {}
+/// pub struct Store { items: Vec<i64> }
+///
+/// #[extern_fn]
+/// #[unsafe(no_mangle)]
+/// pub extern "C" fn items(store: &Store) -> BorrowedIter<'_, i64> {
+///     BorrowedIter::new(store.items.iter().copied())
+/// }
+///
+/// #[extern_fn]
+/// #[unsafe(no_mangle)]
+/// pub extern "C" fn clear(store: &mut Store) { store.items.clear() }
+///
+/// fn kernel(c: &mut Compiler) {
+///     let (items, clear) = (c.extern_fn::<ItemsExtern>(), c.extern_fn::<ClearExtern>());
+///     let it = c.opaque_iter_fns::<BorrowedIter<'static, i64>>();
+///     c.fun1("k", move |ctx, mut store: Var<SRefMut<Opaque<Store>>>| {
+///         it.iter1_lent(items, &mut store).for_each(ctx, |ctx, _| {
+///             ctx.emit(call_extern1(clear, &mut store)); // error: `store` is lent
+///         });
+///         Const::<()>::new(())
+///     });
+/// }
+/// ```
+pub struct Lending<'o, I> {
+    iter: I,
+    _borrow: PhantomData<&'o mut ()>,
+}
+
+impl<I> Lending<'_, I> {
+    fn new(iter: I) -> Self {
+        Self {
+            iter,
+            _borrow: PhantomData,
+        }
+    }
+}
+
+impl<I: StagedIterator> StagedIterator for Lending<'_, I> {
+    type Item = I::Item;
+    type Cursor = I::Cursor;
+
+    fn open(self, ctx: &Ctx) -> I::Cursor {
+        self.iter.open(ctx)
+    }
+}
+
+impl<I: StagedIterator> super::IntoStagedIterator for Lending<'_, I> {
+    type Iter = Self;
+
+    fn staged_iter(self) -> Self {
+        self
+    }
+}
+
+impl<K, H> Lending<'_, ExactSizeOpaqueIter<K, H>>
+where
+    K: ExactSizeOpaqueIterKind,
+    H: Staged<Out = K> + 'static,
+{
+    /// The element count (see [`ExactSizeOpaqueIter::count`]).
+    pub fn count(self, ctx: &Ctx) -> Var<u64> {
+        self.iter.count(ctx)
+    }
+}
 
 /// A [`StagedIterator`] over the iterator a producer returns, driven by `next`/`drop`.
 pub struct OpaqueIter<K: OpaqueIterKind, H> {

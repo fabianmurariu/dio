@@ -61,9 +61,10 @@ pub use kmerge::{CHAIN_MAX, KMergeBy, KMergeCursor, Plan, kmerge_by};
 pub use kmerge_rows::{Heap, KMergeRows, kmerge_rows};
 pub use map::{Map, MapCursor};
 pub use opaque::{
-    ExactSizeOpaqueIter, ExactSizeOpaqueIterFns, ExactSizeOpaqueIterKind, OPAQUE_ITER_INLINE_CAP,
-    OpaqueHandle, OpaqueIter, OpaqueIterFns, OpaqueIterItem, OpaqueIterKind, OwnedExactIter,
-    OwnedIter, ReusedOpaqueIter, ReusedOpaqueIterFns, ReusedOpaqueIterKind, SlotInit, SlotInitRef,
+    BorrowedExactIter, BorrowedIter, ExactSizeOpaqueIter, ExactSizeOpaqueIterFns,
+    ExactSizeOpaqueIterKind, Lending, OPAQUE_ITER_INLINE_CAP, OpaqueHandle, OpaqueIter,
+    OpaqueIterFns, OpaqueIterItem, OpaqueIterKind, OwnedExactIter, OwnedIter, ReusedOpaqueIter,
+    ReusedOpaqueIterFns, ReusedOpaqueIterKind, SlotInit, SlotInitRef,
 };
 pub use range_iter::{RangeCursor, RangeIter, RangeLen, RangeStep, range, range_step};
 pub use rev::{Rev, RevCursor};
