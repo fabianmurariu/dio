@@ -37,15 +37,18 @@
 //!
 //! Like a block, the host owns the memory ([`ChainedTable`], one per kernel call) and the
 //! kernel reads its [`TableHead`] through typed fields ([`StagedTable`]), built from the
-//! same [`EntryLayout`]:
+//! same [`EntryLayout`]. The kernel takes the table as a parameter, `&mut ChainedTable`
+//! (`SRefMut<Opaque<ChainedTable>>`), so the borrow checker proves it live and the
+//! kernel's alone for the call; the kernel checks once, on entry, that the table was built
+//! from the layout it was compiled for, and stops (a trap) if not:
 //!
 //! ```ignore
 //! let mut entry = EntryLayout::new();
 //! let key = entry.field::<u64>();
 //! let count = entry.field::<u64>();
 //!
-//! // generated code
-//! let table = unsafe { StagedTable::new(ctx, &entry, table_ref, insert) };
+//! // generated code: the table is a parameter, `table: Var<SRefMut<Opaque<ChainedTable>>>`
+//! let table = StagedTable::new(ctx, &entry, table, insert);
 //! let e = table.find_or_insert(
 //!     ctx,
 //!     hash_word(ctx, SEED, k),
@@ -57,14 +60,17 @@
 //!
 //! // host, per call
 //! let mut table = ChainedTable::new(&entry);
-//! compiled.call(&table.table_ref());
+//! compiled.call(&mut table);
 //! ```
 
-use std::alloc::{Layout, alloc_zeroed, dealloc, handle_alloc_error};
+use std::{
+    alloc::{Layout, alloc_zeroed, dealloc, handle_alloc_error},
+    cell::RefCell,
+};
 
 use rust_lms::prelude::*;
 
-use crate::{DynamicRecord, FieldId, Record, RecordLayout};
+use crate::{DynamicRecord, FieldId, Record, RecordLayout, RecordRef};
 
 /// Entries per chunk: a power of two, so an entry's chunk and slot are a shift and a mask.
 pub const CHUNK_ENTRIES: usize = 256;
@@ -125,7 +131,8 @@ impl Default for EntryLayout {
 }
 
 /// What the kernel reads of a table: the directory and its mask, the number of entries,
-/// and the chunks' addresses. Only [`ChainedTable`] writes it.
+/// the chunks' addresses, and the layout the entries are of. Only [`ChainedTable`] writes
+/// it; it is the table's first field, so the table's address is the head's.
 #[repr(C)]
 #[derive(Clone, Copy, StagedType)]
 pub struct TableHead {
@@ -137,22 +144,38 @@ pub struct TableHead {
     len: u64,
     #[staged(SPtr<SMutPtr<Record>>)]
     chunks: *const *mut Record,
+    /// The brand of the entries' [`EntryLayout`].
+    #[staged(u64)]
+    layout: u64,
+    /// An entry's size, in bytes.
+    #[staged(u64)]
+    stride: u64,
 }
 
-/// What a kernel takes for a table: its head, and the table for the insert extern. Made
-/// by [`ChainedTable::table_ref`].
-#[repr(C)]
-#[derive(Clone, Copy, StagedType)]
-pub struct TableRef {
-    #[staged(SMutPtr<TableHead>)]
-    head: *mut TableHead,
-    #[staged(SMutPtr<Opaque<ChainedTable>>)]
-    owner: *mut ChainedTable,
+/// The two facts of a layout the kernel checks on entry: its brand and its stride. With
+/// both equal, the kernel's field offsets are the table's, and every field it reads is
+/// inside an entry.
+fn check_layout(
+    ctx: &Ctx,
+    layout: &EntryLayout,
+    id: Var<u64>,
+    stride: Var<u64>,
+    what: &'static str,
+) {
+    ctx.emit(assert(eq(id, Const::<u64>::new(layout.record.id())), what));
+    ctx.emit(assert(
+        eq(stride, Const::<u64>::new(layout.record.stride() as u64)),
+        what,
+    ));
 }
 
 /// The host owner of a table's memory, and the only writer of its structure: the
-/// directory, the chunks of entries, and the entry count.
+/// directory, the chunks of entries, and the entry count. A kernel takes it as a
+/// parameter, `&mut ChainedTable`.
+#[repr(C)]
 pub struct ChainedTable {
+    /// First: a kernel reads the head at the table's address.
+    head: TableHead,
     /// One chunk's allocation: `CHUNK_ENTRIES` entries, aligned for the layout.
     chunk: Layout,
     stride: usize,
@@ -162,14 +185,12 @@ pub struct ChainedTable {
     cap: usize,
     /// The entries spilled so far.
     spilled: Spilled,
-    /// Boxed so the address a kernel holds stays put.
-    head: Box<TableHead>,
     dir: Vec<*mut Record>,
     chunks: Vec<*mut Record>,
 }
 
 // SAFETY: the table owns its directory and chunks, and every pointer in them points into
-// its own chunks; the kernel changes it only through `table_ref`, which takes `&mut self`.
+// its own chunks; a kernel changes it only through its `&mut ChainedTable` parameter.
 unsafe impl Send for ChainedTable {}
 
 impl ChainedTable {
@@ -197,26 +218,19 @@ impl ChainedTable {
             hash: layout.hash,
             cap,
             spilled: Spilled::new(layout),
-            head: Box::new(TableHead {
+            head: TableHead {
                 dir: std::ptr::null_mut(),
                 mask: 0,
                 len: 0,
                 chunks: std::ptr::null(),
-            }),
+                layout: layout.record.id(),
+                stride: stride as u64,
+            },
             dir: Vec::new(),
             chunks: Vec::new(),
         };
         table.relink(SPARSE * CHUNK_ENTRIES);
         table
-    }
-
-    /// What a kernel takes to use this table through [`StagedTable`]. Valid while the
-    /// table stays where it is and nothing else uses it.
-    pub fn table_ref(&mut self) -> TableRef {
-        TableRef {
-            head: &mut *self.head,
-            owner: self,
-        }
     }
 
     /// The number of entries.
@@ -338,15 +352,60 @@ impl Drop for ChainedTable {
 /// order they were spilled. The same key may be in a partition more than once.
 pub struct Spilled {
     stride: usize,
-    partitions: Vec<Records>,
+    partitions: Vec<SpilledRun>,
 }
 
-/// Records of one stride, packed: `len` of them in `words`, 16-byte aligned (the most
-/// a field asks).
-#[derive(Default)]
-struct Records {
+/// What the kernel reads of a [`SpilledRun`]: its records, how many, and their layout.
+/// The run's first field, so the run's address is the head's.
+#[repr(C)]
+#[derive(Clone, Copy, StagedType)]
+struct RunHead {
+    #[staged(SPtr<Record>)]
+    records: *const Record,
+    #[staged(u64)]
+    len: u64,
+    #[staged(u64)]
+    layout: u64,
+    #[staged(u64)]
+    stride: u64,
+}
+
+/// One partition of a [`Spilled`]: records of one stride, packed, 16-byte aligned (the
+/// most a field asks). A kernel reads it through [`StagedRun`], taking it as a parameter,
+/// `&SpilledRun` (`SRef<Opaque<SpilledRun>>`).
+#[repr(C)]
+pub struct SpilledRun {
+    /// First: a kernel reads the head at the run's address.
+    head: RunHead,
     words: Vec<u128>,
-    len: usize,
+}
+
+// SAFETY: `head.records` points into `words`, which the run owns.
+unsafe impl Send for SpilledRun {}
+unsafe impl Sync for SpilledRun {}
+
+impl SpilledRun {
+    fn new(layout: u64, stride: usize) -> Self {
+        let words = Vec::new();
+        Self {
+            head: RunHead {
+                records: words.as_ptr() as *const Record,
+                len: 0,
+                layout,
+                stride: stride as u64,
+            },
+            words,
+        }
+    }
+
+    /// The number of records.
+    pub fn len(&self) -> usize {
+        self.head.len as usize
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.head.len == 0
+    }
 }
 
 impl Spilled {
@@ -355,102 +414,81 @@ impl Spilled {
             layout.record.align() <= align_of::<u128>(),
             "a record is aligned to at most 16 bytes"
         );
+        let (id, stride) = (layout.record.id(), layout.record.stride());
         Self {
-            stride: layout.record.stride(),
-            partitions: (0..PARTITIONS).map(|_| Records::default()).collect(),
+            stride,
+            partitions: (0..PARTITIONS)
+                .map(|_| SpilledRun::new(id, stride))
+                .collect(),
         }
     }
 
-    /// What a kernel takes to read each partition's records through [`StagedRun`], by
-    /// partition. Valid while `self` lives and is not changed.
-    pub fn runs(&mut self) -> Vec<SpilledRun> {
-        self.partitions
-            .iter_mut()
-            .map(|records| SpilledRun {
-                records: records.words.as_mut_ptr().cast(),
-                len: records.len as u64,
-            })
-            .collect()
+    /// The partitions, by partition; a kernel reads each through [`StagedRun`].
+    pub fn runs(&self) -> &[SpilledRun] {
+        &self.partitions
     }
 
     /// Appends `record`, `stride` bytes, to partition `p`.
     fn push(&mut self, p: usize, record: &[u8]) {
-        let records = &mut self.partitions[p];
-        let at = records.len * self.stride;
+        let run = &mut self.partitions[p];
+        let at = run.len() * self.stride;
         let words = (at + self.stride).div_ceil(size_of::<u128>());
-        if records.words.len() < words {
+        if run.words.len() < words {
             // Doubling, so pushes take amortised constant time.
-            let grown = words.max(2 * records.words.len());
-            records.words.resize(grown, 0);
+            let grown = words.max(2 * run.words.len());
+            run.words.resize(grown, 0);
         }
         // SAFETY: `words` covers bytes `at..at + stride`, and `record` is `stride` bytes
         // of another allocation.
         unsafe {
-            let dst = records.words.as_mut_ptr().cast::<u8>().add(at);
+            let dst = run.words.as_mut_ptr().cast::<u8>().add(at);
             std::ptr::copy_nonoverlapping(record.as_ptr(), dst, self.stride);
         }
-        records.len += 1;
+        run.head.records = run.words.as_ptr() as *const Record;
+        run.head.len += 1;
     }
 }
 
-/// What a kernel takes to read one partition of a [`Spilled`]: its records and how many.
-/// Made by [`Spilled::runs`].
-#[repr(C)]
-#[derive(Clone, Copy, StagedType)]
-pub struct SpilledRun {
-    #[staged(SMutPtr<Record>)]
-    records: *mut Record,
-    #[staged(u64)]
-    len: u64,
-}
-
-// SAFETY: a pointer into a `Spilled`'s partition that only `StagedRun` dereferences, under
-// its contract that the `Spilled` is alive and unchanged; the run itself is plain data.
-unsafe impl Send for SpilledRun {}
-unsafe impl Sync for SpilledRun {}
-
-impl SpilledRun {
-    /// The number of records.
-    pub fn len(&self) -> usize {
-        self.len as usize
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-}
-
-/// A kernel's handle on a [`SpilledRun`] of `layout`'s entries.
+/// A kernel's handle on a [`SpilledRun`] parameter of `layout`'s entries.
 pub struct StagedRun<'l> {
     layout: &'l EntryLayout,
-    records: Var<SMutPtr<Record>>,
+    records: Var<SPtr<Record>>,
     len: Var<u64>,
 }
 
 impl<'l> StagedRun<'l> {
-    /// The run `run` describes.
-    ///
-    /// # Safety
-    ///
-    /// At execution, `run` is one of [`Spilled::runs`] of a [`Spilled`] of a table built
-    /// from `layout`, alive and unchanged during the call, and nothing else uses its
-    /// records.
-    pub unsafe fn new(ctx: &Ctx, layout: &'l EntryLayout, run: Var<SpilledRun>) -> Self {
+    /// The run `run`, a parameter of the kernel. Checks on entry that its records are of
+    /// `layout` (else the program stops).
+    pub fn new(ctx: &Ctx, layout: &'l EntryLayout, run: Var<SRef<Opaque<SpilledRun>>>) -> Self {
+        // The run's first field is its head, and a run is aligned for it.
+        let head = ctx.bind(ptr_cast::<RunHead, Opaque<SpilledRun>, _>(ref_as_ptr(run)));
+        // SAFETY: fields of the run's head, live for the call (the parameter).
+        let (id, stride, records, len) = unsafe {
+            (
+                ctx.bind(load_field_unchecked(head, RunHeadType::layout())),
+                ctx.bind(load_field_unchecked(head, RunHeadType::stride())),
+                ctx.bind(load_field_unchecked(head, RunHeadType::records())),
+                ctx.bind(load_field_unchecked(head, RunHeadType::len())),
+            )
+        };
+        check_layout(ctx, layout, id, stride, "a spilled run of another layout");
         Self {
             layout,
-            records: ctx.bind(run.get(SpilledRunType::records())),
-            len: ctx.bind(run.get(SpilledRunType::len())),
+            records,
+            len,
         }
     }
 
     /// Calls `f` with each record, in the order spilled, and its hash. The record's
     /// `next` means nothing here.
-    pub fn for_each(&self, ctx: &Ctx, f: impl FnOnce(&Ctx, DynamicRecord, Var<u64>)) {
+    pub fn for_each(&self, ctx: &Ctx, f: impl FnOnce(&Ctx, RecordRef, Var<u64>)) {
         let layout = self.layout;
         let records = self.records;
         range(0u64, self.len).for_each(ctx, move |ctx, k| {
-            // SAFETY: `k < len`, so record `k` is one of the run's (`new`'s contract).
-            let record = unsafe { layout.record.record(ctx, records, k) };
+            let at = layout.record.record_ref_ptr(ctx, records, k);
+            // SAFETY: `k < len`, so record `k` is one of the run's, of `layout` (checked
+            // on entry), and the run is shared and unchanged for the call.
+            let record = unsafe { layout.record.wrap_ref(at) };
             let hash = record.get(ctx, layout.hash);
             f(ctx, record, hash)
         });
@@ -465,46 +503,49 @@ pub extern "C" fn chained_table_insert(table: &mut ChainedTable, hash: u64) -> *
     table.insert(hash)
 }
 
-/// A kernel's handle on a [`ChainedTable`] of `layout`'s entries.
+/// A kernel's handle on a [`ChainedTable`] parameter of `layout`'s entries.
 pub struct StagedTable<'l> {
     layout: &'l EntryLayout,
+    /// The parameter, lent to each insert call. Borrowed only while a call is staged, so
+    /// `find_or_insert` takes `&self` and may run inside `for_each`.
+    table: RefCell<Var<SRefMut<Opaque<ChainedTable>>>>,
+    /// The same address, as the head the kernel reads.
     head: Var<SMutPtr<TableHead>>,
-    owner: Var<SMutPtr<Opaque<ChainedTable>>>,
     insert: ExternRef<ChainedTableInsertExtern>,
 }
 
 impl<'l> StagedTable<'l> {
-    /// The table `table` refers to.
-    ///
-    /// # Safety
-    ///
-    /// At execution, `table` is [`ChainedTable::table_ref`] of a table built from
-    /// `layout`, that stays where it is and that nothing else uses during the call.
-    pub unsafe fn new(
+    /// The table `table`, a parameter of the kernel. Checks on entry that it was built
+    /// from `layout` (else the program stops).
+    pub fn new(
         ctx: &Ctx,
         layout: &'l EntryLayout,
-        table: Var<SRef<TableRef>>,
+        mut table: Var<SRefMut<Opaque<ChainedTable>>>,
         insert: ExternRef<ChainedTableInsertExtern>,
     ) -> Self {
-        let table = ref_as_ptr(table);
-        // SAFETY: both are plain fields of a live `TableRef` (the caller).
-        let (head, owner) = unsafe {
+        // The table's first field is its head, and a table is aligned for it.
+        let head = ctx.bind(ptr_cast_mut::<TableHead, Opaque<ChainedTable>, _>(
+            ref_mut_as_ptr(table.reborrow()),
+        ));
+        // SAFETY: fields of the table's head, live for the call (the parameter).
+        let (id, stride) = unsafe {
             (
-                ctx.bind(load_field_unchecked(table, TableRefType::head())),
-                ctx.bind(load_field_unchecked(table, TableRefType::owner())),
+                ctx.bind(load_field_unchecked(head, TableHeadType::layout())),
+                ctx.bind(load_field_unchecked(head, TableHeadType::stride())),
             )
         };
+        check_layout(ctx, layout, id, stride, "a table of another layout");
         Self {
             layout,
+            table: RefCell::new(table),
             head,
-            owner,
             insert,
         }
     }
 
     /// The number of entries.
     pub fn len(&self, ctx: &Ctx) -> Var<u64> {
-        // SAFETY: a field of the live head (`new`'s contract).
+        // SAFETY: a field of the live head (the parameter).
         ctx.bind(unsafe { load_field_unchecked(self.head, TableHeadType::len()) })
     }
 
@@ -534,10 +575,12 @@ impl<'l> StagedTable<'l> {
                 });
                 ctx.store(at, e.get(ctx, self.layout.next));
             });
-            // SAFETY: `owner` is the table of this head, the kernel's alone for the call
-            // (`new`'s contract). It may rewrite the head; `slot` and `chunks` read it
-            // again each time.
-            let at = ctx.bind(unsafe { call_extern2_unchecked(self.insert, self.owner, hash) });
+            // The insert may rewrite the head; `slot` and `chunks` read it again each time.
+            let at = ctx.bind(call_extern2(
+                self.insert,
+                &mut *self.table.borrow_mut(),
+                hash,
+            ));
             init(ctx, &self.entry_at(at));
             at
         });
@@ -592,7 +635,8 @@ impl<'l> StagedTable<'l> {
     }
 
     fn entry_at(&self, at: Var<SMutPtr<Record>>) -> DynamicRecord {
-        // SAFETY: `at` is an entry of this table, of this layout, alive for the call.
+        // SAFETY: `at` is an entry of this table, alive for the call (the parameter), of
+        // this layout (checked on entry).
         unsafe { self.layout.record.wrap(at) }
     }
 }
@@ -647,7 +691,7 @@ mod tests {
     }
 
     /// Each partition's hashes, as the records spilled there hold them.
-    fn partition_hashes(spilled: &mut Spilled) -> Vec<Vec<u64>> {
+    fn partition_hashes(spilled: &Spilled) -> Vec<Vec<u64>> {
         let (stride, hash) = (spilled.stride, EntryLayout::new().hash);
         spilled
             .runs()
@@ -657,7 +701,10 @@ mod tests {
                     .map(|k| {
                         // SAFETY: record `k` of the run, an entry whose hash sits where
                         // every entry layout's does.
-                        unsafe { hash.host_ptr(run.records.byte_add(k * stride)).read() }
+                        unsafe {
+                            hash.host_ptr(run.head.records.byte_add(k * stride).cast_mut())
+                                .read()
+                        }
                     })
                     .collect()
             })
@@ -677,8 +724,8 @@ mod tests {
             table.insert(h);
         }
         assert_eq!(table.len(), 100);
-        let mut spilled = table.into_spilled();
-        let got = partition_hashes(&mut spilled);
+        let spilled = table.into_spilled();
+        let got = partition_hashes(&spilled);
         for (p, got) in got.iter().enumerate() {
             let want: Vec<u64> = hashes
                 .iter()
@@ -717,7 +764,7 @@ mod tests {
                 .into_spilled()
                 .partitions
                 .iter()
-                .map(|r| r.len)
+                .map(SpilledRun::len)
                 .sum::<usize>(),
             301
         );
@@ -728,8 +775,8 @@ mod tests {
     fn a_table_without_a_cap_spills_only_at_the_end() {
         let table = filled(0..5000u64);
         assert_eq!(table.len(), 5000);
-        let mut spilled = table.into_spilled();
-        let got: usize = partition_hashes(&mut spilled).iter().map(Vec::len).sum();
+        let spilled = table.into_spilled();
+        let got: usize = partition_hashes(&spilled).iter().map(Vec::len).sum();
         assert_eq!(got, 5000);
     }
 

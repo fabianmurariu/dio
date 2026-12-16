@@ -36,7 +36,7 @@ use hashbrown::{DefaultHashBuilder, HashTable};
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 use rust_lms::{byte_view::MAX_INLINE_LEN, prelude::*};
 use rust_lms_std::{
-    ChainedTable, ChainedTableInsertExtern, EntryLayout, StagedTable, TableRef,
+    ChainedTable, ChainedTableInsertExtern, EntryLayout, StagedTable,
     hash::{SEED, hash_word},
 };
 
@@ -269,9 +269,8 @@ fn chained_u64(backend: JitBackend) -> Kernel {
     let insert = compiler.extern_fn::<ChainedTableInsertExtern>();
     let f = compiler.fun3(
         "chained_u64",
-        move |ctx, keys: U64s, values: U64s, table: Var<SRef<TableRef>>| {
-            // SAFETY: the run's own table, built from `layout`.
-            let table = unsafe { StagedTable::new(ctx, &layout, table, insert) };
+        move |ctx, keys: U64s, values: U64s, table: Var<SRefMut<Opaque<ChainedTable>>>| {
+            let table = StagedTable::new(ctx, &layout, table, insert);
             keys.staged_iter().zip(values).for_each(ctx, |ctx, row| {
                 let (k, v) = (ctx.bind(row.first()), ctx.bind(row.second()));
                 let e = table.find_or_insert(
@@ -294,7 +293,7 @@ fn chained_u64(backend: JitBackend) -> Kernel {
     let k = compiler.compile(f).expect("compile");
     Box::new(move |rows| {
         let mut table = ChainedTable::new(&layout);
-        k.as_fn().call(&rows.keys, &rows.values, &table.table_ref())
+        k.as_fn().call(&rows.keys, &rows.values, &mut table)
     })
 }
 
@@ -314,15 +313,11 @@ fn chained_u64_str(backend: JitBackend) -> Kernel {
               views: Views,
               values: U64s,
               input: Var<SPtr<ByteBuffer>>,
-              table: Var<SRef<TableRef>>,
+              table: Var<SRefMut<Opaque<ChainedTable>>>,
               pool: Var<SRef<PoolRef>>| {
+            let table = StagedTable::new(ctx, &layout, table, insert);
             // SAFETY: the run's own table and pool.
-            let (table, pool) = unsafe {
-                (
-                    StagedTable::new(ctx, &layout, table, insert),
-                    StagedPool::new(ctx, pool, new_block),
-                )
-            };
+            let pool = unsafe { StagedPool::new(ctx, pool, new_block) };
             // One length check per column, none per row.
             keys.with_indices(ctx, |ctx, keys| {
                 keys.adopt(ctx, views, |ctx, views| {
@@ -376,7 +371,7 @@ fn chained_u64_str(backend: JitBackend) -> Kernel {
             &rows.views,
             &rows.values,
             rows.pool.buffers().as_ptr(),
-            &table.table_ref(),
+            &mut table,
             &pool_ref,
         )
     })

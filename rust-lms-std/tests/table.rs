@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use rust_lms::prelude::*;
 use rust_lms_std::{
     ChainedTable, ChainedTableInsertExtern, EntryLayout, FieldId, PARTITIONS, SpilledRun,
-    StagedRun, StagedTable, TableRef,
+    StagedRun, StagedTable,
     hash::{SEED, hash_word},
 };
 
@@ -41,9 +41,8 @@ impl Counts {
                 move |ctx,
                       keys: Var<SRef<Slice<u64>>>,
                       mut out: Var<SRefMut<Slice<u64>>>,
-                      table: Var<SRef<TableRef>>| {
-                    // SAFETY: the test's table, built from `layout`, used by this call only.
-                    let table = unsafe { StagedTable::new(ctx, &layout, table, insert) };
+                      table: Var<SRefMut<Opaque<ChainedTable>>>| {
+                    let table = StagedTable::new(ctx, &layout, table, insert);
                     keys.staged_iter().for_each(ctx, |ctx, k| {
                         let e = table.find_or_insert(
                             ctx,
@@ -68,7 +67,7 @@ impl Counts {
             let compiled = compiler.compile(kernel).expect("compile");
             let mut table = ChainedTable::new(&self.layout);
             let mut out = vec![0u64; 2 * keys.len()];
-            let len = compiled.as_fn().call(keys, &mut out, &table.table_ref());
+            let len = compiled.as_fn().call(keys, &mut out, &mut table);
             assert_eq!(len as usize, table.len());
             let pairs: Vec<(u64, u64)> = out[..2 * table.len()]
                 .chunks(2)
@@ -95,9 +94,10 @@ impl Counts {
             let Counts { layout, key, count } = *self;
             let count_kernel = compiler.fun2(
                 "count",
-                move |ctx, keys: Var<SRef<Slice<u64>>>, table: Var<SRef<TableRef>>| {
-                    // SAFETY: the test's table, built from `layout`, used by this call only.
-                    let table = unsafe { StagedTable::new(ctx, &layout, table, insert) };
+                move |ctx,
+                      keys: Var<SRef<Slice<u64>>>,
+                      table: Var<SRefMut<Opaque<ChainedTable>>>| {
+                    let table = StagedTable::new(ctx, &layout, table, insert);
                     keys.staged_iter().for_each(ctx, |ctx, k| {
                         let e = table.find_or_insert(
                             ctx,
@@ -115,10 +115,10 @@ impl Counts {
             );
             let count_kernel = compiler.compile(count_kernel).expect("compile");
             let mut table = ChainedTable::with_cap(&layout, cap);
-            let len = count_kernel.as_fn().call(keys, &table.table_ref());
+            let len = count_kernel.as_fn().call(keys, &mut table);
             assert_eq!(len as usize, table.len());
             assert!(table.len() <= cap, "a table holds at most its cap");
-            let mut spilled = table.into_spilled();
+            let spilled = table.into_spilled();
             let runs = spilled.runs();
             assert_eq!(runs.len(), PARTITIONS);
             // The merge on every backend, whichever counted.
@@ -127,17 +127,11 @@ impl Counts {
                 let merge_kernel = compiler.fun3(
                     "merge",
                     move |ctx,
-                          run: Var<SpilledRun>,
+                          run: Var<SRef<Opaque<SpilledRun>>>,
                           mut out: Var<SRefMut<Slice<u64>>>,
-                          table: Var<SRef<TableRef>>| {
-                        // SAFETY: the test's table and run, both of `layout`, used by this
-                        // call only; the run's `Spilled` outlives the call.
-                        let (table, run) = unsafe {
-                            (
-                                StagedTable::new(ctx, &layout, table, insert),
-                                StagedRun::new(ctx, &layout, run),
-                            )
-                        };
+                          table: Var<SRefMut<Opaque<ChainedTable>>>| {
+                        let table = StagedTable::new(ctx, &layout, table, insert);
+                        let run = StagedRun::new(ctx, &layout, run);
                         run.for_each(ctx, |ctx, record, hash| {
                             let k = record.get(ctx, key);
                             let e = table.find_or_insert(
@@ -163,12 +157,10 @@ impl Counts {
                 );
                 let merge_kernel = compiler.compile(merge_kernel).expect("compile");
                 let mut pairs = Vec::new();
-                for run in &runs {
+                for run in runs {
                     let mut table = ChainedTable::new(&layout);
                     let mut out = vec![0u64; 2 * run.len()];
-                    let len = merge_kernel
-                        .as_fn()
-                        .call(*run, &mut out, &table.table_ref());
+                    let len = merge_kernel.as_fn().call(run, &mut out, &mut table);
                     pairs.extend(out[..2 * len as usize].chunks(2).map(|p| (p[0], p[1])));
                 }
                 pairs.sort_unstable();
@@ -246,9 +238,8 @@ fn an_entry_held_across_growth_stays_put() {
         let insert = compiler.extern_fn::<ChainedTableInsertExtern>();
         let kernel = compiler.fun2(
             "hold",
-            move |ctx, n: Var<u64>, table: Var<SRef<TableRef>>| {
-                // SAFETY: the test's table, built from `layout`, used by this call only.
-                let table = unsafe { StagedTable::new(ctx, &layout, table, insert) };
+            move |ctx, n: Var<u64>, table: Var<SRefMut<Opaque<ChainedTable>>>| {
+                let table = StagedTable::new(ctx, &layout, table, insert);
                 let insert = |ctx: &Ctx, k: Var<u64>| {
                     table.find_or_insert(
                         ctx,
@@ -272,7 +263,7 @@ fn an_entry_held_across_growth_stays_put() {
         );
         let compiled = compiler.compile(kernel).expect("compile");
         let mut table = ChainedTable::new(&layout);
-        assert_eq!(compiled.as_fn().call(2000, &table.table_ref()), 101);
+        assert_eq!(compiled.as_fn().call(2000, &mut table), 101);
         assert_eq!(table.len(), 2000);
     });
 }
@@ -304,15 +295,11 @@ fn string_keys_live_in_a_pool() {
             move |ctx,
                   rows: Var<SRef<Slice<u128>>>,
                   mut out: Var<SRefMut<Slice<u128>>>,
-                  table: Var<SRef<TableRef>>,
+                  table: Var<SRefMut<Opaque<ChainedTable>>>,
                   pool: Var<SRef<PoolRef>>| {
+                let table = StagedTable::new(ctx, &layout, table, insert);
                 // SAFETY: the test's table and pool, each used by this call only.
-                let (table, pool) = unsafe {
-                    (
-                        StagedTable::new(ctx, &layout, table, insert),
-                        StagedPool::new(ctx, pool, new_block),
-                    )
-                };
+                let pool = unsafe { StagedPool::new(ctx, pool, new_block) };
                 let source_table = ctx.bind(const_ptr::<ByteBuffer>(source_table));
                 rows.staged_iter().for_each(ctx, |ctx, view| {
                     // SAFETY: a view of `source`, alive for the call.
@@ -350,7 +337,7 @@ fn string_keys_live_in_a_pool() {
         let pool_ref = pool.pool_ref();
         let len = compiled
             .as_fn()
-            .call(&views, &mut out, &table.table_ref(), &pool_ref);
+            .call(&views, &mut out, &mut table, &pool_ref);
         pool.settle();
 
         let mut counts: HashMap<&str, u64> = HashMap::new();
@@ -398,9 +385,8 @@ fn for_each_visits_the_starting_entries_while_its_body_inserts() {
         let Counts { layout, key, count } = Counts::new();
         let kernel = compiler.fun2(
             "insert_while_iterating",
-            move |ctx, keys: Var<SRef<Slice<u64>>>, table: Var<SRef<TableRef>>| {
-                // SAFETY: the test's table, built from `layout`, used by this call only.
-                let table = unsafe { StagedTable::new(ctx, &layout, table, insert) };
+            move |ctx, keys: Var<SRef<Slice<u64>>>, table: Var<SRefMut<Opaque<ChainedTable>>>| {
+                let table = StagedTable::new(ctx, &layout, table, insert);
                 let table = &table;
                 let upsert = |ctx: &Ctx, k: Var<u64>| {
                     table.find_or_insert(
@@ -428,8 +414,41 @@ fn for_each_visits_the_starting_entries_while_its_body_inserts() {
         // first allocation.
         let keys: Vec<u64> = (1..=2000).collect();
         let mut table = ChainedTable::new(&layout);
-        let visited = compiled.as_fn().call(&keys[..], &table.table_ref());
+        let visited = compiled.as_fn().call(&keys[..], &mut table);
         assert_eq!(visited, keys.iter().sum::<u64>());
         assert_eq!(table.len(), 4000);
     });
+}
+
+/// A kernel compiled for one layout, called with a table of another, stops on entry
+/// rather than read the table's entries at the wrong offsets. A trap ends the process,
+/// so the call runs in a child: the test runs itself again with `WRONG_LAYOUT` set.
+#[test]
+fn a_table_of_another_layout_stops_the_kernel() {
+    let kernel = |table_layout: &EntryLayout| {
+        let mut compiler = Compiler::new();
+        let insert = compiler.extern_fn::<ChainedTableInsertExtern>();
+        let layout = Counts::new().layout;
+        let f = compiler.fun1("len", move |ctx, table: Var<SRefMut<Opaque<ChainedTable>>>| {
+            StagedTable::new(ctx, &layout, table, insert).len(ctx)
+        });
+        let compiled = compiler.compile(f).expect("compile");
+        let mut table = ChainedTable::new(table_layout);
+        compiled.as_fn().call(&mut table)
+    };
+    if std::env::var("WRONG_LAYOUT").is_ok() {
+        let mut other = EntryLayout::new();
+        let _ = other.field::<u128>();
+        kernel(&other);
+        std::process::exit(0); // reached only if the check let the call through
+    }
+    // The right layout passes the same check in every other test here.
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "a_table_of_another_layout_stops_the_kernel", "--nocapture"])
+        .env("WRONG_LAYOUT", "1")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert!(!status.success(), "a table of another layout was read");
 }

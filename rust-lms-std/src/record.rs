@@ -110,6 +110,25 @@ impl RecordLayout {
         self.count
     }
 
+    /// The layout's brand: equal for every copy of one layout.
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// The address of record `index` in a packed, read-only array based at `base`: as
+    /// [`record_ptr`](Self::record_ptr).
+    pub fn record_ref_ptr<B>(&self, ctx: &Ctx, base: B, index: Var<u64>) -> Var<SPtr<Record>>
+    where
+        B: Staged<Out = SPtr<Record>> + 'static,
+    {
+        let stride = self.stride() as i64;
+        let byte_off = ctx.bind(mul(int_cast::<i64, u64, _>(index), stride));
+        ctx.bind(ptr_cast::<Record, u8, _>(ptr_offset(
+            ptr_cast::<u8, Record, _>(base),
+            byte_off,
+        )))
+    }
+
     /// The address of record `index` in a packed array based at `base`:
     /// `base + index * stride`. Address arithmetic only (wrapping, like `ptr_offset`), so
     /// safe; a record at `base` aligned for this layout gives one aligned too.

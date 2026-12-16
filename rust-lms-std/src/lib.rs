@@ -28,5 +28,5 @@ pub use record::{DynamicRecord, FieldId, Record, RecordLayout, RecordRef};
 pub use svec::{HostVec, HostVecType, SVec, SvecGrowExtern};
 pub use table::{
     CHUNK_ENTRIES, ChainedTable, ChainedTableInsertExtern, EntryLayout, PARTITIONS, Spilled,
-    SpilledRun, StagedRun, StagedTable, TableRef, chained_table_insert,
+    SpilledRun, StagedRun, StagedTable, TableHead, chained_table_insert,
 };

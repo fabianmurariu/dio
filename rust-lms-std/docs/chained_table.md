@@ -66,11 +66,15 @@ The table has four parts.
 | **Entries** | Records of an `EntryLayout`: the table's own `next` and `hash`, then the caller's fields (keys and aggregate states). An entry's address is a `SMutPtr<Record>` (`*mut Record` on the host). | The host writes `hash` and `next` (on insert and relink). The kernel writes the caller's fields. |
 | **Chunks** | Blocks of 256 entries each, zeroed when allocated, **never moved or freed until the table is dropped**. Entry `k` is slot `k % 256` of chunk `k / 256`. | The host allocates them. |
 | **Directory** | `2^k` chain heads, each an entry's address or null, with at least 4 heads per entry (`SPARSE`), so it is ⅛ to ¼ full. It starts at 1024. | The host only. |
-| **`TableHead`** | `dir`, `mask` (`size − 1`), `len` and `chunks` (the array of chunk addresses). It is boxed so its address never changes. | The host only. The kernel only reads it. |
+| **`TableHead`** | `dir`, `mask` (`size − 1`), `len`, `chunks` (the array of chunk addresses), and the entries' layout brand and stride. It is the `ChainedTable`'s first field. | The host only. The kernel only reads it. |
 
-A kernel receives a `TableRef`: the head's address, plus the `ChainedTable` itself for
-the insert extern. `StagedTable` reads the head through typed fields
-(`TableHeadType::dir()` and so on), so the kernel never computes an offset by hand.
+A kernel takes the table as a parameter, `&mut ChainedTable` (`SRefMut<Opaque<ChainedTable>>`
+in the kernel's signature), so the borrow checker proves it live and the kernel's alone for
+the call, and the table may move between calls. `StagedTable` reads the head at the
+table's address, through typed fields (`TableHeadType::dir()` and so on), so the kernel
+never computes an offset by hand. On entry it checks the head's layout brand and stride
+against the layout it was compiled for, and stops (a trap) if they differ; then every
+field it reads is inside an entry. The insert extern gets the same parameter back.
 
 ### 2.1 Find or insert (generated)
 
@@ -79,9 +83,10 @@ entry's key to its own, and an `init` closure that fills a new entry. Translated
 the generated code is:
 
 ```rust
-unsafe fn find_or_insert(head: *mut TableHead, owner: *mut ChainedTable, hash: u64) -> *mut Record {
+unsafe fn find_or_insert(table: &mut ChainedTable, hash: u64) -> *mut Record {
+    let head = &table.head;
     // find: on every row
-    let mut at = *(*head).dir.add((hash & (*head).mask) as usize);
+    let mut at = *head.dir.add((hash & head.mask) as usize);
     while !at.is_null() {
         if (*at).hash == hash && same_key(at) {     // cheap u64 compare before the key
             return at;
@@ -89,7 +94,7 @@ unsafe fn find_or_insert(head: *mut TableHead, owner: *mut ChainedTable, hash: u
         at = (*at).next;
     }
     // insert: once per new key
-    let e = chained_table_insert(owner, hash);     // host: room, hash, link, len + 1
+    let e = chained_table_insert(table, hash);     // host: room, hash, link, len + 1
     init(e);                                       // the caller's fields
     e
 }
