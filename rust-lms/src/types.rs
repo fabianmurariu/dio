@@ -631,10 +631,13 @@ pub unsafe trait RuntimeResult: StagedType {
 macro_rules! impl_by_value_runtime_type {
     ($($ty:ty),+ $(,)?) => {
         $(
+            // SAFETY: the argument is the runtime value itself, so it has its
+            // representation and layout; a primitive borrows nothing.
             unsafe impl RuntimeParam for $ty {
                 type Arg<'call> = $ty;
             }
 
+            // SAFETY: as for `RuntimeParam`: the result is the runtime value itself.
             unsafe impl RuntimeResult for $ty {
                 type Output<'call> = $ty;
             }
@@ -656,6 +659,8 @@ macro_rules! impl_by_value_runtime_type {
 
 macro_rules! impl_int_staged_type {
     ($ty:ty, $scalar_ty:expr) => {
+        // SAFETY: the runtime value is the primitive itself; its scalar type, size
+        // and alignment are the primitive's own.
         unsafe impl StagedType for $ty {
             type RuntimeValue = $ty;
 
@@ -680,6 +685,7 @@ macro_rules! impl_int_staged_type {
             }
         }
 
+        // SAFETY: a primitive is `Copy`: duplicating its bytes is a copy.
         unsafe impl CopyType for $ty {}
     };
 }
@@ -689,6 +695,8 @@ impl_int_staged_type!(u8, ScalarType::I8);
 impl_int_staged_type!(i16, ScalarType::I16);
 impl_int_staged_type!(u16, ScalarType::I16);
 
+// SAFETY: the runtime value is the primitive itself; its scalar type, size
+// and alignment are the primitive's own.
 unsafe impl StagedType for i64 {
     type RuntimeValue = i64;
 
@@ -713,8 +721,11 @@ impl ConstantType for i64 {
     }
 }
 
+// SAFETY: a primitive is `Copy`: duplicating its bytes is a copy.
 unsafe impl CopyType for i64 {}
 
+// SAFETY: the runtime value is the primitive itself; its scalar type, size
+// and alignment are the primitive's own.
 unsafe impl StagedType for u64 {
     type RuntimeValue = u64;
 
@@ -739,8 +750,11 @@ impl ConstantType for u64 {
     }
 }
 
+// SAFETY: a primitive is `Copy`: duplicating its bytes is a copy.
 unsafe impl CopyType for u64 {}
 
+// SAFETY: the runtime value is the primitive itself; its scalar type, size
+// and alignment are the primitive's own.
 unsafe impl StagedType for i128 {
     type RuntimeValue = i128;
 
@@ -773,8 +787,11 @@ macro_rules! impl_constant_128 {
 
 impl_constant_128!(i128, u128);
 
+// SAFETY: a primitive is `Copy`: duplicating its bytes is a copy.
 unsafe impl CopyType for i128 {}
 
+// SAFETY: the runtime value is the primitive itself; its scalar type, size
+// and alignment are the primitive's own.
 unsafe impl StagedType for u128 {
     type RuntimeValue = u128;
 
@@ -791,8 +808,11 @@ unsafe impl StagedType for u128 {
     }
 }
 
+// SAFETY: a primitive is `Copy`: duplicating its bytes is a copy.
 unsafe impl CopyType for u128 {}
 
+// SAFETY: the runtime value is the primitive itself; its scalar type, size
+// and alignment are the primitive's own.
 unsafe impl StagedType for i32 {
     type RuntimeValue = i32;
 
@@ -817,8 +837,11 @@ impl ConstantType for i32 {
     }
 }
 
+// SAFETY: a primitive is `Copy`: duplicating its bytes is a copy.
 unsafe impl CopyType for i32 {}
 
+// SAFETY: the runtime value is the primitive itself; its scalar type, size
+// and alignment are the primitive's own.
 unsafe impl StagedType for u32 {
     type RuntimeValue = u32;
 
@@ -843,8 +866,11 @@ impl ConstantType for u32 {
     }
 }
 
+// SAFETY: a primitive is `Copy`: duplicating its bytes is a copy.
 unsafe impl CopyType for u32 {}
 
+// SAFETY: the runtime value is the primitive itself; its scalar type, size
+// and alignment are the primitive's own.
 unsafe impl StagedType for f32 {
     type RuntimeValue = f32;
 
@@ -869,8 +895,11 @@ impl ConstantType for f32 {
     }
 }
 
+// SAFETY: a primitive is `Copy`: duplicating its bytes is a copy.
 unsafe impl CopyType for f32 {}
 
+// SAFETY: the runtime value is the primitive itself; its scalar type, size
+// and alignment are the primitive's own.
 unsafe impl StagedType for bool {
     type RuntimeValue = bool;
 
@@ -895,8 +924,11 @@ impl ConstantType for bool {
     }
 }
 
+// SAFETY: a primitive is `Copy`: duplicating its bytes is a copy.
 unsafe impl CopyType for bool {}
 
+// SAFETY: the runtime value is the primitive itself; its scalar type, size
+// and alignment are the primitive's own.
 unsafe impl StagedType for f64 {
     type RuntimeValue = f64;
 
@@ -921,8 +953,11 @@ impl ConstantType for f64 {
     }
 }
 
+// SAFETY: a primitive is `Copy`: duplicating its bytes is a copy.
 unsafe impl CopyType for f64 {}
 
+// SAFETY: `()` has size 0 and alignment 1, like the Rust type; its scalar (an
+// `I8`) is a placeholder that is never read or stored.
 unsafe impl StagedType for () {
     type RuntimeValue = ();
 
@@ -947,6 +982,7 @@ impl ConstantType for () {
     }
 }
 
+// SAFETY: a primitive is `Copy`: duplicating its bytes is a copy.
 unsafe impl CopyType for () {}
 
 impl_by_value_runtime_type!(

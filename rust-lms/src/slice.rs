@@ -281,10 +281,27 @@ where
 {
 }
 
+/// Whether Rust lays out `&[T]` and `&mut [T]` as the (pointer, length) pair that kernels
+/// read (the module docs). Rust does not promise this order, though every compiler so far
+/// uses it; [`Compiler::compile`](crate::compiler::Compiler::compile) checks it, so a compiler that
+/// changed it would stop there rather than run kernels on misread slices. The layout of a
+/// slice reference does not depend on its (sized) element type.
+pub(crate) fn slice_layout_is_ptr_len() -> bool {
+    let data = [0u64; 3];
+    let shared: &[u64] = &data[1..];
+    // SAFETY: a slice reference is two words (`transmute` checks the size), and reading a
+    // pointer's bits as an integer is defined.
+    let words: [usize; 2] = unsafe { std::mem::transmute(shared) };
+    words == [shared.as_ptr() as usize, shared.len()]
+}
+
 // =============================================================================
 // StagedType for SRef<Slice<T>> - Immutable Fat Pointer
 // =============================================================================
 
+// SAFETY: a (pointer, length) pair: two leaves (`Leaves::fat`), 16 bytes aligned to 8,
+// laid out as the module docs say (`slice_layout_is_ptr_len` checks that Rust's
+// `&[T]` agrees).
 unsafe impl<T: StagedType> StagedType for SRef<Slice<T>> {
     /// A staged slice reference is a `(ptr, len)` descriptor at runtime; the
     /// safe, lifetime-bounded view is `RuntimeResult::Output<'call>`.
@@ -307,6 +324,7 @@ unsafe impl<T: StagedType> StagedType for SRef<Slice<T>> {
     }
 }
 
+// SAFETY: a shared slice may be duplicated; its bytes are the pointer and length.
 unsafe impl<T: StagedType> CopyType for SRef<Slice<T>> {}
 
 // SAFETY: an element's `Arg<'call>` has its runtime value's layout (`RuntimeParam`), so
@@ -335,6 +353,8 @@ where
 // StagedType for SRefMut<Slice<T>> - Mutable Fat Pointer
 // =============================================================================
 
+// SAFETY: a (pointer, length) pair: two leaves (`Leaves::fat`), 16 bytes aligned to 8,
+// laid out as the module docs say, as for `SRef<Slice<T>>`.
 unsafe impl<T: StagedType> StagedType for SRefMut<Slice<T>> {
     type RuntimeValue = *mut [T::RuntimeValue];
 
@@ -539,6 +559,8 @@ impl<T> Clone for BorrowedSlice<'_, T> {
 }
 impl<T> Copy for BorrowedSlice<'_, T> {}
 
+// SAFETY: a (pointer, length) pair: two leaves (`Leaves::fat`), 16 bytes aligned to 8,
+// laid out as the module docs say, as for `SRef<Slice<T>>`.
 unsafe impl<T: StagedType> StagedType for BorrowedSlice<'_, T> {
     type RuntimeValue = *const [T::RuntimeValue];
 
@@ -556,6 +578,7 @@ unsafe impl<T: StagedType> StagedType for BorrowedSlice<'_, T> {
     }
 }
 
+// SAFETY: as for `SRef<Slice<T>>`.
 unsafe impl<T: StagedType> CopyType for BorrowedSlice<'_, T> {}
 
 impl<T: StagedType> SliceType for BorrowedSlice<'_, T> {
@@ -574,6 +597,8 @@ pub struct BorrowedSliceMut<'a, T> {
     _phantom: PhantomData<&'a mut T>,
 }
 
+// SAFETY: a (pointer, length) pair: two leaves (`Leaves::fat`), 16 bytes aligned to 8,
+// laid out as the module docs say, as for `SRef<Slice<T>>`.
 unsafe impl<T: StagedType> StagedType for BorrowedSliceMut<'_, T> {
     type RuntimeValue = *mut [T::RuntimeValue];
 
@@ -774,6 +799,27 @@ where
 
     fn erase_lifetime(self) -> Box<dyn DynStaged<Self::ErasedOut>> {
         Box::new(SliceSliceUnchecked {
+            slice: self.slice.erase_lifetime(),
+            start: self.start,
+            end: self.end,
+        })
+    }
+}
+
+/// As for [`SliceSliceUnchecked`]: a checked sub-slice keeps its source's borrow.
+impl<S, START, END> crate::staged::LifetimeErased for SliceRange<S, START, END>
+where
+    S: crate::staged::LifetimeErased,
+    S::Out: SliceType,
+    S::ErasedOut: SliceType,
+    START: Staged<Out = u64> + 'static,
+    END: Staged<Out = u64> + 'static,
+{
+    type Out = S::Out;
+    type ErasedOut = S::ErasedOut;
+
+    fn erase_lifetime(self) -> Box<dyn DynStaged<Self::ErasedOut>> {
+        Box::new(SliceRange {
             slice: self.slice.erase_lifetime(),
             start: self.start,
             end: self.end,
@@ -1134,6 +1180,67 @@ where
 }
 
 // =============================================================================
+// Trapping accessors: Rust's `xs[i]` and `&xs[start..end]`
+// =============================================================================
+
+/// `xs[index]`: the element, or a trap when `index >= len`. Built by
+/// [`TrustedSliceOps::at`].
+pub struct SliceAt<S, I> {
+    slice: S,
+    index: I,
+}
+
+impl<S, I> Staged for SliceAt<S, I>
+where
+    S: Staged,
+    S::Out: TrustedSliceType,
+    ElemOf<S>: CopyType,
+    I: Staged<Out = u64>,
+{
+    type Out = ElemOf<S>;
+
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
+        let index = self.index.codegen(ctx);
+        let (data_ptr, len) = ctx.slice_parts(self.slice);
+        let in_bounds = ctx.icmp(IntCmp::Ult, index.leaf(), len);
+        ctx.trap_unless(in_bounds, "slice index out of bounds");
+        let element_ptr = element_addr::<S>(ctx, data_ptr, index.leaf());
+        Value::from_raw(ctx.load_value::<ElemOf<S>>(element_ptr))
+    }
+}
+
+/// `&xs[start..end]`: the sub-slice, or a trap unless `start <= end <= len`. Built by
+/// [`SliceOps::range`].
+pub struct SliceRange<S, START, END> {
+    slice: S,
+    start: START,
+    end: END,
+}
+
+impl<S, START, END> Staged for SliceRange<S, START, END>
+where
+    S: Staged,
+    S::Out: SliceType,
+    START: Staged<Out = u64>,
+    END: Staged<Out = u64>,
+{
+    type Out = S::Out;
+
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
+        let start = self.start.codegen(ctx);
+        let end = self.end.codegen(ctx);
+        let (data_ptr, len) = ctx.slice_parts(self.slice);
+        let ordered = ctx.icmp(IntCmp::Ule, start.leaf(), end.leaf());
+        ctx.trap_unless(ordered, "slice range starts after it ends");
+        let fits = ctx.icmp(IntCmp::Ule, end.leaf(), len);
+        ctx.trap_unless(fits, "slice range ends past the slice");
+        let new_ptr = element_addr::<S>(ctx, data_ptr, start.leaf());
+        let new_len = ctx.isub(end.leaf(), start.leaf());
+        Value::fat(new_ptr, new_len)
+    }
+}
+
+// =============================================================================
 // Operation umbrella: one op surface per capability
 // =============================================================================
 //
@@ -1141,17 +1248,19 @@ where
 // capability licenses:
 //
 // ```text
-//   SliceOps        : SliceType         len, into_ptr, get_range
-//   TrustedSliceOps : TrustedSliceType  get_or, partition_point
+//   SliceOps        : SliceType         len, into_ptr, range, get_range
+//   TrustedSliceOps : TrustedSliceType  at, get_or, partition_point
 //   SliceMutOps     : MutSliceType      set, map_in_place, fill
-//   (crate-private) UncheckedSliceOps   get/get_ptr/subslice/get_ref/set/swap_unchecked
+//   UncheckedSliceOps (unsafe)          get/subslice/get_ref/set/swap_unchecked
 //   RawSliceOps     : RawSliceType      assume_shared, assume_unique
 // ```
 //
-// The dividing line is safety: the safe, bounds-checked accessors (`get_or`,
+// The dividing line is safety: the safe, bounds-checked accessors (`at`, `get_or`,
 // `set`) are exactly the ones needing established provenance, so they sit above
 // `TrustedSliceType`. Everything on `SliceOps` either touches no memory or is
-// already `unsafe`.
+// already `unsafe`. The unchecked ops are for bounds that hold by construction (a
+// CSR offset array, validated once, bounds its targets); elsewhere iterators, branded
+// indices or the checked ops need no `unsafe`.
 //
 // Every method takes `self` by value — a staged expression *is* a value, and
 // consuming it is what stops a unique `Var<SRefMut<_>>` being reused after it
@@ -1163,18 +1272,12 @@ where
 /// arithmetically adjust a `(ptr, len)` pair you already hold — so they are
 /// available on every [`SliceType`], raw descriptors included.
 ///
-/// There is no unchecked element access outside rust-lms: elements are read through
-/// iterators, the checked accessors, or a branded view
+/// Elements are read through iterators, a branded view
 /// ([`with_indices`](crate::index::SliceIndexOps::with_indices)), whose indices are in
-/// bounds by construction.
-///
-/// ```compile_fail
-/// use rust_lms::prelude::*;
-///
-/// fn read(xs: Var<SRef<Slice<i64>>>) {
-///     let _ = unsafe { xs.get_unchecked(0u64) }; // crate-private
-/// }
-/// ```
+/// bounds by construction, or the checked accessors: [`at`](TrustedSliceOps::at) and
+/// [`range`](SliceOps::range) trap out of bounds as Rust's indexing panics. Where the
+/// bounds hold by construction — an offset array validated when it was built — the
+/// `unsafe` [`UncheckedSliceOps`] skip the check.
 // `len` is staged; host-side emptiness is unknowable, so there is no `is_empty`.
 #[allow(clippy::len_without_is_empty)]
 pub trait SliceOps: Staged + Sized
@@ -1238,6 +1341,29 @@ where
             end: end.into_staged(),
         }
     }
+
+    /// The sub-slice over `[start, end)`, like Rust's `&xs[start..end]`: the program
+    /// stops (a trap) unless `start <= end <= len`. The result is a slice of the same
+    /// kind — a sub-slice of a `&mut [T]` stays writable — and iterating it checks
+    /// nothing but its own end.
+    ///
+    /// Checks once, where [`get_range`](Self::get_range) hands the failure to the
+    /// caller; dereferences nothing, so a raw descriptor has it too.
+    fn range<START, END>(
+        self,
+        start: START,
+        end: END,
+    ) -> SliceRange<Self, START::Staged, END::Staged>
+    where
+        START: IntoStaged<u64>,
+        END: IntoStaged<u64>,
+    {
+        SliceRange {
+            slice: self,
+            start: start.into_staged(),
+            end: end.into_staged(),
+        }
+    }
 }
 
 impl<S> SliceOps for S
@@ -1247,12 +1373,15 @@ where
 {
 }
 
-/// Element access with **no bounds check**: crate-private. Outside the crate, a slice is
-/// read through iterators, the checked accessors, or a branded view
-/// ([`with_indices`](crate::index::SliceIndexOps::with_indices)), whose indices are in
-/// bounds by construction; the branded view, the iterators and the checked accessors are
-/// built on these.
-pub(crate) trait UncheckedSliceOps: Staged + Sized
+/// Element access with **no bounds check**, for indices in bounds by construction: an
+/// offset array validated when it was built (monotonic, its last entry the length of
+/// the array it indexes) bounds every range it yields, so reading `offsets[n]` for a
+/// node `n` and iterating `targets[start..end]` need no check. Each call is `unsafe`,
+/// with a `// SAFETY:` comment naming that invariant. Where no such invariant exists,
+/// use an iterator, a branded view
+/// ([`with_indices`](crate::index::SliceIndexOps::with_indices)) or a checked accessor
+/// ([`at`](TrustedSliceOps::at), [`range`](SliceOps::range)); those are built on these.
+pub trait UncheckedSliceOps: Staged + Sized
 where
     Self::Out: SliceType,
 {
@@ -1443,6 +1572,21 @@ pub trait TrustedSliceOps: SliceOps
 where
     Self::Out: TrustedSliceType,
 {
+    /// `xs[index]`, like Rust's indexing: the element, and the program stops (a trap)
+    /// when `index >= len`. For an index with no bound of its own; one in bounds by
+    /// construction reads through an iterator, a branded view or
+    /// [`get_unchecked`](UncheckedSliceOps::get_unchecked).
+    fn at<I>(self, index: I) -> SliceAt<Self, I::Staged>
+    where
+        I: IntoStaged<u64>,
+        ElemOf<Self>: CopyType,
+    {
+        SliceAt {
+            slice: self,
+            index: index.into_staged(),
+        }
+    }
+
     /// Read `index` when it is in bounds, otherwise evaluate `default`.
     fn get_or<I, D>(self, index: I, default: D) -> SliceGetOr<Self, I::Staged, D::Staged>
     where

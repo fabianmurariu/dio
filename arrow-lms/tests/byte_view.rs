@@ -2,6 +2,8 @@
 //! Arrays are built with small blocks, so most long views have `buf_idx > 0`. Nulls,
 //! sliced arrays and missing columns included; every kernel on each backend.
 
+#![deny(unsafe_code)]
+
 use arrow::array::{Array, BinaryViewArray, BinaryViewBuilder, StringViewArray, StringViewBuilder};
 use arrow_lms::{ArrowArrayOps, ArrowByteKind, Column, ColumnOps, FfiByteViewArray};
 use rust_lms::prelude::*;

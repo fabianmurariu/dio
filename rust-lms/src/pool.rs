@@ -77,6 +77,7 @@ pub struct BytesPool {
 // the host, and a kernel appends only when it is given `&mut BytesPool`; through
 // `&BytesPool` the blocks are only read.
 unsafe impl Send for BytesPool {}
+// SAFETY: as above.
 unsafe impl Sync for BytesPool {}
 
 /// The block values are appended to: its address, the bytes used of it, its capacity
@@ -268,14 +269,16 @@ impl StagedPool {
         let view = ctx.var(value.view());
         let n = ctx.bind(value.byte_len());
         let head = self.head;
-        // SAFETY (every head load below): a field of the live head (the parameter).
         let table = move |ctx: &Ctx| {
+            // SAFETY: a field of the live head (a parameter of the kernel).
             ctx.bind(unsafe { load_field_unchecked(head, PoolHeadType::buffers()) })
         };
         let long = ctx.bind(gt(n, MAX_INLINE_LEN as u64));
         ctx.if_then(long, |ctx| {
             ctx.if_then(not(ptr_eq(value.buffers(), table(ctx))), |ctx| {
+                // SAFETY: a field of the live head (a parameter of the kernel).
                 let used = ctx.bind(unsafe { load_field_unchecked(head, PoolHeadType::used()) });
+                // SAFETY: a field of the live head (a parameter of the kernel).
                 let cap = ctx.bind(unsafe { load_field_unchecked(head, PoolHeadType::cap()) });
                 ctx.if_then(gt(add(used, n), cap), |ctx| {
                     // The extern rewrites the head, read again below.
@@ -287,8 +290,11 @@ impl StagedPool {
                 });
                 // Checked: the value's bytes are inside its table (else the program stops).
                 let src = value.long_data(ctx);
+                // SAFETY: a field of the live head (a parameter of the kernel).
                 let cur = ctx.bind(unsafe { load_field_unchecked(head, PoolHeadType::cur()) });
+                // SAFETY: a field of the live head (a parameter of the kernel).
                 let used = ctx.bind(unsafe { load_field_unchecked(head, PoolHeadType::used()) });
+                // SAFETY: a field of the live head (a parameter of the kernel).
                 let buf_idx =
                     ctx.bind(unsafe { load_field_unchecked(head, PoolHeadType::buf_idx()) });
                 // SAFETY: `used + n <= cap` after the check (`new_block` starts a block of at

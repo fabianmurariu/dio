@@ -109,6 +109,7 @@ fn derive_opaque(input: &DeriveInput) -> proc_macro2::TokenStream {
     quote! {
         // SAFETY: every answer is the runtime type's own layout, from `std::mem`; the
         // value is held by a pointer to its storage, with no leaves.
+        #[allow(unsafe_code)]
         unsafe impl #impl_generics ::rust_lms::types::StagedType for #name #ty_generics #where_clause {
             type RuntimeValue = #name #ty_generics;
 
@@ -134,17 +135,20 @@ fn derive_opaque(input: &DeriveInput) -> proc_macro2::TokenStream {
         }
 
         // SAFETY: a bitwise copy of a `Copy` Rust value is that value.
+        #[allow(unsafe_code)]
         unsafe impl #impl_generics ::rust_lms::types::CopyType for #name #ty_generics #copy_where {}
 
         // SAFETY: passed as the Rust value itself, which the caller keeps and drops. A
         // kernel cannot copy a value that is not `Copy` (`CopyType`), return it (no
         // `RuntimeResult`), or hand it to a function by value (`SafeExternFn`), so it
         // only reads it: a non-`Copy` one is lent, in a slice say.
+        #[allow(unsafe_code)]
         unsafe impl #impl_generics ::rust_lms::types::RuntimeParam for #name #ty_generics #where_clause {
             type Arg<'call> = #name #ty_generics;
         }
 
         // SAFETY: as above.
+        #[allow(unsafe_code)]
         unsafe impl #impl_generics ::rust_lms::types::RuntimeResult for #name #ty_generics #copy_where {
             type Output<'call> = #name #ty_generics;
         }
@@ -195,6 +199,7 @@ fn derive_transparent(input: &DeriveInput) -> proc_macro2::TokenStream {
     quote! {
         // SAFETY: `repr(transparent)` over `#inner`, whose runtime value is itself; the
         // other fields are zero-sized. `LAYOUT_VALID` confirms size and alignment.
+        #[allow(unsafe_code)]
         unsafe impl #impl_generics ::rust_lms::types::StagedType for #name #ty_generics where #(#preds),* {
             type RuntimeValue = #name #ty_generics;
 
@@ -228,14 +233,17 @@ fn derive_transparent(input: &DeriveInput) -> proc_macro2::TokenStream {
         }
 
         // SAFETY: a copy of the one field is a copy of the struct.
+        #[allow(unsafe_code)]
         unsafe impl #impl_generics ::rust_lms::types::CopyType for #name #ty_generics where #(#copy_preds),* {}
 
         // SAFETY: passed and returned as the Rust value itself.
+        #[allow(unsafe_code)]
         unsafe impl #impl_generics ::rust_lms::types::RuntimeParam for #name #ty_generics where #(#copy_preds),* {
             type Arg<'call> = #name #ty_generics;
         }
 
         // SAFETY: as above.
+        #[allow(unsafe_code)]
         unsafe impl #impl_generics ::rust_lms::types::RuntimeResult for #name #ty_generics where #(#copy_preds),* {
             type Output<'call> = #name #ty_generics;
         }
@@ -513,6 +521,7 @@ pub fn derive_staged_type(input: TokenStream) -> TokenStream {
             }
             impl #impl_generics ::core::marker::Copy for #marker #ty_generics {}
 
+            #[allow(unsafe_code)]
             unsafe impl #trusted_impl_generics ::rust_lms::_internal::Field for #marker #ty_generics #trusted_where_clause {
                 type Parent = #struct_name #ty_generics;
                 type Out = #staged_ty;
@@ -536,6 +545,7 @@ pub fn derive_staged_type(input: TokenStream) -> TokenStream {
                 continue;
             }
             disjoint_field_impls.push(quote! {
+                #[allow(unsafe_code)]
                 unsafe impl #trusted_impl_generics
                     ::rust_lms::_internal::DisjointField<#right #ty_generics>
                     for #left #ty_generics
@@ -589,16 +599,19 @@ pub fn derive_staged_type(input: TokenStream) -> TokenStream {
     // Generate the output
     let value_impls = if param_only {
         quote! {
+            #[allow(unsafe_code)]
             unsafe impl #trusted_impl_generics ::rust_lms::types::RuntimeParam for #struct_name #ty_generics #trusted_where_clause {
                 type Arg<'call> = #struct_name #ty_generics;
             }
         }
     } else {
         quote! {
+            #[allow(unsafe_code)]
             unsafe impl #trusted_impl_generics ::rust_lms::types::RuntimeParam for #struct_name #ty_generics #value_where {
                 type Arg<'call> = #struct_name #ty_generics;
             }
 
+            #[allow(unsafe_code)]
             unsafe impl #trusted_impl_generics ::rust_lms::types::RuntimeResult for #struct_name #ty_generics #value_where {
                 type Output<'call> = #struct_name #ty_generics;
             }
@@ -616,6 +629,7 @@ pub fn derive_staged_type(input: TokenStream) -> TokenStream {
             #(#disjoint_field_impls)*
         }
 
+        #[allow(unsafe_code)]
         unsafe impl #trusted_impl_generics ::rust_lms::types::StagedType for #struct_name #ty_generics #trusted_where_clause {
             type RuntimeValue = #struct_name #ty_generics;
 
@@ -657,10 +671,12 @@ pub fn derive_staged_type(input: TokenStream) -> TokenStream {
 
         #value_impls
 
+        #[allow(unsafe_code)]
         unsafe impl #trusted_impl_generics ::rust_lms::types::CopyType for #struct_name #ty_generics #copy_where {}
 
         // SAFETY: every field's staged type is `ZeroValid` and its runtime value is the
         // field's Rust type (`LAYOUT_VALID`), so zero bytes are a valid struct.
+        #[allow(unsafe_code)]
         unsafe impl #trusted_impl_generics ::rust_lms::types::ZeroValid for #struct_name #ty_generics #zero_where {}
     };
 
@@ -927,6 +943,7 @@ fn derive_borrowed(
                 }
                 impl ::core::marker::Copy for #marker {}
 
+                #[allow(unsafe_code)]
                 unsafe impl ::rust_lms::_internal::Field for #marker where #(#predicates),* {
                     type Parent = #marker_name;
                     type Out = #staged_ty;
@@ -948,6 +965,7 @@ fn derive_borrowed(
         for (right_index, right) in field_markers.iter().enumerate() {
             if left_index != right_index {
                 disjoint_field_impls.push(quote! {
+                    #[allow(unsafe_code)]
                     unsafe impl ::rust_lms::_internal::DisjointField<#right> for #left
                         where #(#predicates),*
                     {}
@@ -998,6 +1016,7 @@ fn derive_borrowed(
             #(#disjoint_field_impls)*
         }
 
+        #[allow(unsafe_code)]
         unsafe impl ::rust_lms::types::StagedType for #marker_name where #(#predicates),* {
             type RuntimeValue = #raw_module::Raw;
 
@@ -1042,6 +1061,7 @@ fn derive_borrowed(
         impl ::rust_lms::prelude::IntoFields for #marker_name where #(#predicates),* {
             type Fields = #fields_name;
 
+            #[allow(unsafe_code)]
             fn split(parent: ::rust_lms::prelude::Var<Self>) -> #fields_name {
                 // SAFETY: `parent` is consumed here, and each field is taken once.
                 unsafe {
@@ -1052,16 +1072,19 @@ fn derive_borrowed(
             }
         }
 
+        #[allow(unsafe_code)]
         unsafe impl ::rust_lms::types::RuntimeParam for #marker_name where #(#predicates),* {
             type Arg<'call> = #struct_name<'call>;
         }
 
+        #[allow(unsafe_code)]
         unsafe impl ::rust_lms::types::RuntimeResult for #marker_name where #(#predicates),* {
             type Output<'call> = #struct_name<'call>;
         }
 
         // The struct is `Copy` in a kernel when its fields are. The bound is higher-ranked so
         // that a struct with a unique field (`SRefMut`) gets no impl, rather than an error.
+        #[allow(unsafe_code)]
         unsafe impl ::rust_lms::types::CopyType for #marker_name
             where #(#predicates,)* #(for<'__copy> #staged_types: ::rust_lms::types::CopyType),*
         {}
@@ -1583,11 +1606,13 @@ pub fn extern_fn(_attr: TokenStream, item: TokenStream) -> TokenStream {
             // Its result borrows from its reference arguments, so a kernel takes it through
             // a lend.
             quote! {
+                #[allow(unsafe_code)]
                 unsafe impl #impl_generics ::rust_lms::ffi::LendingExternFn
                     for #type_name #ty_generics #safe_where {}
             }
         } else {
             quote! {
+                #[allow(unsafe_code)]
                 unsafe impl #impl_generics ::rust_lms::ffi::SafeExternFn
                     for #type_name #ty_generics #safe_where {}
             }
@@ -1684,6 +1709,7 @@ pub fn extern_fn(_attr: TokenStream, item: TokenStream) -> TokenStream {
         #marker_def
 
         #[doc(hidden)]
+        #[allow(unsafe_code)]
         unsafe extern "C" fn #thunk_name #impl_generics (
             #(#thunk_arg_ptrs: *const u8,)*
             __rust_lms_output: *mut u8,
@@ -1703,6 +1729,7 @@ pub fn extern_fn(_attr: TokenStream, item: TokenStream) -> TokenStream {
             #result_write
         }
 
+        #[allow(unsafe_code)]
         unsafe impl #impl_generics ::rust_lms::ffi::ExternFn
             for #type_name #ty_generics #impl_where
         {

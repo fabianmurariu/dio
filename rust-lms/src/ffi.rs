@@ -104,6 +104,8 @@ impl<T> FatSlice<T> {
     /// The pointer must still be valid and the data must not have been modified
     /// in a way that violates Rust's aliasing rules.
     pub unsafe fn as_slice(&self) -> &[T] {
+        // SAFETY: made from a real slice (`from_slice`), still valid by the caller's
+        // contract.
         unsafe { slice::from_raw_parts(self.ptr, self.len) }
     }
 
@@ -160,6 +162,8 @@ impl<T> FatSliceMut<T> {
     /// The pointer must still be valid and the data must not have been modified
     /// in a way that violates Rust's aliasing rules.
     pub unsafe fn as_slice_mut(&mut self) -> &mut [T] {
+        // SAFETY: made from a real `&mut [T]` (`from_slice`), still valid and unaliased by
+        // the caller's contract; `&mut self` keeps this view unique.
         unsafe { slice::from_raw_parts_mut(self.ptr, self.len) }
     }
 
@@ -168,6 +172,7 @@ impl<T> FatSliceMut<T> {
     /// # Safety
     /// Same requirements as `as_slice_mut`.
     pub unsafe fn as_slice(&self) -> &[T] {
+        // SAFETY: as in `as_slice_mut`; `&self` gives a shared view.
         unsafe { slice::from_raw_parts(self.ptr, self.len) }
     }
 
@@ -239,6 +244,7 @@ unsafe impl<T: StagedType> crate::slice::SliceRepr<T> for FfiSlice<T> {}
 // SAFETY: a shared view of `T`s, as `&[T]` is: sending or sharing it is sound when
 // sharing the `T`s is.
 unsafe impl<T: StagedType> Send for FfiSlice<T> where T::RuntimeValue: Sync {}
+// SAFETY: as above.
 unsafe impl<T: StagedType> Sync for FfiSlice<T> where T::RuntimeValue: Sync {}
 
 impl<T: StagedType> FfiSlice<T> {
@@ -300,6 +306,8 @@ impl<T> Clone for RawSlice<T> {
 
 impl<T> Copy for RawSlice<T> {}
 
+// SAFETY: a `#[repr(C)]` (pointer, length) pair: two leaves (`Leaves::fat`), with the
+// Rust type's size and alignment, which do not depend on `T`.
 unsafe impl<T: StagedType> StagedType for RawSlice<T> {
     type RuntimeValue = FatSlice<T::RuntimeValue>;
 
@@ -320,12 +328,17 @@ unsafe impl<T: StagedType> StagedType for RawSlice<T> {
     }
 }
 
+// SAFETY: `FatSlice` is a shared view; copying its two words copies it.
 unsafe impl<T: StagedType> CopyType for RawSlice<T> {}
 
+// SAFETY: passed as the descriptor itself; a raw descriptor promises nothing (every
+// accessor of it is `unsafe`).
 unsafe impl<T: StagedType> RuntimeParam for RawSlice<T> {
     type Arg<'call> = FatSlice<T::RuntimeValue>;
 }
 
+// SAFETY: passed as the descriptor itself; a raw descriptor promises nothing (every
+// accessor of it is `unsafe`).
 unsafe impl<T: StagedType> RuntimeResult for RawSlice<T> {
     type Output<'call> = FatSlice<T::RuntimeValue>;
 }
@@ -338,6 +351,8 @@ pub struct RawSliceMut<T> {
     _phantom: PhantomData<T>,
 }
 
+// SAFETY: a `#[repr(C)]` (pointer, length) pair: two leaves (`Leaves::fat`), with the
+// Rust type's size and alignment, which do not depend on `T`.
 unsafe impl<T: StagedType> StagedType for RawSliceMut<T> {
     type RuntimeValue = FatSliceMut<T::RuntimeValue>;
 
@@ -358,10 +373,14 @@ unsafe impl<T: StagedType> StagedType for RawSliceMut<T> {
     }
 }
 
+// SAFETY: passed as the descriptor itself; a raw descriptor promises nothing (every
+// accessor of it is `unsafe`).
 unsafe impl<T: StagedType> RuntimeParam for RawSliceMut<T> {
     type Arg<'call> = FatSliceMut<T::RuntimeValue>;
 }
 
+// SAFETY: passed as the descriptor itself; a raw descriptor promises nothing (every
+// accessor of it is `unsafe`).
 unsafe impl<T: StagedType> RuntimeResult for RawSliceMut<T> {
     type Output<'call> = FatSliceMut<T::RuntimeValue>;
 }
@@ -1498,6 +1517,7 @@ mod tests {
         assert_eq!(fat.as_ptr(), data.as_ptr());
         assert!(!fat.is_empty());
 
+        // SAFETY: `data` is alive and unchanged.
         unsafe {
             assert_eq!(fat.as_slice(), &data);
         }

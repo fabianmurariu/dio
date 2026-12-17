@@ -2,6 +2,8 @@
 //! `trailing_zeros`, shifts — at every width, and `u128`: unsigned order, constants and
 //! casts. Each result is checked against Rust's method of the same name.
 
+#![deny(unsafe_code)]
+
 use rust_lms::prelude::*;
 
 mod common;

@@ -1,5 +1,7 @@
 //! Readable text of the Cranelift IR (`Compiler::with_debug_ir_source`). Cranelift only.
 
+#![deny(unsafe_code)]
+
 use rust_lms::prelude::*;
 use rust_lms_derive::extern_fn;
 

@@ -70,6 +70,7 @@ impl<T: Copy> COption<T> {
     /// # Safety
     /// Caller must ensure this is a Some variant.
     pub unsafe fn unwrap_unchecked(self) -> T {
+        // SAFETY: the caller promises `Some`, so `None` is unreachable.
         unsafe {
             match self {
                 COption::Some(v) => v,
@@ -111,6 +112,8 @@ pub struct COptionType<T: StagedType> {
     _phantom: PhantomData<T>,
 }
 
+// SAFETY: a struct staged by address, whose size and alignment are taken from the
+// `#[repr(C, u64)]` Rust type; `payload_offset` derives the same layout.
 unsafe impl<T: StagedType> StagedType for COptionType<T> {
     type RuntimeValue = COption<T::RuntimeValue>;
 
@@ -147,10 +150,12 @@ impl<T: StagedType> COptionType<T> {
     }
 }
 
+// SAFETY: passed as the runtime value itself.
 unsafe impl<T: StagedType> RuntimeParam for COptionType<T> {
     type Arg<'call> = COption<T::RuntimeValue>;
 }
 
+// SAFETY: returned as the runtime value itself.
 unsafe impl<T: StagedType> RuntimeResult for COptionType<T> {
     type Output<'call> = COption<T::RuntimeValue>;
 }
@@ -175,6 +180,7 @@ impl<T: StagedType> Clone for OptRefType<T> {
 }
 impl<T: StagedType> Copy for OptRefType<T> {}
 
+// SAFETY: one address, a `Ptr` scalar, like `*const T` (null is `None`).
 unsafe impl<T: StagedType> StagedType for OptRefType<T> {
     /// Null is `None`; the safe, lifetime-bounded view is
     /// `RuntimeParam::Arg<'call>` / `RuntimeResult::Output<'call>`.
@@ -188,6 +194,8 @@ unsafe impl<T: StagedType> StagedType for OptRefType<T> {
 // SAFETY: an `Option<&T>` is `Copy`: a shared reference may be duplicated.
 unsafe impl<T: StagedType> crate::types::CopyType for OptRefType<T> {}
 
+// SAFETY: `Option<&T>` is represented as a nullable `*const T`; a `Some` from a safe
+// caller is valid, and not written through, for the call.
 unsafe impl<T> RuntimeParam for OptRefType<T>
 where
     T: StagedType,
@@ -196,6 +204,7 @@ where
     type Arg<'call> = Option<&'call T::RuntimeValue>;
 }
 
+// SAFETY: as for `SRef`'s `RuntimeResult` (refer.rs), with null for `None`.
 unsafe impl<T> RuntimeResult for OptRefType<T>
 where
     T: StagedType,
@@ -224,6 +233,7 @@ pub struct OptMutRefType<T: StagedType> {
     _phantom: PhantomData<*mut T>,
 }
 
+// SAFETY: one address, a `Ptr` scalar, like `*mut T` (null is `None`).
 unsafe impl<T: StagedType> StagedType for OptMutRefType<T> {
     type RuntimeValue = *mut T::RuntimeValue;
 
@@ -232,6 +242,8 @@ unsafe impl<T: StagedType> StagedType for OptMutRefType<T> {
     }
 }
 
+// SAFETY: `Option<&mut T>` is represented as a nullable `*mut T`; a `Some` from a safe
+// caller is valid and unique for the call, and the type is not `CopyType`.
 unsafe impl<T> RuntimeParam for OptMutRefType<T>
 where
     T: StagedType,
@@ -240,6 +252,7 @@ where
     type Arg<'call> = Option<&'call mut T::RuntimeValue>;
 }
 
+// SAFETY: as for `SRefMut`'s `RuntimeResult` (refer.rs), with null for `None`.
 unsafe impl<T> RuntimeResult for OptMutRefType<T>
 where
     T: StagedType,
@@ -833,6 +846,8 @@ where
     NoneBody: Staged<Out = OUT>,
 {
     // Allocate variable for bound value
+    // SAFETY: the variable is assigned the payload in the `Some` branch, the only place
+    // it is in scope.
     let bound_var: Var<T> = unsafe { ctx.var_unchecked() };
     let bound_var_id = bound_var.id;
 
@@ -927,6 +942,8 @@ where
     SomeBody: Staged<Out = OUT>,
     NoneBody: Staged<Out = OUT>,
 {
+    // SAFETY: the variable is assigned the payload in the `Some` branch, the only place
+    // it is in scope.
     let bound_var: Var<SRef<T>> = unsafe { ctx.var_unchecked() };
     let bound_var_id = bound_var.id;
     let some_body = some_fn(ctx, bound_var);
@@ -1011,6 +1028,8 @@ where
     SomeBody: Staged<Out = OUT>,
     NoneBody: Staged<Out = OUT>,
 {
+    // SAFETY: the variable is assigned the payload in the `Some` branch, the only place
+    // it is in scope.
     let bound_var: Var<SRefMut<T>> = unsafe { ctx.var_unchecked() };
     let bound_var_id = bound_var.id;
     let some_body = some_fn(ctx, bound_var);
@@ -1031,6 +1050,7 @@ mod tests {
     #[derive(Clone, Copy)]
     struct AlignedPayload([u8; 16]);
 
+    // SAFETY: size and alignment are the Rust type's.
     unsafe impl StagedType for AlignedPayload {
         type RuntimeValue = Self;
 

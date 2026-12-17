@@ -1,6 +1,8 @@
 //! Integration tests for the staged iterator API: sum, count, min, max, fold, zip.
 //! All use the imperative Ctx API: ctx.var(), ctx.assign(), etc.
 
+#![deny(unsafe_code)]
+
 use rust_lms::prelude::*;
 
 mod common;

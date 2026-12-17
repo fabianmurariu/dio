@@ -4,6 +4,8 @@
 //! - `Var<Point>` means `fn(Point)` - pass struct by value
 //! - `Var<SRef<Point>>` would mean `fn(&Point)` - pass by reference (not tested here)
 
+#![deny(unsafe_code)]
+
 use rust_lms::{
     prelude::*,
     refer::{SRef, SRefMut},

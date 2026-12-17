@@ -1,6 +1,8 @@
 //! `hash_bytes`: a string's hash is its bytes', wherever they are stored, and a long
 //! string's covers every byte, not only the length and prefix its view holds.
 
+#![deny(unsafe_code)]
+
 use std::collections::HashMap;
 
 use rust_lms::prelude::*;

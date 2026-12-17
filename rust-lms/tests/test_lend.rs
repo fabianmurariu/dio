@@ -1,5 +1,7 @@
 //! Lent references: extern results valid only until their owner is next used.
 
+#![deny(unsafe_code)]
+
 use rust_lms::{prelude::*, refer::SRefMut};
 
 mod common;

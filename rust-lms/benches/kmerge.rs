@@ -27,6 +27,8 @@
 //! 64, runs mostly empty or of one element as a node's rows over many layers' runs
 //! are, and only `linear` (O(K) per element) and `heap` (O(log K)).
 
+#![deny(unsafe_code)]
+
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use itertools::Itertools;
 use rand::{RngExt, SeedableRng, rngs::StdRng};

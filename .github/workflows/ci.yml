@@ -8,6 +8,15 @@ permissions:
   contents: read
 
 jobs:
+  # The ceilings on `unsafe` per crate (docs/ref_unsafe.md §6): a count may only go down.
+  unsafe-budget:
+    name: unsafe budget
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Count unsafe against the ceilings
+        run: tools/unsafe-budget
+
   # Linux (x86_64 and arm64) + macOS (arm64): test the whole workspace with the LLVM/MLIR backend
   # enabled. `--features llvm` only touches `rust-lms`, and with it on, every high-level-API
   # test runs on BOTH Cranelift and LLVM via the tests/common harness — so this single run is
@@ -64,6 +73,14 @@ jobs:
 
       - name: Test workspace on both backends
         run: cargo test --features llvm --target ${{ matrix.target }}
+
+      # Every `unsafe` block and impl says why it is sound: the workspace lints, as errors.
+      # Once, with the LLVM backend's code included.
+      - name: Undocumented unsafe
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: >-
+          cargo clippy --workspace --all-targets --features llvm --target ${{ matrix.target }}
+          -- -D clippy::undocumented_unsafe_blocks -D unsafe_op_in_unsafe_fn
 
   # Windows (x86_64 and arm64): the LLVM backend is not exercised here (no MLIR toolchain
   # provisioning), so these run the default Cranelift backend across the whole workspace.

@@ -116,13 +116,18 @@ RUST_LMS_DEBUG_IR=1 cargo test -p rust-lms <name> -- --nocapture
 - **Control flow** (`src/control.rs`) — `IfThenElse` (merge block param = phi),
   `IfThen`, `While`, `Not`.
 - **Memory** — `src/refer.rs` (`SRef`/`SRefMut`/`SPtr`/`SMutPtr`), `src/slice.rs`
-  (`Slice<T>` fat pointers, `SliceType`, closed under sub-slicing), `src/struct.rs`
-  (`#[derive(StagedType)]`, `Field`, four field-access traits, `Owned<T>`).
+  (`Slice<T>` fat pointers, `SliceType`, closed under sub-slicing), `src/index.rs`
+  (branded indices: `with_indices` → `Idx`, checked once, then unchecked access that
+  is safe), `src/struct.rs` (`#[derive(StagedType)]`, `Field`, four field-access
+  traits, `Owned<T>`).
 - **Iterators** (`src/iter/`) — push-based, fused: sources + combinators +
   terminals. Prefer branchless terminals (`count_if`/`sum_if`) in hot loops.
 - **Optionals** — `StagedOpt` (`src/staged_opt.rs`, never materializes → control
   flow) vs `COption` (`src/option.rs`, FFI-safe, stored value).
-- **FFI** (`src/ffi.rs`, `#[extern_fn]`) — call Rust `extern "C"` fns; `FatSlice`.
+- **FFI** (`src/ffi.rs`, `#[extern_fn]`, `src/lend.rs`) — call plain Rust fns from a
+  kernel; `&[T]`/`&mut [T]` parameters are safe. A result that borrows (`&T`, `&[T]`,
+  `Option<&T>`) is lent through `ctx.lend1`/`lend2`, valid until the owner's next use.
+  Only an `unsafe fn` target needs `call_externN_unchecked`.
 
 **For a full, current walkthrough see [`rust-lms/docs/deep_dive.md`](rust-lms/docs/deep_dive.md).**
 
@@ -133,9 +138,21 @@ RUST_LMS_DEBUG_IR=1 cargo test -p rust-lms <name> -- --nocapture
   #1 cause of Cranelift panics).
 - Slice ptr/len layout lives in exactly one place — `CompilationContext::
   slice_data_ptr`/`slice_len`. Don't re-derive it elsewhere.
-- Slice/pointer ops are **unchecked** (no bounds checks); safety is the staged
-  author's contract, surfaced through Rust types (mutability, lifetimes) wherever
-  possible.
+- **Safe by default.** Reach slice elements through iterators, branded indices
+  (`with_indices`) or the checked ops (`at`, `range`, which trap like Rust's indexing;
+  `get_or`, `set`, `get_range`). The `unsafe` unchecked ops are for bounds that hold
+  by construction — a validated CSR offset array bounds `offsets[n]` and
+  `targets[start..end]` — with a `// SAFETY:` naming that invariant; don't write a
+  loop of unchecked reads where an iterator, `range` or a branded index does. Pointers are aligned by
+  construction (`ptr_cast` only to no stricter alignment); a slice is `(ptr, len)`,
+  never a bare pointer.
+- **`unsafe` is budgeted and documented** (docs/ref_unsafe.md). Every `unsafe` block
+  and impl has a `// SAFETY:` comment (clippy `undocumented_unsafe_blocks`, an error
+  in CI), and an `unsafe fn` wraps its operations in `unsafe {}`. Test/bench files
+  without `unsafe` carry `#![deny(unsafe_code)]`. `tools/unsafe-budget` fails CI when
+  a crate's count of `unsafe` rises above its ceiling: lower the ceiling when you
+  remove some; raising it needs a reason. Code the derive or `#[extern_fn]` emits
+  carries `#[allow(unsafe_code)]`.
 - Baked host pointers must stay typed. When a kernel holds a host buffer whose owner
   outlives the run (the string pool, a GROUP BY's state), bake it as a real
   `*const T` / `*mut T`, not a `u64`. rust-lms provides the reinterpret from a typed

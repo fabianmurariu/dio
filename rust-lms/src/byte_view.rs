@@ -79,6 +79,7 @@ pub struct ByteBuffer {
 
 // SAFETY: a shared view of bytes that are not changed while it lives (`new`).
 unsafe impl Send for ByteBuffer {}
+// SAFETY: as above.
 unsafe impl Sync for ByteBuffer {}
 
 impl ByteBuffer {
@@ -262,6 +263,7 @@ impl<'a, K: ByteKind> RawByteView<'a, K> {
             // SAFETY: `view` is 16 bytes of `self`, little-endian; the data starts at byte
             // 4, and `len <= 12` of them are the value.
             let data = unsafe { (&raw const self.repr.view as *const u8).add(4) };
+            // SAFETY: as above; the slice borrows `self`.
             return unsafe { std::slice::from_raw_parts(data, len) };
         }
         let buf_idx = (self.repr.view >> 64) as u32 as usize;
@@ -361,6 +363,7 @@ unsafe impl<K: ByteKind> StagedType for ByteView<K> {
     }
 }
 
+// SAFETY: a view is 16 plain bytes (`u128`), copied by copying them.
 unsafe impl<K: ByteKind> CopyType for ByteView<K> {}
 
 // SAFETY: a `RawByteView<'call, K>` is the runtime value with its table borrowed for the
@@ -726,6 +729,7 @@ impl<K: ByteKind> Var<ByteView<K>> {
                 let slot = ctx.bind(stack_array::<u128>(2));
                 // SAFETY: the slot holds two `u128`s.
                 ctx.emit(unsafe { store(slot, view) });
+                // SAFETY: as above, the second.
                 ctx.emit(unsafe {
                     store(ptr_offset_mut(slot, Const::new(1i64)), Const::new(0u128))
                 });

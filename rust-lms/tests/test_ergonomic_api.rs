@@ -8,6 +8,8 @@
 //! - `while_loop(true, ...)` instead of `while_loop(Const::<bool>::new(true), ...)`
 //! - `arr.get_or(0u64, 0i64)` instead of `arr.get_or(Const::<u64>::new(0), Const::<i64>::new(0))`
 
+#![deny(unsafe_code)]
+
 use rust_lms::prelude::*;
 
 mod common;

@@ -3,6 +3,8 @@
 //!
 //! Tests marked `#[ignore]` document features missing from rust-lms.
 
+#![deny(unsafe_code)]
+
 use rust_lms::prelude::*;
 
 mod common;

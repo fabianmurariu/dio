@@ -18,6 +18,8 @@ pub struct Opaque<T> {
     _phantom: PhantomData<T>,
 }
 
+// SAFETY: an opaque value is never loaded, stored or laid out by staged code: it is only
+// addressed, behind `SRef`/`SRefMut`, whose runtime value is `*const T`/`*mut T`.
 unsafe impl<T> StagedType for Opaque<T> {
     type RuntimeValue = T;
 

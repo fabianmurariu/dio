@@ -3,6 +3,8 @@
 //! The compiled entry point receives a real `&Graph` / `&mut Graph` and
 //! reborrows that staged reference directly into typed extern calls.
 
+#![deny(unsafe_code)]
+
 use rust_lms::prelude::*;
 use rust_lms_derive::extern_fn;
 

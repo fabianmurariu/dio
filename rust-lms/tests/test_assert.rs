@@ -2,6 +2,8 @@
 //! stops (a trap) when it does not, on every backend. A trap ends the process, so the
 //! failing case runs in a child: the test runs itself again with `TRAP_BACKEND` set.
 
+#![deny(unsafe_code)]
+
 use rust_lms::{compiler::JitBackend, prelude::*};
 
 mod common;

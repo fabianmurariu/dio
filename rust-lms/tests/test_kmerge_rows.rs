@@ -2,6 +2,8 @@
 //! stack arrays, by one compiled kernel whatever the number; and `dedup_by_key` after
 //! it. Cranelift only.
 
+#![deny(unsafe_code)]
+
 use proptest::prelude::*;
 use rust_lms::{compiler::JitBackend, iter::kmerge_rows, prelude::*};
 

@@ -43,6 +43,8 @@
 //!   LIBRARY_PATH=/opt/homebrew/lib cargo bench -p rust-lms --bench graph_kmerge --features llvm
 //!   cargo bench -p rust-lms --bench graph_kmerge -- 'hubs/L4'   # a subset
 
+#![deny(unsafe_code)]
+
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use flate2::read::GzDecoder;
 use itertools::Itertools;

@@ -172,17 +172,20 @@ fn slots_cast_to_the_descriptor_each_holds() {
             let slots = ctx.bind(unsafe { slots.into_raw_slice::<SlotBytes>().assume_shared() });
             // Slot `i`'s address: computing it reads nothing.
             let at = |i: i64| ptr_offset(slots.into_ptr(), Const::<i64>::new(i));
-            // SAFETY (each cast): the test puts these descriptor types at these indices.
+            // SAFETY: the test puts a `Column<i64>` at slot 0.
             let longs = ctx.bind(unsafe {
                 ptr_as_ref::<Column<i64>, _>(ptr_cast::<Column<i64>, SlotBytes, _>(at(0)))
             });
+            // SAFETY: and a `Wide` at slot 1.
             let wide = unsafe { ptr_as_ref::<Wide, _>(ptr_cast::<Wide, SlotBytes, _>(at(1))) };
+            // SAFETY: and a `Column<u8>` at slot 2.
             let bytes = ctx.bind(unsafe {
                 ptr_as_ref::<Column<u8>, _>(ptr_cast::<Column<u8>, SlotBytes, _>(at(2)))
             });
             let wide = ctx.bind(wide);
             // SAFETY: as above.
             let (longs, bytes) = unsafe { (values(ctx, longs), values(ctx, bytes)) };
+            // SAFETY: the test keeps `c`'s values alive and unchanged.
             let c = ctx.bind(unsafe {
                 wide.get_ref(WideType::c())
                     .into_raw_slice::<u16>()
@@ -193,6 +196,7 @@ fn slots_cast_to_the_descriptor_each_holds() {
                 .fold(ctx, Const::<u64>::new(0), |_, acc, x| {
                     add(acc, int_cast::<u64, u16, _>(x))
                 });
+            // SAFETY: as for `c`.
             let b_len = unsafe {
                 wide.get_ref(WideType::b())
                     .into_raw_slice::<u32>()

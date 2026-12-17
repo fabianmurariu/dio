@@ -2,6 +2,8 @@
 //! (`exit`/`goto`/`again`). See `docs/pull_iter.md` §4.1 for the model: they are
 //! Rust's labelled `break`/`continue`, and only `iterate` is a loop scope.
 
+#![deny(unsafe_code)]
+
 use rust_lms::prelude::*;
 
 mod common;

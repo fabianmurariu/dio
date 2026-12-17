@@ -194,6 +194,8 @@ impl Drop for FrozenExecutable {
         #[cfg(not(feature = "llvm"))]
         self.registered.clear();
         match self.executable.take() {
+            // SAFETY: this is the last owner (above), so no safe callable remains and no
+            // generated function is running.
             Some(Executable::Cranelift(module)) => unsafe { (*module).free_memory() },
             #[cfg(feature = "llvm")]
             Some(Executable::Mlir(executable)) => drop(executable),
@@ -277,6 +279,7 @@ impl<T: StagedType> Compiled<T> {
     /// `__main__` trampoline.
     unsafe fn function_entry_ptr(&self) -> unsafe extern "C" fn() {
         let mut output = MaybeUninit::<unsafe extern "C" fn()>::uninit();
+        // SAFETY: a function-valued `__main__` writes the generated function's address.
         unsafe {
             (self.main)(output.as_mut_ptr().cast());
             output.assume_init()
@@ -368,10 +371,11 @@ macro_rules! impl_compiled_fn {
             pub fn call<'call>(&'call self) -> OUT::Output<'call>
             {
                 let mut output = MaybeUninit::<OUT::Output<'call>>::uninit();
-                // SAFETY: RuntimeResult witnesses the output storage layout,
-                // and the wrapper keeps the generated code live for 'call.
                 let function: unsafe extern "C" fn(*mut u8) =
+                    // SAFETY: RuntimeResult witnesses the output storage layout,
+                    // and the wrapper keeps the generated code live for 'call.
                     unsafe { std::mem::transmute(self.function) };
+                // SAFETY: as above; the call writes a valid output before it returns.
                 unsafe {
                     function(output.as_mut_ptr().cast());
                     output.assume_init()
@@ -405,10 +409,11 @@ macro_rules! impl_compiled_fn {
             /// Invoke the compiled function while borrowing its owner.
             pub fn call<'call>(&'call self) -> OUT::Output<'call> {
                 let mut output = MaybeUninit::<OUT::Output<'call>>::uninit();
-                // SAFETY: `self` keeps the executable live for `'call`, and RuntimeResult
-                // witnesses the output storage layout.
                 let function: unsafe extern "C" fn(*mut u8) =
+                    // SAFETY: `self` keeps the executable live for `'call`, and RuntimeResult
+                    // witnesses the output storage layout.
                     unsafe { std::mem::transmute(self.function_entry_ptr()) };
+                // SAFETY: as above; the call writes a valid output before it returns.
                 unsafe {
                     function(output.as_mut_ptr().cast());
                     output.assume_init()
@@ -426,6 +431,7 @@ macro_rules! impl_compiled_fn {
             pub unsafe fn as_fn_unchecked(
                 &self,
             ) -> unsafe extern "C" fn(*mut u8) {
+                // SAFETY: the caller takes on the contract above.
                 unsafe { std::mem::transmute(self.function_entry_ptr()) }
             }
         }
@@ -441,14 +447,15 @@ macro_rules! impl_compiled_fn {
             pub fn call<'call>(&'call self, $($arg: $T::Arg<'call>),+) -> OUT::Output<'call>
             {
                 let mut output = MaybeUninit::<OUT::Output<'call>>::uninit();
-                // SAFETY: RuntimeParam and RuntimeResult witness the storage
-                // layouts. The shared 'call lifetime enforces the staged
-                // reference contract at each invocation.
                 let function: unsafe extern "C" fn(
                     $(raw_argument_pointer!($T)),+,
                     *mut u8,
                 ) =
+                    // SAFETY: RuntimeParam and RuntimeResult witness the storage
+                    // layouts. The shared 'call lifetime enforces the staged
+                    // reference contract at each invocation.
                     unsafe { std::mem::transmute(self.function) };
+                // SAFETY: as above; the call writes a valid output before it returns.
                 unsafe {
                     function(
                         $(std::ptr::from_ref(&$arg).cast::<u8>()),+,
@@ -477,12 +484,14 @@ macro_rules! impl_compiled_fn {
             #[allow(clippy::too_many_arguments)]
             pub fn call<'call>(&'call self, $($arg: $T::Arg<'call>),+) -> OUT::Output<'call> {
                 let mut output = MaybeUninit::<OUT::Output<'call>>::uninit();
-                // SAFETY: `self` keeps the executable live for `'call`; RuntimeParam and
-                // RuntimeResult witness the argument and output storage layouts.
                 let function: unsafe extern "C" fn(
                     $(raw_argument_pointer!($T)),+,
                     *mut u8,
-                ) = unsafe { std::mem::transmute(self.function_entry_ptr()) };
+                ) =
+                    // SAFETY: `self` keeps the executable live for `'call`; RuntimeParam and
+                    // RuntimeResult witness the argument and output storage layouts.
+                    unsafe { std::mem::transmute(self.function_entry_ptr()) };
+                // SAFETY: as above; the call writes a valid output before it returns.
                 unsafe {
                     function(
                         $(std::ptr::from_ref(&$arg).cast::<u8>()),+,
@@ -504,6 +513,7 @@ macro_rules! impl_compiled_fn {
             pub unsafe fn as_fn_unchecked(
                 &self,
             ) -> unsafe extern "C" fn($(raw_argument_pointer!($T)),+, *mut u8) {
+                // SAFETY: the caller takes on the contract above.
                 unsafe { std::mem::transmute(self.function_entry_ptr()) }
             }
         }

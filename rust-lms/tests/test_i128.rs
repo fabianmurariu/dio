@@ -1,6 +1,8 @@
 //! `i128`: an `Ordered` scalar without arithmetic, and `pack_i128`, whose signed order
 //! is the order of its `(hi: i64, lo: u64)` parts.
 
+#![deny(unsafe_code)]
+
 use proptest::prelude::*;
 use rust_lms::prelude::*;
 

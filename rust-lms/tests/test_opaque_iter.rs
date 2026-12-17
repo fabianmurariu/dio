@@ -5,6 +5,8 @@
 //! (storage-pointer loop) or, for an `OwnedExactIter`, `len`/`next_value` (counted
 //! loop, one-call `count`).
 
+#![deny(unsafe_code)]
+
 use rust_lms::prelude::*;
 use rust_lms_derive::extern_fn;
 

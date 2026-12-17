@@ -62,10 +62,16 @@ fn jit_writes_typed_fields_into_packed_records() {
     compiled.call(N as u64);
 
     for i in 0..N {
-        let rec = unsafe { (base as *const u8).add(i * stride) };
-        let k = unsafe { *(rec.add(key.offset()) as *const i64) };
-        let v = unsafe { *(rec.add(val.offset()) as *const f64) };
-        let c = unsafe { *(rec.add(cnt.offset()) as *const i64) };
+        // SAFETY: record `i` lies inside `buf`, which the kernel filled, and each field is
+        // at the layout's offset, aligned for its type.
+        let (k, v, c) = unsafe {
+            let rec = (base as *const u8).add(i * stride);
+            (
+                *(rec.add(key.offset()) as *const i64),
+                *(rec.add(val.offset()) as *const f64),
+                *(rec.add(cnt.offset()) as *const i64),
+            )
+        };
         assert_eq!(k, i as i64 * 100, "key at record {i}");
         assert_eq!(v, i as f64 * 100.0 + 0.5, "val at record {i}");
         assert_eq!(c, i as i64, "count at record {i}");

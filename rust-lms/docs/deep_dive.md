@@ -72,13 +72,15 @@ crate can only return a child's value, at the child's type, once — it cannot r
 - `Out` is the *staged* type the expression produces at runtime (`i64`, `bool`,
   `SRef<Slice<f64>>`, …). It is an associated type, so it is inferred and checked
   by Rust.
-- `codegen` emits the IR that computes the value and returns the Cranelift `Value`
+- `codegen` emits the IR that computes the value and returns the `Value<Out>`
   holding it. Side-effect-only constructs (assignment, stores, loops) return the
-  cached **unit value** and have `Out = UnitType`.
+  unit value and have `Out = ()`.
 
-This trait is the whole contract. Read a few impls back-to-back and the pattern is
-obvious: pull operands' `Value`s via `operand.codegen(ctx)`, emit one or two
-`ctx.builder.ins()` instructions, return the result.
+This trait is the whole contract, and it is **safe**: the context's raw IR methods
+are `pub(crate)`, so an impl outside rust-lms composes the values of its children
+through the public constructs and cannot emit a load, a store or a cast that the
+types do not allow. The `unsafe` left in rust-lms sits in a short list of primitives
+(§14), each with its contract in a `# Safety` section.
 
 ---
 
@@ -92,16 +94,16 @@ obvious: pull operands' `Value`s via `operand.codegen(ctx)`, emit one or two
 pub unsafe trait StagedType {         // `unsafe`: a hand-written impl must match its own layout
     type RuntimeValue;                          // the real Rust type at runtime
     const LAYOUT_VALID: () = ();                // #[derive] fills this with layout checks
-    fn cranelift_type() -> Type;                // I64 / F64 / I8 / …
+    fn scalar_type() -> ScalarType;             // I64 / F64 / Bool / Ptr / …
     fn size_of() -> usize;        fn align_of() -> usize;
-    fn is_copy_struct() -> bool;  fn is_fat_pointer() -> bool;
+    fn is_copy_struct() -> bool;  fn leaves() -> Option<Leaves>;
 }
 ```
 
 `is_copy_struct` selects the indirect aggregate representation used for exact
-copies and field access. `is_fat_pointer` enables the slice `(ptr, len)` cache;
-neither method classifies the platform C ABI. See
-[§10](#10-the-abi-how-values-cross-the-boundary).
+copies and field access. `leaves` says a value is held in several registers (a
+slice's `(ptr, len)` is `Leaves::fat()`); neither method classifies the platform C
+ABI. See [§9](#9-the-abi-how-values-cross-the-boundary).
 
 `StagedType` is an **`unsafe` trait**: `#[derive(StagedType)]` proves the layout is
 sound (its `LAYOUT_VALID` const wires up the checks), so a hand-written impl is the
@@ -161,15 +163,17 @@ Two leaf node kinds, both in `src/staged.rs`:
 
 - **`Const<T>`** — a literal embedded into the code (`Const::<i64>::new(5)`).
 - **`Var<T>`** — a *lightweight handle* (`{ id: usize }`) to a Cranelift variable.
-  It is `Copy` (when `T: Copy`), which is the whole point: you can use the same
-  `x` twice in `add(x, x)` without clones or borrow gymnastics. The id is resolved
-  to a real `cranelift_frontend::Variable` through `ctx.var_map` at codegen time.
+  It is `Copy` when `T` is (numbers, `bool`, shared references and slices, raw
+  pointers), which is the whole point: you can use the same `x` twice in `add(x, x)`
+  without clones or borrow gymnastics. A unique capability (`SRefMut`, a `&mut`
+  slice) is not `Copy`: it is used once, or reborrowed. A `Var` belongs to the scope
+  that defined it; using it outside panics while staging.
 
 **`IntoStaged<T>`** is the ergonomics glue. It lets any API accept either a staged
 expression *or* a bare Rust literal: `add(x, 5i64)` works because `5i64:
 IntoStaged<i64>` converts to `Const`. There is a blanket impl so anything already
 `Staged<Out = T>` is its own `IntoStaged<T>`. Almost every builder function
-(`add`, `assign`, `if_then_else`, `get_unchecked`, …) takes `IntoStaged` rather
+(`add`, `assign`, `if_then_else`, `get_or`, …) takes `IntoStaged` rather
 than `Staged`.
 
 `BoxableStaged::boxed()` exists for the rare case you need dynamic dispatch
@@ -308,12 +312,14 @@ Four pointer flavors, all i64 at the IR level, distinguished by type tags so the
 | `SPtr<T>`        | `*const T` | `RustPtr` |
 | `SMutPtr<T>`     | `*mut T`   | `RustPtr` |
 
-Operations: `load`/`load_ref`/`load_mut` (deref-read), `store`/`store_ref`
-(deref-write, mutable only), `ptr_offset`(`_mut`) (scaled pointer arithmetic),
-`array_index` (offset + load), `ptr_is_null` (a `ptr == 0` test, for
-null-sentinel externs), and the reinterprets `ref_as_const` / `ref_as_ptr` /
-`ref_mut_as_ptr` (reference → raw pointer). Mutability is enforced by the type:
-`store_ref` only accepts `SRefMut`.
+Operations through a reference are safe: `load_ref`/`load_ref_mut` read, `store_ref`
+writes (it only accepts `SRefMut`), and field access goes through typed projections.
+Through a raw pointer they are `unsafe fn`s whose `# Safety` says what the caller
+proves: `load`/`load_mut`/`store`, `array_index`, `read_unaligned`/`write_unaligned`,
+`copy_bytes`, `ptr_cast_aligned`(`_mut`) and `ptr_as_ref` (raw → reference). Making a
+pointer is safe: `ptr_offset`(`_mut`) (scaled arithmetic), `ptr_cast` (to a type of
+no stricter alignment, so a staged pointer is aligned by construction), `ptr_is_null`,
+`ptr_eq`, and the reinterprets `ref_as_const` / `ref_as_ptr` / `ref_mut_as_ptr`.
 
 ### Slices — `src/slice.rs`
 
@@ -322,23 +328,39 @@ exactly like `[T]` in Rust, it must sit behind a reference: `SRef<Slice<T>>`
 (`&[T]`) or `SRefMut<Slice<T>>` (`&mut [T]`). These are **16-byte fat pointers**
 `(ptr, len)`.
 
-Within the staged graph a slice's `codegen` value is a single i64, resolved two
-ways (the *only* code that knows this is `CompilationContext::slice_data_ptr` /
-`slice_len`):
-
-- **register-resolved** — on function entry the slice descriptor is loaded into
-  two Cranelift variables (`ptr_var`, `len_var`) kept in `ctx.slice_vars`. Slice
-  ops read those registers directly, the fast path for loops.
-- **memory-resolved** — sub-slices (and anything without a `var_id`) are a pointer
-  to a `(ptr, len)` pair on a stack slot (`ptr` at +0, `len` at +8).
+Within the staged graph a slice's `codegen` value is `Value::Leaves([ptr, len])`:
+both stay in registers through variables, sub-slicing and slice ops, and the pair is
+written as a `(ptr, len)` descriptor only where it crosses a function or extern
+boundary (the *only* code that knows the layout is `CompilationContext::
+slice_data_ptr` / `slice_len`).
 
 The `SliceType` trait unifies `&[T]` and `&mut [T]` so a *single* op impl serves
-both, with mutability carried in the associated `ElemRef`. Crucially `slice_unchecked`
-reports `Out = S::Out`, so **slices are closed under sub-slicing**: a sub-slice of
-a `&mut [T]` is still a `&mut [T]` supporting `len`/`get`/`set`/`slice` again. Ops:
-`len`, `get_unchecked`/`get_ref_unchecked`, `set_unchecked` (mutable),
-`swap_unchecked` (mutable), `slice_unchecked`/`slice_mut_unchecked`. All are
-**unchecked** — bounds safety is the caller's responsibility.
+both, with mutability carried in the associated `ElemRef`. Sub-slices keep the
+type, so **slices are closed under sub-slicing**: a sub-slice of a `&mut [T]` is
+still a `&mut [T]`.
+
+Every public way to reach an element is safe. Pick by access pattern:
+
+- **Sequential:** `staged_iter()` with the iterator combinators of §10, or the
+  in-place terminals `map_in_place`/`fill` on a `&mut` slice.
+- **Random, with a check you already made:** `with_indices(ctx, |ctx, xs| ..)`
+  hands out a branded view whose indices (`Idx<'s, '_>`) come only from a loop over
+  its indices or one `check`; `xs.get(i)`/`xs.set(i, v)` then emit no bounds check
+  and need no `unsafe` (`src/index.rs`).
+- **Random, one off:** `at(i)` and `range(start, end)` trap out of bounds, as Rust's
+  `xs[i]` and `&xs[start..end]` panic; `range` returns a slice of the same kind,
+  which then iterates with no check but its own end. `get_or(i, default)`,
+  `set(i, v)` (returns whether it wrote) and `get_range(start, end)` (a `StagedOpt`
+  sub-slice) hand the failure to the caller instead; also `partition_point`.
+- **Random, in bounds by construction:** `unsafe` `get_unchecked`,
+  `subslice_unchecked`, … (`UncheckedSliceOps`), with a `// SAFETY:` naming the
+  invariant: a CSR offset array, validated when it was built, bounds `offsets[n]`
+  for each node and `targets[start..end]` for its edges.
+
+The safe ops above are built on the unchecked ones. A raw descriptor (`RawSlice`,
+from `FfiSlice` or a `(ptr, len)` an extern returned) is promoted to a slice with
+`unsafe assume_shared()` / `assume_unique()`, the one place its caller vouches for
+the memory.
 
 ### Structs — `src/struct.rs` + `#[derive(StagedType)]`
 
@@ -401,7 +423,9 @@ functions have no Cranelift return values.
 `Compiled::call` / `CompiledFn::call` create those input slots from the typed
 `RuntimeParam` values and use `MaybeUninit<RuntimeResult::Output>` for the output.
 The safe API therefore retains normal Rust value/reference semantics without
-transmuting the code address to a platform-native aggregate signature.
+transmuting the code address to a platform-native aggregate signature. A `&[T]`
+argument is passed as Rust lays it out, which Rust does not promise to be
+`(ptr, len)`; `Compiler::compile` checks that it is, and panics otherwise.
 
 `#[extern_fn]` generates a Rust-compiled storage-pointer thunk. The thunk reads
 the typed arguments, calls the real `extern "C"` function normally, and writes
@@ -486,28 +510,34 @@ Rust functions:
 
 ```rust
 #[extern_fn]
-#[no_mangle]
-pub extern "C" fn sum_array(data: FatSlice<i64>) -> i64 {
-    unsafe { data.as_slice().iter().sum() }
+fn sum_array(data: &[i64]) -> i64 {
+    data.iter().sum()
 }
 
 let f = compiler.extern_fn::<SumArrayExtern>();          // ExternRef
-let r = call_extern1(f, slice_arg);
+let r = call_extern1(f, slice_arg);                      // safe
 ```
 
-`#[extern_fn]` generates a `…Extern` zero-sized type implementing the `ExternFn`
-trait, plus the Rust storage-pointer thunk described in §10. The trait carries
-the complete staged argument and result types. `compiler.extern_fn::<S>()`
-registers the thunk with the JIT and returns a typed `ExternRef`.
-`FatSlice`/`FatSliceMut` remain the explicit `#[repr(C)]` slice values accepted
-by ordinary Rust APIs.
+The target is a plain Rust `fn` (`extern "C"` is accepted but not needed: the
+generated thunk is the C-ABI entry). `#[extern_fn]` generates a `…Extern` zero-sized
+type implementing the `ExternFn` trait, plus the storage-pointer thunk described in
+§9. The trait carries the complete staged argument and result types.
+`compiler.extern_fn::<S>()` registers the thunk with the JIT and returns a typed
+`ExternRef`. A `&[T]`/`&mut [T]` parameter arrives as a real slice, rebuilt from the
+kernel's `(ptr, len)`; a `&mut` one is reborrowed for each call.
 
-**Safe vs unchecked calls.** `#[extern_fn]` on a *safe* `extern "C"` fn also derives
+**Safe vs unchecked calls.** `#[extern_fn]` on a *safe* fn also derives
 `SafeExternFn`, and the `call_externN` constructors *require* it — so calling a safe
-extern is itself safe. An `unsafe` extern (or one whose signature isn't ABI-stable,
-e.g. a bare `&[T]` param) does **not** implement `SafeExternFn` and must go through
-the `call_externN_unchecked` constructors — themselves `unsafe fn`s — where you take
-on the target's contract.
+extern is itself safe. An `unsafe fn` target does **not** implement `SafeExternFn`
+and must go through the `call_externN_unchecked` constructors — themselves `unsafe
+fn`s — where you take on the target's contract.
+
+**Borrowed results lend.** A fn whose result borrows from its reference arguments
+(`&T`, `&mut T`, `&[T]`, `Option<&T>`, `Option<&mut T>`) is a `LendingExternFn`:
+`ctx.lend1`/`lend2` call it and hand the body a handle (`Lent`, `LentMut`,
+`LentSlice`, `LentOpt`, `LentOptMut`) that cannot outlive the next use of its owner
+— the borrow checker enforces it at stage 0 (`src/lend.rs`). `lent_slice_iter1/2`
+iterate a lent slice the same way.
 
 **Host scratch & pools.** Two host-memory helpers round this out: `stack_array::<T>(n)`
 gives the kernel a runtime-writable scratch slot on its own frame (typed writes,
@@ -561,9 +591,21 @@ accumulates; `compile` JIT'd it; `as_fn` returned an owner-borrowing
 - **`bool` is not `Num`.** Keep booleans on the control-flow/`select` path.
 - **Prefer branchless** (`select`, `min`/`max`, `count_if`/`sum_if`) in loop bodies
   when correctness allows — it preserves vectorizability.
-- **Unchecked means unchecked.** Slice/pointer ops do no bounds checks; safety is
-  the staged-program author's contract, surfaced through Rust types where possible
-  (mutability and lifetimes via `SRef`/`SRefMut`).
+- **Safe by default; `unsafe` only in primitives.** Public slice access is checked,
+  iterated or branded (§8); unchecked ops are for bounds that hold by construction
+  (an offset array). What remains `unsafe`
+  in the public API is a short list, each with a `# Safety` section: raw-pointer
+  loads, stores and casts (`load`, `store`, `read_unaligned`, `ptr_cast_aligned`,
+  `ptr_as_ref`, `copy_bytes`), promoting a raw descriptor (`assume_shared`/
+  `assume_unique`), the unchecked slice ops, `call_externN_unchecked` for `unsafe fn`
+  targets, and the
+  `unsafe` traits a hand-written type takes on (`StagedType`, `CopyType`,
+  `ZeroValid`). Use the derive and `#[extern_fn]` instead of writing those impls.
+- **Every `unsafe` says why.** The workspace denies `unsafe_op_in_unsafe_fn` and
+  clippy's `undocumented_unsafe_blocks` (CI makes it an error): each block and impl
+  has a `// SAFETY:` comment. Test and bench files with no `unsafe` of their own
+  carry `#![deny(unsafe_code)]`, and `tools/unsafe-budget` holds each crate's count
+  of `unsafe` to its ceiling (docs/ref_unsafe.md §6).
 - **`Compiled` owns the executable memory.** Safe `as_fn` wrappers borrow it;
   raw pointers from `as_fn_unchecked` must not outlive it.
 - **Debug with `RUST_LMS_DEBUG_IR=1`.**
@@ -589,7 +631,9 @@ accumulates; `compile` JIT'd it; `as_fn` returned an owner-borrowing
 | `src/iter/` | push-based staged iterators: sources, combinators, terminals (`traits.rs`) |
 | `src/staged_opt.rs` | `StagedOpt`, `When`/`then_some`, `s_some`/`s_none` |
 | `src/option.rs` | `COption<T>`, `OptRefType`/`OptMutRefType`, match/unwrap ops |
-| `src/ffi.rs` | `FatSlice`/`FatSliceMut`, `ExternFn`/`SafeExternFn`, `ExternRef`, `call_externN`(`_unchecked`), `stack_array` |
+| `src/ffi.rs` | `ExternFn`/`SafeExternFn`/`LendingExternFn`, `ExternRef`, `call_externN`(`_unchecked`), `FfiSlice`, `RawSlice`, `stack_array` |
+| `src/lend.rs` | `lend1`/`lend2` and the lent handles (`Lent`, `LentMut`, `LentSlice`, `LentOpt`, `LentOptMut`), `lent_slice_iter1/2` |
+| `src/index.rs` | branded indices: `with_indices`, `Branded`, `Idx` |
 | `src/pool.rs` | `BytesPool` + the `pool_append` extern (host-owned append-only arena) |
 | `rust-lms-derive/` | `#[derive(StagedType)]`, `#[extern_fn]` proc macros |
 | `rust-lms-std/` | typed staged data structures — growable `SVec` (handle indirection) and packed query records (`RecordLayout`/`DynamicRecord`/`FieldId`) |
@@ -648,8 +692,9 @@ gone after staging — only the emitted instructions remain.
 | | `load`/`load_ref` · `store`/`store_ref` | `T` · `()` | `load` · `store` |
 | | `ptr_offset(p,i)` · `array_index(p,i)` | ptr · `T` | scaled `iadd` · `iadd`+`load` |
 | | `ptr_is_null(p)` | `bool` | `icmp eq 0` |
-| **Slices** | `SRef<Slice<T>>` / `SRefMut<Slice<T>>` | `&[T]` / `&mut [T]` | descriptor storage; `(ptr,len)` cached in vars on function entry |
+| **Slices** | `SRef<Slice<T>>` / `SRefMut<Slice<T>>` | `&[T]` / `&mut [T]` | two registers `(ptr, len)`; a descriptor only at a call boundary |
 | | `.len()` · `.get_or(i,d)` · `.set(i,v)` | `u64` · `T` · `bool` | reg/`load @+8` · `icmp`+`load` · `icmp`+`store` |
+| | `.at(i)` · `.range(a,b)` | `T` · the same slice type | `icmp`+trap+`load` · two traps, then `(ptr+a, b−a)` |
 | | `.with_indices(ctx, \|ctx, s\| ..)`: `s.for_each_index` / `s.check(i)` → `Idx`; `s.get(i)` · `s.set(i,v)` | `T` · `()` | the loop test or one `icmp`, then `load` · `store` with no check (`src/index.rs`) |
 | | `.get_range(a,b)` | `StagedOpt` of the same slice type | one branchless range test, then `(ptr+a, b−a)` |
 | **Structs** | `#[derive(StagedType)]` struct | the struct | `I64` pointer to exact aggregate storage (§10) |
@@ -667,5 +712,6 @@ gone after staging — only the emitted instructions remain.
 | | `call0..N(f, args…)` | fn's `OUT` | `call` |
 | | `Compiled::as_fn()` | — | a `CompiledFn` (`.call(args)`); `as_fn_unchecked` → raw by-ptr entry |
 | **FFI / host** | `#[extern_fn]` + `call_externN` | fn's `Ret` | imported symbol + `call` (safe iff `SafeExternFn`) |
-| | `FatSlice<T>` | `&[T]` by value | `(ptr,len)` two `I64` by value |
+| | an extern's `&[T]` / `&mut [T]` parameter | a real slice in the target | the thunk rebuilds it from the kernel's `(ptr, len)` |
+| | `ctx.lend1`/`lend2` of a borrowing extern | `Lent`/`LentSlice`/`LentOpt`/… | a call; the handle's lifetime ends at the owner's next use |
 | | `stack_array::<T>(n)` · `BytesPool`/`pool_append` | `SMutPtr<T>` · — | a `stack_slot` addr · host arena grown via an extern |

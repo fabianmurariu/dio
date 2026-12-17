@@ -20,12 +20,15 @@ thread_local! {
     static ALLOCS: Cell<usize> = const { Cell::new(0) };
 }
 struct Counting;
+// SAFETY: forwards to `System`, adding only a count.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
         ALLOCS.with(|a| a.set(a.get() + 1));
+        // SAFETY: the caller's contract is `System`'s.
         unsafe { System.alloc(l) }
     }
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        // SAFETY: `p` came from `alloc`, that is from `System`.
         unsafe { System.dealloc(p, l) }
     }
 }

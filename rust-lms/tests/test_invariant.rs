@@ -72,8 +72,8 @@ fn hoisted(invariant: bool) -> i64 {
                 arr.check(ctx, 0u64, |ctx, first| {
                     let sum = range(0u64, n).fold(ctx, 0i64, move |ctx, acc, _| {
                         let read = |ctx: &Ctx| ctx.bind(arr.get(first));
-                        // SAFETY: `arr` is never written and has an element 0.
                         let x = if invariant {
+                            // SAFETY: `arr` is never written and has an element 0.
                             unsafe { ctx.invariant(read) }
                         } else {
                             read(ctx)

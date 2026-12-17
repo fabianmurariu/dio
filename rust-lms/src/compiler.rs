@@ -606,6 +606,13 @@ impl Compiler {
     /// of the private JIT ABI.
     /// Compile the top-level expression to native code via the selected [`JitBackend`].
     pub fn compile<S: Staged>(self, expr: S) -> Result<Compiled<S::Out>, CompileError> {
+        // A safe call passes a `&[T]` argument as Rust lays it out; Rust does not promise
+        // the (pointer, length) order kernels read, so refuse to run on a compiler that
+        // differs.
+        assert!(
+            crate::slice::slice_layout_is_ptr_len(),
+            "this Rust compiler does not lay out `&[T]` as (pointer, length)"
+        );
         match self.backend {
             JitBackend::Cranelift => self.compile_cranelift(expr),
             #[cfg(feature = "llvm")]

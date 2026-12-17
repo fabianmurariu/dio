@@ -15,6 +15,7 @@
 //! doctests on the traits themselves in `slice.rs`, since a negative trait bound
 //! cannot be asserted positively here.
 
+#![deny(unsafe_code)]
 // Every item here is a *compile-time* assertion: rustc checking the bound is
 // the whole test, so nothing is ever called at runtime.
 #![allow(dead_code)]

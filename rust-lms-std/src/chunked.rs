@@ -280,8 +280,8 @@ where
         let init = self.init;
         ChunkedIter {
             fns: self,
-            // SAFETY: as in `iter1`.
             init: Box::new(move |slot| {
+                // SAFETY: as in `iter1`.
                 Box::new(unsafe { call_extern3_unchecked(init, a, b, slot) })
             }),
         }

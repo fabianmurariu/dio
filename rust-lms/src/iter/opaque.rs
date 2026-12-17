@@ -805,19 +805,22 @@ where
 {
 }
 
-// SAFETY for all of the below: `it` is the pointer of a live `OwnedIter<T>` /
+// For all of the below: `it` is the pointer of a live `OwnedIter<T>` /
 // `OwnedExactIter<T>` (a `Box<dyn ..>` behind a box), as the kind that names these fns
 // requires, and each `*_drop` is called once, after which nothing uses it.
 
 unsafe extern "C" fn dyn_next<T: Copy>(it: *mut ()) -> COption<T> {
+    // SAFETY: `it` is a live iterator of this kind; a drop is its last use (above).
     unsafe { (*(it as *mut Box<dyn Iterator<Item = T>>)).next().into() }
 }
 unsafe extern "C" fn dyn_drop<T>(it: *mut ()) {
+    // SAFETY: `it` is a live iterator of this kind; a drop is its last use (above).
     unsafe {
         drop(Box::from_raw(it as *mut Box<dyn Iterator<Item = T>>));
     }
 }
 unsafe extern "C" fn dyn_exact_next<T: Copy>(it: *mut ()) -> COption<T> {
+    // SAFETY: `it` is a live iterator of this kind; a drop is its last use (above).
     unsafe {
         (*(it as *mut Box<dyn ExactSizeIterator<Item = T>>))
             .next()
@@ -825,9 +828,11 @@ unsafe extern "C" fn dyn_exact_next<T: Copy>(it: *mut ()) -> COption<T> {
     }
 }
 unsafe extern "C" fn dyn_len<T>(it: *mut ()) -> u64 {
+    // SAFETY: `it` is a live iterator of this kind; a drop is its last use (above).
     unsafe { (*(it as *mut Box<dyn ExactSizeIterator<Item = T>>)).len() as u64 }
 }
 unsafe extern "C" fn dyn_next_value<T>(it: *mut ()) -> T {
+    // SAFETY: `it` is a live iterator of this kind; a drop is its last use (above).
     unsafe {
         (*(it as *mut Box<dyn ExactSizeIterator<Item = T>>))
             .next()
@@ -835,6 +840,7 @@ unsafe extern "C" fn dyn_next_value<T>(it: *mut ()) -> T {
     }
 }
 unsafe extern "C" fn dyn_exact_drop<T>(it: *mut ()) {
+    // SAFETY: `it` is a live iterator of this kind; a drop is its last use (above).
     unsafe {
         drop(Box::from_raw(
             it as *mut Box<dyn ExactSizeIterator<Item = T>>,
@@ -845,9 +851,13 @@ unsafe extern "C" fn dyn_exact_drop<T>(it: *mut ()) {
 macro_rules! dyn_thunk {
     ($thunk:ident, $function:ident, $ret:ty) => {
         unsafe extern "C" fn $thunk<T: Copy>(input: *const u8, output: *mut u8) {
+            // SAFETY: the kernel passes the address of its one argument, an `OpaqueHandle`
+            // (`Args`), whose runtime value is a `*mut ()`.
             let input = unsafe { input.cast::<*mut ()>().read() };
+            // SAFETY: the handle names an iterator of the kind `$function` expects (above).
             let result: $ret = unsafe { $function::<T>(input) };
             if std::mem::size_of::<$ret>() != 0 {
+                // SAFETY: the kernel passes a slot sized and aligned for `Ret`.
                 unsafe { output.cast::<$ret>().write(result) };
             }
         }
@@ -868,6 +878,8 @@ macro_rules! dyn_extern {
     ($Marker:ident, $name:ident, $thunk:ident, $ret_ty:ty) => {
         #[doc(hidden)]
         pub struct $Marker<T>(PhantomData<T>);
+        // SAFETY: the thunk takes one `*mut ()` (`OpaqueHandle`) and writes a `$ret_ty`,
+        // through the thunk ABI that `FN_PTR` is called with.
         unsafe impl<T> ExternFn for $Marker<T>
         where
             T: StagedType + Copy + 'static,

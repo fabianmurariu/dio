@@ -26,3 +26,6 @@ harness = false
 [[bench]]
 name = "group_count"
 harness = false
+
+[lints]
+workspace = true

@@ -7,6 +7,14 @@ members = [
 ]
 resolver = "3"
 
+# The unsafe rules of docs/ref_unsafe.md (M6): every unsafe operation sits in an
+# explicit `unsafe {}` block, and every such block says why it is sound.
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "warn"
+
 [workspace.package]
 version = "0.1.0"
 edition = "2024"

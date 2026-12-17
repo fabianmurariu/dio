@@ -2,6 +2,8 @@
 //!
 //! Run with: RUST_LMS_DEBUG_IR=1 cargo test --test programs -- --nocapture
 
+#![deny(unsafe_code)]
+
 use rust_lms::prelude::*;
 
 mod common;

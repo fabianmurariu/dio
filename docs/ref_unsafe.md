@@ -200,6 +200,14 @@ pub trait Staged {                       // no longer `unsafe`
   `get_ref_unchecked`, `get_ptr_unchecked`, `Cursor::next_at` and
   `IndexedSource::get_at` become `pub(crate)`. The iterator combinators that use them
   live in the crate.
+- **Amended in M6.** The unchecked ops are public again, as `unsafe` methods of
+  `UncheckedSliceOps`, beside two trapping accessors, `at(i)` and `range(start, end)`
+  (Rust's `xs[i]` and `&xs[start..end]`). Some bounds hold by construction and no
+  iterator or brand can express them: a CSR offset array, validated when it was built,
+  bounds `offsets[n]` and `targets[start..end]` for every node. Without the unchecked
+  ops, code had to fake a sub-slice with `range(start, end).zip(targets.skip(start))`
+  and pay for it (see M6, benchmarks). The rule stays: no loop of unchecked reads where
+  an iterator, `range` or a brand does; each unchecked call names its invariant.
 - Arrow arrays expose `rows()`, `valid_rows()` (built on `Bitmap::set_in`) and
   `get(i) -> StagedOpt`. `value_unchecked`/`is_valid`/`bit` become private.
 - Host-side Rust follows the same rule: no `get_unchecked` loops; use slice iterators.
@@ -412,7 +420,8 @@ from the plan:
 - **Unchecked slice access** is a crate-private trait, `UncheckedSliceOps`. Its users are
   branded indices, iterators and the checked accessors. `get_ptr_unchecked` had no user
   left and is gone. A `compile_fail` doctest on `SliceOps` pins that `get_unchecked` is
-  out of reach.
+  out of reach. (Reverted in M6: `UncheckedSliceOps` is public again, for bounds that
+  hold by construction, beside the trapping `at`/`range`; see M6.)
 - **Arrow (items 5 and 7).**
   - `Column<'s, A>` reads rows at an `Idx<'s>`: `is_valid`, `get` (a `StagedOpt` that
     reads the value only on a valid row) and `value` (primitive and Boolean arrays, via a
@@ -719,6 +728,71 @@ Exit: `call_externN_unchecked` is used only with `unsafe fn` targets.
 3. Update `rust-lms/docs/deep_dive.md` and CLAUDE.md: the safe `Staged`, the
    primitives list, and the iterator/brand rule.
 
+**Done.**
+
+- **Lints.** The workspace manifest sets `unsafe_op_in_unsafe_fn = "deny"` and
+  clippy's `undocumented_unsafe_blocks = "warn"`; each member takes
+  `[lints] workspace = true`. CI runs clippy on all targets with both as errors
+  (`both-backends`, Linux x86-64, LLVM). Every `unsafe` block and impl now has a
+  `// SAFETY:` comment directly above it, about 140 of them, including the ones in
+  `func.rs`'s per-arity macro that clippy sees only once it expands.
+- **`deny`, not `forbid`.** 31 test and bench files with no `unsafe` of their own carry
+  `#![deny(unsafe_code)]`. `forbid` cannot be used: the derive and `#[extern_fn]` emit
+  `unsafe impl`s and thunks, which carry `#[allow(unsafe_code)]` so that a file can deny
+  `unsafe` and still use them, and `forbid` rejects that `allow`.
+- **`tools/unsafe-budget`** counts `unsafe` tokens on non-comment lines per group with
+  `git grep` and fails over a ceiling (CI job `unsafe-budget`). Its counts differ from
+  §6's by method (it skips only whole comment lines): 351, 32, 57, 51, 75.
+- **A gap closed.** The safe `call` passes a `&[T]` argument as Rust's fat pointer and
+  the kernel reads it as `(ptr, len)`. Rust does not promise that layout, so
+  `Compiler::compile` now asserts it (`slice::slice_layout_is_ptr_len`) before compiling
+  anything.
+- **R4 amended:** `UncheckedSliceOps` is public again, with trapping `at`/`range` (see
+  R4 and the benchmarks below). `tests/test_slice_index.rs` covers `at`/`range`, the
+  trap included.
+- **Docs.** deep_dive.md §§2–4, 8, 9, 12, 14, the module map and cheat sheet, and
+  CLAUDE.md describe the safe `Staged`, the remaining `unsafe` primitives, the slice
+  access rule and the budget.
+
+**Benchmarks: base (7c05767, before M0) against M5 (11f3c1f).** Every suite on both
+backends, under `caffeinate`, Criterion medians; a change is real when the confidence
+intervals do not overlap and it is beyond the ±5% the host-only baselines move by.
+
+| suite | jit geomean | notes |
+|---|---:|---|
+| backends (sum, zip_dot, filtered_sum, …) | −1% to +1% | neutral |
+| kmerge_nodes / _wide | −0.2% / +0.1% | neutral overall; LLVM `chain/8` +17%, Cranelift `chain/8` −19% |
+| graph_kmerge | −2.0% | LLVM nested −5% to −22% |
+| graph_iter | +7.9% | Cranelift `csr` +15–31%, `slice_ffi` window +18–20% |
+| group_count | +4.1% | Cranelift `u64_str/chained` +9% (64K groups) to +41% (1M) |
+
+Diagnosed from the IR and by A/B rebuilds:
+
+- **graph_iter `csr`.** The bench's CSR loops had used `get_unchecked`; M3 rewrote them
+  as `get_or` on the offsets (a compare and branch each) and
+  `range(start, end).zip(targets.skip(start))`. Each node paid about 12 more
+  instructions (two branches and the zip's `min` of two lengths) and each edge an add;
+  the `any_mod16` kernels stop after a few edges, so the per-node cost dominated. In
+  the window kernels the `zip` loaded `targets[j]` for every edge before the filter, a
+  second array's load that the hand-written loop made only for edges that pass.
+  **Fixed** with R4's amendment: `offsets.get_unchecked(n)`,
+  `targets.subslice_unchecked(start, end)` iterated as a slice, and the window filter
+  on `ts[j]` before reading `targets[j]`, each argued from the CSR invariant. Re-run:
+  every `csr` case within −2% to +5% of base (window ±0.1%).
+- **graph_iter `slice_ffi` window** (+15–18%, open). The same eager `zip`, over two lent
+  slices. A lend hands out an iterator, not an indexable slice, so there is no way yet
+  to filter on one and read the other lazily.
+- **group_count `u64_str/chained`** (+41% at 1M groups, open). The kernel is otherwise
+  instruction for instruction the same; the cost is M4.3's two bounds traps in
+  `ByteView::long_data` (buffer index < count, `offset + len` ≤ buffer length), taken
+  on each long string compared. Rebuilt without both: 682 ms against base's 690 ms;
+  without either alone, 915 or 963 ms. At 1M groups each row waits on cache misses,
+  and a branch on data the row just loaded keeps the core from overlapping one row's
+  misses with the next. Not the zeroed pool blocks (981 ms with uninitialised ones),
+  nor the inline table head (979 ms boxed), nor the row loop (974 ms as a `zip`). The
+  options are to make an in-bounds view a type (checked once, where views are
+  created), to make the checks branchless, or to keep them.
+
 ## 6. Budget
 
 These are targets, recorded after each milestone. The library numbers count `unsafe`
@@ -730,14 +804,17 @@ written once: the library counts barely move, while the callers' count falls by 
 moved host state into typed parameters: the callers' count falls by another 45%, and
 what remains in rust-lms-std and arrow-lms is mostly its record and table internals.
 The M5 column adds the change from the M4 commit (8908d95): +9, +2, −1, 0, −52.
+The M6 column adds the change from the M5 commit (11f3c1f): +1, 0, 0, 0, +1. M6 adds
+no API of its own; the four `unsafe` in the graph_iter bench are R4's amendment, the
+CSR invariant, which put back what M3 had removed at a cost (§5, M6).
 
-| | today | after M0 | M1 | M2 | M3 | M4 | M5 | target |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| rust-lms src | 513 | 516 | 502 | 377 | 381 | 372 | 381 | ≤ 90 |
-| rust-lms-derive (templates) | 21 | 22 | 22 | 30 | 30 | 33 | 35 | ≤ 20 |
-| rust-lms-std src | 82 | 82 | 80 | 75 | 71 | 62 | 61 | ≤ 15 |
-| arrow-lms src | 61 | 61 | 62 | 56 | 58 | 55 | 55 | ≤ 10 |
-| all tests + benches | 360 | 370 | 370 | 362 | 221 | 122 | 70 | ≤ 20 |
+| | today | after M0 | M1 | M2 | M3 | M4 | M5 | M6 | target |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| rust-lms src | 513 | 516 | 502 | 377 | 381 | 372 | 381 | 382 | ≤ 90 |
+| rust-lms-derive (templates) | 21 | 22 | 22 | 30 | 30 | 33 | 35 | 35 | ≤ 20 |
+| rust-lms-std src | 82 | 82 | 80 | 75 | 71 | 62 | 61 | 61 | ≤ 15 |
+| arrow-lms src | 61 | 61 | 62 | 56 | 58 | 55 | 55 | 55 | ≤ 10 |
+| all tests + benches | 360 | 370 | 370 | 362 | 221 | 122 | 70 | 71 | ≤ 20 |
 
 What legitimately remains:
 
@@ -755,6 +832,7 @@ What legitimately remains:
 - **arrow-lms:** the `trusted` promotion; `Send`/`Sync`.
 - **Tests:** counting `GlobalAlloc`s, and the tests whose point is calling an `unsafe fn`
   extern.
+- **Benches:** reads in bounds by construction (the CSR offsets in graph_iter).
 
 ## 7. Order and dependencies
 

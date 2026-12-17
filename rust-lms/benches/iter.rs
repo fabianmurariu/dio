@@ -23,6 +23,8 @@
 //!     PATH="$MLIR_SYS_220_PREFIX/bin:$PATH" DYLD_LIBRARY_PATH="$MLIR_SYS_220_PREFIX/lib" \
 //!     cargo bench --bench iter --features llvm      # + LLVM/MLIR
 
+#![deny(unsafe_code)]
+
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 use std::{hint::black_box, time::Duration};

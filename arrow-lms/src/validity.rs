@@ -733,6 +733,7 @@ mod tests {
                 |_ctx, validity: Var<SRef<FfiValidity>>, row: Var<u64>| {
                     // SAFETY: the test's descriptor is alive; with no nulls any row reads.
                     let validity = unsafe { ValidityView::new(ref_as_ptr(validity)) };
+                    // SAFETY: as above.
                     unsafe { validity.is_valid(row) }
                 },
             );

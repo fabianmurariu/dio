@@ -16,6 +16,7 @@ fn test_c_option_layout() {
     let none_ptr = &none as *const COption<i64> as *const u64;
     let some_ptr = &some as *const COption<i64> as *const u64;
 
+    // SAFETY: each pointer reads the first word of a live `COption`, its discriminant.
     unsafe {
         assert_eq!(*none_ptr, 0); // None discriminant
         assert_eq!(*some_ptr, 1); // Some discriminant
@@ -204,6 +205,8 @@ fn test_c_option_f64_layout() {
 
     let some: COption<f64> = COption::Some(3.15);
     let ptr = &some as *const COption<f64> as *const u8;
+    // SAFETY: reads inside the live 16-byte `COption`, at offsets its layout puts a
+    // `u64` and an `f64`.
     unsafe {
         // Discriminant at offset 0
         let disc = *(ptr as *const u64);

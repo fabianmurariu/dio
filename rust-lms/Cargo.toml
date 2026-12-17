@@ -57,3 +57,6 @@ harness = false
 [[bench]]
 name = "graph_kmerge"
 harness = false
+
+[lints]
+workspace = true

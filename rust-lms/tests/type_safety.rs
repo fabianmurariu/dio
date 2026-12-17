@@ -1,5 +1,7 @@
 //! Tests to verify compile-time type safety guarantees
 
+#![deny(unsafe_code)]
+
 use rust_lms::prelude::*;
 
 mod common;

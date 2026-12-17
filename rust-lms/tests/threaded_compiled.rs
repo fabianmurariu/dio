@@ -1,4 +1,5 @@
 #![cfg(feature = "llvm")]
+#![deny(unsafe_code)]
 
 use std::{
     sync::{Arc, Barrier},

@@ -220,39 +220,44 @@ struct Csr {
 }
 
 impl Csr {
-    /// Node `n`'s edge range `start..end`, read with one bounds check each per node.
+    /// Node `n`'s edge range `start..end`, read without a check. `offsets` is a CSR offset
+    /// array as [`Graph::build`] makes it: `NODES + 1` entries, non-decreasing, the last
+    /// the number of edges, which is the length of `targets` and of `ts`.
     fn bounds(&self, ctx: &Ctx, n: Var<u64>) -> (Var<u64>, Var<u64>) {
-        let start = ctx.bind(self.offsets.get_or(n, 0u64));
-        let end = ctx.bind(self.offsets.get_or(add(n, 1u64), 0u64));
+        // SAFETY: `n < NODES` (a node of the outer loop, or a target, which `build` draws
+        // below `NODES`), and `offsets` has `NODES + 1` entries.
+        let (start, end) = unsafe {
+            (
+                ctx.bind(self.offsets.get_unchecked(n)),
+                ctx.bind(self.offsets.get_unchecked(add(n, 1u64))),
+            )
+        };
         (start, end)
     }
-}
-
-/// `column[start..end]`, as one indexed walk: the zip with `start..end` stops at the
-/// shorter side, so the bound `min(end - start, len - start)` is computed once per
-/// node and each edge pays only the loop's own compare.
-fn edge_range<I>(start: Var<u64>, end: Var<u64>, column: I) -> impl StagedIterator<Item = u64>
-where
-    I: StagedIterator<Item = u64>,
-{
-    range(start, end)
-        .zip(column.skip(start))
-        .map(|_, e| e.second())
 }
 
 impl Nbrs for Csr {
     fn nbrs(&self, ctx: &Ctx, n: Var<u64>) -> impl StagedIterator<Item = u64> + '_ {
         let (start, end) = self.bounds(ctx, n);
-        edge_range(start, end, self.targets.staged_iter())
+        // SAFETY: a CSR range: `start <= end <= targets.len()` (`bounds`).
+        let edges = ctx.bind(unsafe { self.targets.subslice_unchecked(start, end) });
+        edges.staged_iter()
     }
 
+    /// Filters on `ts` first and reads `targets` only for an edge that passes, as a
+    /// hand-written loop would: a `zip` of the two would load both for every edge.
     fn window_nbrs(&self, ctx: &Ctx, n: Var<u64>) -> impl StagedIterator<Item = u64> + '_ {
         let (start, end) = self.bounds(ctx, n);
-        let edges = self.targets.staged_iter().zip(self.ts);
+        let (targets, ts) = (self.targets, self.ts);
         range(start, end)
-            .zip(edges.skip(start))
-            .filter(|_, e| lt(e.second().second(), WINDOW))
-            .map(|_, e| e.second().first())
+            .filter(move |_, j| {
+                // SAFETY: `j` is in a CSR range, below `ts.len()` (`bounds`).
+                lt(unsafe { ts.get_unchecked(j) }, WINDOW)
+            })
+            .map(move |_, j| {
+                // SAFETY: as above, below `targets.len()`.
+                unsafe { targets.get_unchecked(j) }
+            })
     }
 }
 

@@ -39,6 +39,7 @@ pub fn ext_noop() {
 /// An unsafe callback must use `call_extern1_unchecked`.
 #[extern_fn]
 pub unsafe fn ext_read_i64(ptr: *const i64) -> i64 {
+    // SAFETY: the caller passes a readable `i64` (the fn contract).
     unsafe { *ptr }
 }
 

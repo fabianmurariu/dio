@@ -2,6 +2,8 @@
 //! doubles the directory, and the kernel reads every entry back in insertion order. Each
 //! test counts keys in a kernel and checks the counts against Rust's.
 
+#![deny(unsafe_code)]
+
 use std::collections::HashMap;
 
 use rust_lms::prelude::*;

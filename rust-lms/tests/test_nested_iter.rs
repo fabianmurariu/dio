@@ -21,14 +21,17 @@ use common::for_each_backend;
 // --- counting allocator (this is an integration test = its own binary) ---
 static ALLOCS: AtomicUsize = AtomicUsize::new(0);
 struct Counting;
+// SAFETY: forwards to `System`, adding only a count.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        // SAFETY: the caller's contract is `System`'s.
         unsafe {
             ALLOCS.fetch_add(1, Ordering::Relaxed);
             System.alloc(l)
         }
     }
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        // SAFETY: `p` came from `alloc`, that is from `System`.
         unsafe { System.dealloc(p, l) }
     }
 }

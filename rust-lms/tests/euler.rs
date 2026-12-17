@@ -21,6 +21,8 @@
 //!     staged `bool`.
 //!   * Boolean flags use `Var<bool>` directly — no more `Var<i64>` 0/1 stand-ins.
 
+#![deny(unsafe_code)]
+
 use rust_lms::prelude::*;
 
 mod common;

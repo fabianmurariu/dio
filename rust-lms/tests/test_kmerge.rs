@@ -1,6 +1,8 @@
 //! `kmerge_by`: k sorted parts merged into one stable sorted stream, checked against a
 //! host stable sort, by a chain of branches and by a linear pass.
 
+#![deny(unsafe_code)]
+
 use proptest::prelude::*;
 use rust_lms::prelude::*;
 

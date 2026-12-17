@@ -3,6 +3,8 @@
 //! divisor (or a signed `MIN / -1`) stops the process. The safe `Div`/`Rem`/`Shl`/`Shr`
 //! must never be undefined behaviour, whichever backend lowers them.
 
+#![deny(unsafe_code)]
+
 mod common;
 
 use common::for_each_backend;

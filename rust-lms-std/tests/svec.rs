@@ -3,6 +3,8 @@
 //! reloading the buffer pointer from the vector keeps it valid across growth. The vector
 //! is a parameter of every call (`&mut host`), so building its handle needs no `unsafe`.
 
+#![deny(unsafe_code)]
+
 use rust_lms::prelude::*;
 mod common;
 use common::for_each_backend;

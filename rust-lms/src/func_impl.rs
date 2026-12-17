@@ -142,6 +142,8 @@ macro_rules! impl_fun_n {
             _phantom: PhantomData<OUT>,
         }
 
+        // SAFETY: a function value is one code address, a `Ptr` scalar, like the runtime
+        // `extern "C" fn`.
         unsafe impl<OUT: StagedType> StagedType for $FunType<OUT> {
             type RuntimeValue = extern "C" fn() -> OUT::RuntimeValue;
 
@@ -215,6 +217,8 @@ macro_rules! impl_fun_n {
             _phantom: PhantomData<fn($($T,)+) -> OUT>,
         }
 
+        // SAFETY: a function value is one code address, a `Ptr` scalar, like the runtime
+        // `extern "C" fn`.
         unsafe impl<$($T: StagedType,)+ OUT: StagedType> StagedType for $FunType<$($T,)+ OUT> {
             type RuntimeValue = extern "C" fn($($T::RuntimeValue,)+) -> OUT::RuntimeValue;
 

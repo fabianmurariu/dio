@@ -382,6 +382,7 @@ pub struct SpilledRun {
 
 // SAFETY: `head.records` points into `words`, which the run owns.
 unsafe impl Send for SpilledRun {}
+// SAFETY: as above.
 unsafe impl Sync for SpilledRun {}
 
 impl SpilledRun {

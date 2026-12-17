@@ -1,5 +1,7 @@
 //! Branded indices: element access with no bounds check and no `unsafe`.
 
+#![deny(unsafe_code)]
+
 use rust_lms::prelude::*;
 
 mod common;

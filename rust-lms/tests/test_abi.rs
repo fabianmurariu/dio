@@ -1,5 +1,7 @@
 //! Regression coverage for the canonical storage-pointer ABI.
 
+#![deny(unsafe_code)]
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rust_lms::prelude::*;

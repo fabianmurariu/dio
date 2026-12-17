@@ -46,6 +46,8 @@ impl<T> Clone for SRef<T> {
 }
 impl<T> Copy for SRef<T> {}
 
+// SAFETY: one address: a `Ptr` scalar, whose default size and alignment are those of
+// a pointer, like the runtime `*const T`.
 unsafe impl<T: StagedType> StagedType for SRef<T> {
     /// A staged reference is an address at runtime. The safe, lifetime-bounded
     /// view is `RuntimeParam::Arg<'call>` / `RuntimeResult::Output<'call>`.
@@ -56,8 +58,11 @@ unsafe impl<T: StagedType> StagedType for SRef<T> {
     }
 }
 
+// SAFETY: a shared reference may be duplicated; its bytes are one address.
 unsafe impl<T: StagedType> CopyType for SRef<T> {}
 
+// SAFETY: `&T` is represented as `*const T`. A safe caller's `&'call T` is valid, and
+// not written through, for the whole call.
 unsafe impl<T> RuntimeParam for SRef<T>
 where
     T: StagedType,
@@ -66,6 +71,10 @@ where
     type Arg<'call> = &'call T::RuntimeValue;
 }
 
+// SAFETY: `&T` is represented as `*const T`. A kernel makes an `SRef` only from a
+// reference it was given (or a field or element of one), a host constant that outlives
+// the `Compiled`, or an `unsafe` promotion whose caller vouches for it; an extern's
+// borrowed result reaches staged code only through a lend (lend.rs).
 unsafe impl<T> RuntimeResult for SRef<T>
 where
     T: StagedType,
@@ -86,6 +95,8 @@ pub struct SRefMut<T> {
     _phantom: PhantomData<*mut T>,
 }
 
+// SAFETY: one address: a `Ptr` scalar, whose default size and alignment are those of
+// a pointer, like the runtime `*mut T`.
 unsafe impl<T: StagedType> StagedType for SRefMut<T> {
     type RuntimeValue = *mut T::RuntimeValue;
 
@@ -94,6 +105,9 @@ unsafe impl<T: StagedType> StagedType for SRefMut<T> {
     }
 }
 
+// SAFETY: `&mut T` is represented as `*mut T`. A safe caller's `&'call mut T` is valid
+// and unique for the whole call; `SRefMut` is not `CopyType`, so the kernel cannot
+// duplicate it.
 unsafe impl<T> RuntimeParam for SRefMut<T>
 where
     T: StagedType,
@@ -102,6 +116,8 @@ where
     type Arg<'call> = &'call mut T::RuntimeValue;
 }
 
+// SAFETY: as for `SRef`'s `RuntimeResult`, for a unique reference that the kernel
+// cannot duplicate.
 unsafe impl<T> RuntimeResult for SRefMut<T>
 where
     T: StagedType,
@@ -128,6 +144,8 @@ impl<T> Clone for SPtr<T> {
 
 impl<T> Copy for SPtr<T> {}
 
+// SAFETY: one address: a `Ptr` scalar, whose default size and alignment are those of
+// a pointer, like the runtime `*const T`.
 unsafe impl<T: StagedType> StagedType for SPtr<T> {
     type RuntimeValue = *const T::RuntimeValue;
 
@@ -150,6 +168,8 @@ impl<T> Clone for SMutPtr<T> {
 
 impl<T> Copy for SMutPtr<T> {}
 
+// SAFETY: one address: a `Ptr` scalar, whose default size and alignment are those of
+// a pointer, like the runtime `*mut T`.
 unsafe impl<T: StagedType> StagedType for SMutPtr<T> {
     type RuntimeValue = *mut T::RuntimeValue;
 
@@ -158,27 +178,34 @@ unsafe impl<T: StagedType> StagedType for SMutPtr<T> {
     }
 }
 
+// SAFETY: a raw pointer is passed as itself and promises nothing (so for the three below).
 unsafe impl<T: StagedType> RuntimeParam for SPtr<T> {
     type Arg<'call> = *const T::RuntimeValue;
 }
 
+// SAFETY: as above.
 unsafe impl<T: StagedType> RuntimeResult for SPtr<T> {
     type Output<'call> = *const T::RuntimeValue;
 }
 
+// SAFETY: as above.
 unsafe impl<T: StagedType> RuntimeParam for SMutPtr<T> {
     type Arg<'call> = *mut T::RuntimeValue;
 }
 
+// SAFETY: as above.
 unsafe impl<T: StagedType> RuntimeResult for SMutPtr<T> {
     type Output<'call> = *mut T::RuntimeValue;
 }
 
+// SAFETY: raw pointers are `Copy`; their bytes are one address.
 unsafe impl<T: StagedType> CopyType for SPtr<T> {}
+// SAFETY: as above.
 unsafe impl<T: StagedType> CopyType for SMutPtr<T> {}
 // SAFETY: a null raw pointer is a valid raw pointer; dereferencing one is already an
 // `unsafe` staging operation.
 unsafe impl<T: StagedType> crate::types::ZeroValid for SPtr<T> {}
+// SAFETY: as above.
 unsafe impl<T: StagedType> crate::types::ZeroValid for SMutPtr<T> {}
 
 // =============================================================================
@@ -378,12 +405,16 @@ pub unsafe fn copy_bytes(ctx: &Ctx, dst: Var<SMutPtr<u8>>, src: Var<SPtr<u8>>, l
     // the latest, inside both ranges (the caller).
     let word = |ctx: &Ctx, at: Var<u64>| {
         let at = ctx.bind(int_cast::<i64, u64, _>(at));
+        // SAFETY: a word ending at `len` at the latest (above).
         let w = ctx.bind(unsafe { read_unaligned::<u64, _>(ptr_offset(src, at)) });
+        // SAFETY: as above.
         ctx.emit(unsafe { write_unaligned::<u64, _, _>(ptr_offset_mut(dst, at), w) });
     };
     let byte = |ctx: &Ctx, at: Var<u64>| {
         let at = ctx.bind(int_cast::<i64, u64, _>(at));
+        // SAFETY: an offset below `len` (above).
         let b = ctx.bind(unsafe { read_unaligned::<u8, _>(ptr_offset(src, at)) });
+        // SAFETY: as above.
         ctx.emit(unsafe { write_unaligned::<u8, _, _>(ptr_offset_mut(dst, at), b) });
     };
     ctx.if_then_else(

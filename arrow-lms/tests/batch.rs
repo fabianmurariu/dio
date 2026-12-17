@@ -2,6 +2,8 @@
 //! each read as its schema type; a read of the wrong type is a staging panic, and a batch
 //! of other columns stops the kernel. Every kernel on each backend.
 
+#![deny(unsafe_code)]
+
 use std::sync::Arc;
 
 use arrow::{

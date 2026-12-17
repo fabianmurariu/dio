@@ -118,6 +118,7 @@ fn test_unchecked_function_pointer_while_owner_is_live() {
         let a = 20i64;
         let b = 22i64;
         let mut output = std::mem::MaybeUninit::<i64>::uninit();
+        // SAFETY: as above; the call writes an `i64` to `output`.
         unsafe {
             add_fn(
                 std::ptr::from_ref(&a).cast(),
