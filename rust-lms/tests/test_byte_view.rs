@@ -269,7 +269,7 @@ fn a_view_is_read_from_a_column() {
 /// A row's `view` against `table` (a missing row's 0 is the empty inline view).
 fn row_at(ctx: &Ctx, view: Var<u128>, table: Var<SRef<Slice<ByteBuffer>>>) -> Var<Str> {
     // SAFETY: the rows are `STRINGS`, UTF-8.
-    ctx.bind(unsafe { ByteView::<Utf8>::from_parts(view, table) })
+    unsafe { ByteView::<Utf8>::from_parts(ctx, view, table) }
 }
 
 /// A string is an item like any `Copy` value: the greatest of a column, by byte order.
@@ -342,22 +342,20 @@ fn words_yields_every_word_in_order() {
     }
 }
 
-/// A kernel that reads `view`'s bytes against `table`, and returns its length.
-fn read_long(
+/// A kernel that makes a value of `view` against `table`, and returns its length.
+fn make_value(
     mut compiler: Compiler,
 ) -> Compiled<rust_lms::func::FunType2<u128, SRef<Slice<ByteBuffer>>, u64>> {
     let f = compiler.fun2(
-        "read_long",
+        "make_value",
         |ctx, view: Var<u128>, table: Var<SRef<Slice<ByteBuffer>>>| {
-            let s = ctx.bind(ByteView::<Binary>::from_parts(view, table));
-            let _ = s.long_data(ctx);
-            s.byte_len()
+            ByteView::<Binary>::from_parts(ctx, view, table).byte_len()
         },
     );
     compiler.compile(f).expect("compile")
 }
 
-/// The views of `read_long`'s cases against a one-block pool: one inside, one naming a
+/// The views of `make_value`'s cases against a one-block pool: one inside, one naming a
 /// block past the table, one running past the end of its block.
 fn long_views(pool: &mut BytesPool) -> [u128; 3] {
     let inside = pool.append(b"a value longer than a view");
@@ -376,8 +374,9 @@ fn trap_backends() -> Vec<(&'static str, rust_lms::compiler::JitBackend)> {
     ]
 }
 
-/// A view a kernel did not get from its table's owner is checked before its bytes are
-/// read: inside the table it reads, outside it the kernel stops.
+/// A view a kernel did not get from its table's owner is checked where it becomes a value
+/// (`from_parts`), so its bytes are read with no check: inside the table it is a value,
+/// outside it the kernel stops.
 #[test]
 fn a_view_outside_its_table_stops_the_kernel() {
     let mut pool = BytesPool::with_block_size(64);
@@ -389,14 +388,14 @@ fn a_view_outside_its_table_stops_the_kernel() {
             .find(|(n, _)| *n == name)
             .unwrap()
             .1;
-        let k = read_long(Compiler::new().with_backend(backend));
+        let k = make_value(Compiler::new().with_backend(backend));
         let _ = k
             .as_fn()
             .call(views[case.parse::<usize>().unwrap()], pool.buffers());
         std::process::exit(0); // reached only if the check did not stop the kernel
     }
     for_each_backend(|compiler| {
-        let k = read_long(compiler);
+        let k = make_value(compiler);
         assert_eq!(k.as_fn().call(views[0], pool.buffers()), 26);
     });
     for (name, _) in trap_backends() {

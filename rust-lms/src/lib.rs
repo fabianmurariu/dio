@@ -144,7 +144,7 @@ pub mod prelude {
             is_ref_none, is_ref_some, is_some, match_opt, match_opt_mut_ref, match_opt_ref,
             opt_mut_ref_none, opt_mut_ref_some, opt_ref_none, opt_ref_some, unwrap_or,
         },
-        pool::{BytesPool, BytesPoolNewBlockExtern, StagedPool, bytes_pool_new_block},
+        pool::{BytesPool, BytesPoolNewBlockExtern, PoolOwner, StagedPool, bytes_pool_new_block},
         refer::{
             ArrayIndex, ConstPtr, IntoMutRef, LoadMutPtr, LoadMutRef, LoadPtr, LoadRef, PtrCast,
             PtrEq, PtrIsNull, PtrOffset, PtrOffsetMut, ReadUnaligned, SMutPtr, SPtr, SRef, SRefMut,

@@ -9,8 +9,9 @@
 //!
 //! - `u64`: one random `u64` per group;
 //! - `u64_str`: a `u64` and a string per group, half of them inline (≤ 12 bytes) and half
-//!   long. Each row's string is its own copy in the input's pool, as in a real block, so
-//!   a long string's view differs from row to row and equality reads bytes.
+//!   long. The strings are an Arrow `StringViewArray`, each row's its own copy (as in a
+//!   real batch), so a long string's view differs from row to row and equality reads
+//!   bytes.
 //!
 //! | variant     | what runs                                                                 |
 //! |-------------|---------------------------------------------------------------------------|
@@ -23,7 +24,8 @@
 //! Keys are fixed size: a string key is its `u128` view, and only a new group copies a
 //! long string's bytes into the table's pool, so no row allocates. Both tables hash the
 //! same words (the `u64` and the view's length and prefix) and compare long strings by
-//! content.
+//! content. The kernel reads both strings with no bounds check: a row's view was checked
+//! by Arrow when the array was built, a group's is one its table's pool made.
 //!
 //! Run:
 //!   cargo bench -p rust-lms-std --bench group_count                  # Cranelift
@@ -31,6 +33,8 @@
 
 use std::{hash::BuildHasher, hint::black_box, time::Duration};
 
+use arrow::array::{StringViewArray, StringViewBuilder};
+use arrow_lms::{ColumnOps, FfiByteViewArray};
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use hashbrown::{DefaultHashBuilder, HashTable};
 use rand::{RngExt, SeedableRng, rngs::StdRng};
@@ -47,41 +51,48 @@ const ROWS: usize = 16 << 20;
 // =============================================================================
 
 /// `ROWS` rows over `distinct` groups: each row's group key (a random `u64`), its
-/// group's string copied into `pool`, and a random value.
+/// group's string (a row of `strs`), and a random value.
 struct Rows {
     keys: Vec<u64>,
-    views: Vec<u128>,
+    strs: StringViewArray,
+    /// `strs`, as kernels read it.
+    ffi: FfiByteViewArray<Utf8>,
     values: Vec<u64>,
-    pool: BytesPool,
 }
 
 impl Rows {
     fn new(distinct: usize, with_strings: bool, seed: u64) -> Self {
         let mut rng = StdRng::seed_from_u64(seed);
         let domain: Vec<u64> = (0..distinct).map(|_| rng.random()).collect();
-        let mut pool = BytesPool::new();
-        let (mut keys, mut views, mut values) = (vec![], vec![], vec![]);
+        let mut strs = StringViewBuilder::new();
+        let (mut keys, mut values) = (vec![], vec![]);
         for _ in 0..ROWS {
             let g = rng.random_range(0..distinct);
             keys.push(domain[g]);
             if with_strings {
-                views.push(pool.append(group_string(g, domain[g]).as_bytes()));
+                strs.append_value(group_string(g, domain[g]));
             }
             values.push(rng.random_range(0..1000));
         }
+        let strs = strs.finish();
         Rows {
             keys,
-            views,
+            ffi: FfiByteViewArray::new(&strs),
+            strs,
             values,
-            pool,
         }
+    }
+
+    /// Row `i`'s view.
+    fn view(&self, i: usize) -> u128 {
+        self.strs.views()[i]
     }
 
     /// Row `i`'s string, as a hashable key: an inline view stands for its bytes.
     fn str(&self, i: usize) -> Str<'_> {
-        let view = self.views[i];
+        let view = self.view(i);
         match view as u32 as usize > MAX_INLINE_LEN {
-            true => Str::Long(long_bytes(&self.pool, view)),
+            true => Str::Long(self.strs.value(i).as_bytes()),
             false => Str::Inline(view),
         }
     }
@@ -93,14 +104,24 @@ enum Str<'a> {
     Long(&'a [u8]),
 }
 
-/// The bytes of a long `view` of `pool`.
-fn long_bytes(pool: &BytesPool, view: u128) -> &[u8] {
+/// The bytes of a long `view` into `buffers`.
+fn long_bytes(buffers: &[ByteBuffer], view: u128) -> &[u8] {
     let (len, buf, offset) = (
         view as u32 as usize,
         (view >> 64) as u32 as usize,
         (view >> 96) as u32 as usize,
     );
-    &pool.buffers()[buf].as_slice()[offset..offset + len]
+    &buffers[buf].as_slice()[offset..offset + len]
+}
+
+/// The bytes of a long `view` of `array`.
+fn array_bytes(array: &StringViewArray, view: u128) -> &[u8] {
+    let (len, buf, offset) = (
+        view as u32 as usize,
+        (view >> 64) as u32 as usize,
+        (view >> 96) as u32 as usize,
+    );
+    &array.data_buffers()[buf][offset..offset + len]
 }
 
 /// Group `g`'s string: inline for even groups, long (28 bytes) for odd ones.
@@ -181,8 +202,8 @@ pub struct StrIndex {
     records: Vec<[u64; 5]>,
     hashes: Vec<u64>,
     pool: BytesPool,
-    /// The input's pool, which probe keys' long views index.
-    input: *const BytesPool,
+    /// The input array, which probe keys' long views index.
+    input: *const StringViewArray,
 }
 
 /// The words a `(key, string)` is hashed by: the key, the view's length and prefix.
@@ -194,7 +215,7 @@ fn str_key_hash(hasher: &DefaultHashBuilder, key: u64, view: u128) -> u64 {
 ///
 /// # Safety
 ///
-/// A long `view` is one of the input pool's, which is alive and no longer appended to.
+/// A long `view` is one of the input array's, which is alive.
 #[extern_fn]
 pub unsafe fn str_index_find(index: &mut StrIndex, key: u64, lo: u64, hi: u64) -> *mut u64 {
     let view = (u128::from(hi) << 64) | u128::from(lo);
@@ -208,9 +229,8 @@ pub unsafe fn str_index_find(index: &mut StrIndex, key: u64, lo: u64, hi: u64) -
     } = index;
     let hash = str_key_hash(hasher, key, view);
     let long = view as u32 as usize > MAX_INLINE_LEN;
-    // SAFETY: the run's input pool, alive and no longer appended to; the view is one of
-    // its own.
-    let probe = || long_bytes(unsafe { &**input }, view);
+    // SAFETY: the run's input array, alive for the run; the view is one of its own.
+    let probe = || array_bytes(unsafe { &**input }, view);
     let found = table.find(hash, |&i| {
         let r = &records[i as usize];
         if r[0] != key || r[1] != lo {
@@ -220,7 +240,7 @@ pub unsafe fn str_index_find(index: &mut StrIndex, key: u64, lo: u64, hi: u64) -
             return r[2] == hi;
         }
         let stored = (u128::from(r[2]) << 64) | u128::from(r[1]);
-        long_bytes(pool, stored) == probe()
+        long_bytes(pool.buffers(), stored) == probe()
     });
     let at = match found {
         Some(&i) => i as usize,
@@ -242,6 +262,7 @@ pub unsafe fn str_index_find(index: &mut StrIndex, key: u64, lo: u64, hi: u64) -
 
 type U64s = Var<SRef<Slice<u64>>>;
 type Views = Var<SRef<Slice<u128>>>;
+type Strs = Var<SRef<FfiByteViewArray<Utf8>>>;
 type Kernel = Box<dyn Fn(&Rows) -> u64>;
 
 /// Folds a row's value into the `[count, sum]` at `p`.
@@ -261,10 +282,11 @@ fn chained_u64(backend: JitBackend) -> Kernel {
     let sum = layout.field::<u64>();
     let mut compiler = Compiler::new().with_backend(backend);
     let insert = compiler.extern_fn::<ChainedTableInsertExtern>();
+    let entry = &layout;
     let f = compiler.fun3(
         "chained_u64",
         move |ctx, keys: U64s, values: U64s, table: Var<SRefMut<Opaque<ChainedTable>>>| {
-            let table = StagedTable::new(ctx, &layout, table, insert);
+            let table = StagedTable::new(ctx, entry, table, insert);
             keys.staged_iter().zip(values).for_each(ctx, |ctx, row| {
                 let (k, v) = (ctx.bind(row.first()), ctx.bind(row.second()));
                 let e = table.find_or_insert(
@@ -294,54 +316,54 @@ fn chained_u64(backend: JitBackend) -> Kernel {
 fn chained_u64_str(backend: JitBackend) -> Kernel {
     let mut layout = EntryLayout::new();
     let key = layout.field::<u64>();
-    let text = layout.field::<u128>();
+    let text = layout.pool_view::<Utf8>();
     let count = layout.field::<u64>();
     let sum = layout.field::<u64>();
     let mut compiler = Compiler::new().with_backend(backend);
     let insert = compiler.extern_fn::<ChainedTableInsertExtern>();
-    let new_block = compiler.extern_fn::<BytesPoolNewBlockExtern>();
-    let f = compiler.fun6(
+    let new_block = compiler.extern_fn::<BytesPoolNewBlockExtern<ChainedTable>>();
+    let entry = &layout;
+    let f = compiler.fun4(
         "chained_u64_str",
         move |ctx,
               keys: U64s,
-              views: Views,
+              strs: Strs,
               values: U64s,
-              input: Var<SRef<Slice<ByteBuffer>>>,
-              table: Var<SRefMut<Opaque<ChainedTable>>>,
-              pool: Var<SRefMut<Opaque<BytesPool>>>| {
-            let table = StagedTable::new(ctx, &layout, table, insert);
-            let pool = StagedPool::new(ctx, pool, new_block);
+              table: Var<SRefMut<Opaque<ChainedTable>>>| {
+            let table = StagedTable::new(ctx, entry, table, insert).with_pool(ctx, new_block);
             // One length check per column, none per row.
             keys.with_indices(ctx, |ctx, keys| {
-                keys.adopt(ctx, views, |ctx, views| {
+                keys.column(ctx, strs, |ctx, strs| {
                     keys.adopt(ctx, values, |ctx, values| {
                         keys.for_each_index(ctx, |ctx, i| {
-                            let view = ctx.bind(views.get(i));
                             let (k, v) = (ctx.bind(keys.get(i)), ctx.bind(values.get(i)));
-                            // SAFETY: the rows are strings (`group_string`).
-                            let s = ctx.bind(unsafe { ByteView::<Utf8>::from_parts(view, input) });
-                            let low = ctx.bind(int_cast::<u64, u128, _>(view));
-                            let hash = hash_word(ctx, hash_word(ctx, SEED, k), low);
-                            let e = table.find_or_insert(
+                            // The rows have no nulls.
+                            strs.get(i).eliminate(
                                 ctx,
-                                hash,
-                                |ctx, e| {
-                                    let same = ctx.var(false);
-                                    ctx.if_then(eq(e.get(ctx, key), k), |ctx| {
-                                        let stored = pool.value(ctx, e.get(ctx, text));
-                                        // SAFETY: an entry's view was copied in from a `Str`.
-                                        let stored = ctx.bind(unsafe { stored.assume_utf8() });
-                                        ctx.store(same, stored.bytes_eq(ctx, s));
-                                    });
-                                    same
+                                |ctx, s| {
+                                    let low = ctx.bind(int_cast::<u64, u128, _>(s.view()));
+                                    let hash = hash_word(ctx, hash_word(ctx, SEED, k), low);
+                                    let e = table.find_or_insert(
+                                        ctx,
+                                        hash,
+                                        |ctx, e| {
+                                            let same = ctx.var(false);
+                                            ctx.if_then(eq(e.get(ctx, key), k), |ctx| {
+                                                let stored = e.view(ctx, text);
+                                                ctx.store(same, stored.bytes_eq(ctx, s));
+                                            });
+                                            same
+                                        },
+                                        |ctx, e| {
+                                            e.set(ctx, key, k);
+                                            e.set_view(ctx, text, s);
+                                        },
+                                    );
+                                    e.set(ctx, count, ctx.bind(add(e.get(ctx, count), 1u64)));
+                                    e.set(ctx, sum, ctx.bind(add(e.get(ctx, sum), v)));
                                 },
-                                |ctx, e| {
-                                    e.set(ctx, key, k);
-                                    e.set(ctx, text, pool.copy_in(ctx, s));
-                                },
+                                |_| {},
                             );
-                            e.set(ctx, count, ctx.bind(add(e.get(ctx, count), 1u64)));
-                            e.set(ctx, sum, ctx.bind(add(e.get(ctx, sum), v)));
                         });
                     });
                 });
@@ -357,15 +379,8 @@ fn chained_u64_str(backend: JitBackend) -> Kernel {
     let k = compiler.compile(f).expect("compile");
     Box::new(move |rows| {
         let mut table = ChainedTable::new(&layout);
-        let mut pool = BytesPool::new();
-        k.as_fn().call(
-            &rows.keys,
-            &rows.views,
-            &rows.values,
-            rows.pool.buffers(),
-            &mut table,
-            &mut pool,
-        )
+        k.as_fn()
+            .call(&rows.keys, &rows.ffi, &rows.values, &mut table)
     })
 }
 
@@ -440,10 +455,10 @@ fn ffi_index_u64_str(backend: JitBackend) -> Kernel {
             records: Vec::new(),
             hashes: Vec::new(),
             pool: BytesPool::new(),
-            input: &rows.pool,
+            input: &rows.strs,
         };
         k.as_fn()
-            .call(&rows.keys, &rows.views, &rows.values, &mut index);
+            .call(&rows.keys, rows.strs.views(), &rows.values, &mut index);
         index
             .records
             .iter()

@@ -27,6 +27,6 @@ pub use chunked::{CHUNK, ChunkStart, ChunkStartRef, ChunkedIter, ChunkedIterFns,
 pub use record::{DynamicRecord, FieldId, Record, RecordLayout, RecordRef};
 pub use svec::{HostVec, HostVecType, SVec, SvecGrowExtern};
 pub use table::{
-    CHUNK_ENTRIES, ChainedTable, ChainedTableInsertExtern, EntryLayout, PARTITIONS, Spilled,
-    SpilledRun, StagedRun, StagedTable, TableHead, chained_table_insert,
+    CHUNK_ENTRIES, ChainedTable, ChainedTableInsertExtern, Entry, EntryLayout, PARTITIONS,
+    PoolView, Spilled, SpilledRun, StagedRun, StagedTable, TableHead, chained_table_insert,
 };

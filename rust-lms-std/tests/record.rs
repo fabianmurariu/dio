@@ -23,6 +23,21 @@ fn layout_offsets_and_stride() {
     assert_eq!(l.num_fields(), 3);
 }
 
+/// A snapshot keeps the fields reserved so far, and reserves none of its own: only the
+/// layout it was taken from grows, past the snapshot's end.
+#[test]
+fn a_snapshot_reads_and_the_layout_grows_past_it() {
+    let mut l = RecordLayout::new();
+    let key = l.field::<i64>();
+    let snapshot = l.snapshot();
+    let value = l.field::<i64>();
+    assert_eq!((snapshot.stride(), l.stride()), (8, 16));
+    assert_eq!((key.offset(), value.offset()), (0, 8));
+    let mut snapshot = snapshot;
+    let grew = std::panic::catch_unwind(move || snapshot.field::<i64>().offset());
+    assert!(grew.is_err(), "a snapshot reserved a field");
+}
+
 /// A records buffer of `[i64 key, f64 val, i64 count]` per record. A kernel writes
 /// record `i`'s three fields through typed tokens (the `*mut u8` never appears),
 /// for `i in 0..n`; the host reads the raw buffer back and checks every field.

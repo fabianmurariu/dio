@@ -546,6 +546,17 @@ kernel grows through the `pool_append` extern — the pattern for interned strin
 buffers that must outlive a single kernel call. (Both are the substrate `rust-lms-std`
 and the SQL engine build growable state on.)
 
+**Byte views are valid by construction.** A `ByteView<K>` (`Str`, `Bin`) is an Arrow
+view plus the buffer table it indexes, and its long view always names bytes inside
+that table, so reading its bytes checks nothing. Each source establishes it once: host
+constructors (`RawByteView::in_table`) check, Arrow checked every view when the array
+was built (arrow-lms reads rows as-is), a pool's own views are its own
+(`StagedPool::own_value`), and a view of unknown origin is checked where it becomes a
+value (`ByteView::from_parts(ctx, view, table)`, `StagedPool::value`), trapping if it
+is outside. A `ChainedTable` owns its pool: an entry's `PoolView<K>` field is written
+only by `Entry::set_view` and read by `Entry::view`, so a stored key compares with no
+check (stage the table `.with_pool(ctx, new_block)`).
+
 ---
 
 ## 13. A worked example, end to end
@@ -634,7 +645,7 @@ accumulates; `compile` JIT'd it; `as_fn` returned an owner-borrowing
 | `src/ffi.rs` | `ExternFn`/`SafeExternFn`/`LendingExternFn`, `ExternRef`, `call_externN`(`_unchecked`), `FfiSlice`, `RawSlice`, `stack_array` |
 | `src/lend.rs` | `lend1`/`lend2` and the lent handles (`Lent`, `LentMut`, `LentSlice`, `LentOpt`, `LentOptMut`), `lent_slice_iter1/2` |
 | `src/index.rs` | branded indices: `with_indices`, `Branded`, `Idx` |
-| `src/pool.rs` | `BytesPool` + the `pool_append` extern (host-owned append-only arena) |
+| `src/pool.rs` | `BytesPool` + the `bytes_pool_new_block` extern (host-owned append-only arena); `StagedPool`, `PoolOwner` |
 | `rust-lms-derive/` | `#[derive(StagedType)]`, `#[extern_fn]` proc macros |
 | `rust-lms-std/` | typed staged data structures — growable `SVec` (handle indirection) and packed query records (`RecordLayout`/`DynamicRecord`/`FieldId`) |
 | `arrow-lms/` | staged Apache Arrow interop — `FfiArray` column descriptors + validity bitmaps read inside a kernel |

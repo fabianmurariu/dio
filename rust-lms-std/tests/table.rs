@@ -37,14 +37,18 @@ impl Counts {
         let mut result = None;
         for_each_backend(|mut compiler| {
             let insert = compiler.extern_fn::<ChainedTableInsertExtern>();
-            let Counts { layout, key, count } = *self;
+            let Counts {
+                ref layout,
+                key,
+                count,
+            } = *self;
             let kernel = compiler.fun3(
                 "count",
                 move |ctx,
                       keys: Var<SRef<Slice<u64>>>,
                       mut out: Var<SRefMut<Slice<u64>>>,
                       table: Var<SRefMut<Opaque<ChainedTable>>>| {
-                    let table = StagedTable::new(ctx, &layout, table, insert);
+                    let table = StagedTable::new(ctx, layout, table, insert);
                     keys.staged_iter().for_each(ctx, |ctx, k| {
                         let e = table.find_or_insert(
                             ctx,
@@ -93,13 +97,17 @@ impl Counts {
         let mut result = None;
         for_each_backend(|mut compiler| {
             let insert = compiler.extern_fn::<ChainedTableInsertExtern>();
-            let Counts { layout, key, count } = *self;
+            let Counts {
+                ref layout,
+                key,
+                count,
+            } = *self;
             let count_kernel = compiler.fun2(
                 "count",
                 move |ctx,
                       keys: Var<SRef<Slice<u64>>>,
                       table: Var<SRefMut<Opaque<ChainedTable>>>| {
-                    let table = StagedTable::new(ctx, &layout, table, insert);
+                    let table = StagedTable::new(ctx, layout, table, insert);
                     keys.staged_iter().for_each(ctx, |ctx, k| {
                         let e = table.find_or_insert(
                             ctx,
@@ -116,7 +124,7 @@ impl Counts {
                 },
             );
             let count_kernel = compiler.compile(count_kernel).expect("compile");
-            let mut table = ChainedTable::with_cap(&layout, cap);
+            let mut table = ChainedTable::with_cap(layout, cap);
             let len = count_kernel.as_fn().call(keys, &mut table);
             assert_eq!(len as usize, table.len());
             assert!(table.len() <= cap, "a table holds at most its cap");
@@ -132,8 +140,8 @@ impl Counts {
                           run: Var<SRef<Opaque<SpilledRun>>>,
                           mut out: Var<SRefMut<Slice<u64>>>,
                           table: Var<SRefMut<Opaque<ChainedTable>>>| {
-                        let table = StagedTable::new(ctx, &layout, table, insert);
-                        let run = StagedRun::new(ctx, &layout, run);
+                        let table = StagedTable::new(ctx, layout, table, insert);
+                        let run = StagedRun::new(ctx, layout, run);
                         run.for_each(ctx, |ctx, record, hash| {
                             let k = record.get(ctx, key);
                             let e = table.find_or_insert(
@@ -160,7 +168,7 @@ impl Counts {
                 let merge_kernel = compiler.compile(merge_kernel).expect("compile");
                 let mut pairs = Vec::new();
                 for run in runs {
-                    let mut table = ChainedTable::new(&layout);
+                    let mut table = ChainedTable::new(layout);
                     let mut out = vec![0u64; 2 * run.len()];
                     let len = merge_kernel.as_fn().call(run, &mut out, &mut table);
                     pairs.extend(out[..2 * len as usize].chunks(2).map(|p| (p[0], p[1])));
@@ -236,12 +244,13 @@ fn high_hash_bits_split_chains_when_the_directory_doubles() {
 #[test]
 fn an_entry_held_across_growth_stays_put() {
     let Counts { layout, key, count } = Counts::new();
+    let layout = &layout;
     for_each_backend(|mut compiler| {
         let insert = compiler.extern_fn::<ChainedTableInsertExtern>();
         let kernel = compiler.fun2(
             "hold",
             move |ctx, n: Var<u64>, table: Var<SRefMut<Opaque<ChainedTable>>>| {
-                let table = StagedTable::new(ctx, &layout, table, insert);
+                let table = StagedTable::new(ctx, layout, table, insert);
                 let insert = |ctx: &Ctx, k: Var<u64>| {
                     table.find_or_insert(
                         ctx,
@@ -264,15 +273,15 @@ fn an_entry_held_across_growth_stays_put() {
             },
         );
         let compiled = compiler.compile(kernel).expect("compile");
-        let mut table = ChainedTable::new(&layout);
+        let mut table = ChainedTable::new(layout);
         assert_eq!(compiled.as_fn().call(2000, &mut table), 101);
         assert_eq!(table.len(), 2000);
     });
 }
 
-/// String keys: each new key's bytes are copied into a pool, equality compares bytes (long
-/// keys share their length and first bytes, and differ later), and the stored views read
-/// back as the keys.
+/// String keys: each new key's bytes are copied into the table's pool, and equality
+/// compares bytes (long keys share their length and first bytes, and differ later): a
+/// stored key read back wrong would merge or split groups.
 #[test]
 fn string_keys_live_in_a_pool() {
     let words: Vec<String> = (0..40)
@@ -285,31 +294,33 @@ fn string_keys_live_in_a_pool() {
     let mut source = BytesPool::new();
     let views: Vec<u128> = rows.iter().map(|r| source.append(r.as_bytes())).collect();
     let mut layout = EntryLayout::new();
-    let text = layout.field::<u128>();
+    let text = layout.pool_view::<Binary>();
+    let first = layout.field::<u64>();
     let count = layout.field::<u64>();
+    let layout = &layout;
     for_each_backend(|mut compiler| {
         let insert = compiler.extern_fn::<ChainedTableInsertExtern>();
-        let new_block = compiler.extern_fn::<BytesPoolNewBlockExtern>();
-        let kernel = compiler.fun5(
+        let new_block = compiler.extern_fn::<BytesPoolNewBlockExtern<ChainedTable>>();
+        let kernel = compiler.fun4(
             "words",
             move |ctx,
                   rows: Var<SRef<Slice<u128>>>,
                   source: Var<SRef<Slice<ByteBuffer>>>,
-                  mut out: Var<SRefMut<Slice<u128>>>,
-                  table: Var<SRefMut<Opaque<ChainedTable>>>,
-                  pool: Var<SRefMut<Opaque<BytesPool>>>| {
-                let table = StagedTable::new(ctx, &layout, table, insert);
-                let pool = StagedPool::new(ctx, pool, new_block);
-                rows.staged_iter().for_each(ctx, |ctx, view| {
-                    let s = ctx.bind(ByteView::<Binary>::from_parts(view, source));
+                  mut out: Var<SRefMut<Slice<u64>>>,
+                  table: Var<SRefMut<Opaque<ChainedTable>>>| {
+                let table = StagedTable::new(ctx, layout, table, insert).with_pool(ctx, new_block);
+                rows.staged_iter().enumerate().for_each(ctx, |ctx, row| {
+                    let (i, view) = (ctx.bind(row.first()), ctx.bind(row.second()));
+                    let s = ByteView::<Binary>::from_parts(ctx, view, source);
                     // The length and first four bytes: long keys collide on purpose.
                     let hash = hash_word(ctx, SEED, int_cast::<u64, u128, _>(view));
                     let e = table.find_or_insert(
                         ctx,
                         hash,
-                        |ctx, e| pool.value(ctx, e.get(ctx, text)).bytes_eq(ctx, s),
+                        |ctx, e| e.view(ctx, text).bytes_eq(ctx, s),
                         |ctx, e| {
-                            e.set(ctx, text, pool.copy_in(ctx, s));
+                            e.set_view(ctx, text, s);
+                            e.set(ctx, first, i);
                             e.set(ctx, count, ctx.var(0u64));
                         },
                     );
@@ -317,21 +328,19 @@ fn string_keys_live_in_a_pool() {
                 });
                 let at = ctx.var(0u64);
                 table.for_each(ctx, |ctx, e| {
-                    ctx.bind(out.reborrow().set(at, e.get(ctx, text)));
-                    let n = int_cast::<u128, u64, _>(e.get(ctx, count));
-                    ctx.bind(out.reborrow().set(add(at, 1u64), n));
+                    ctx.bind(out.reborrow().set(at, e.get(ctx, first)));
+                    ctx.bind(out.reborrow().set(add(at, 1u64), e.get(ctx, count)));
                     ctx.store(at, add(at, 2u64));
                 });
                 table.len(ctx)
             },
         );
         let compiled = compiler.compile(kernel).expect("compile");
-        let mut table = ChainedTable::new(&layout);
-        let mut pool = BytesPool::with_block_size(128);
-        let mut out = vec![0u128; 2 * rows.len()];
+        let mut table = ChainedTable::new(layout);
+        let mut out = vec![0u64; 2 * rows.len()];
         let len = compiled
             .as_fn()
-            .call(&views, source.buffers(), &mut out, &mut table, &mut pool);
+            .call(&views, source.buffers(), &mut out, &mut table);
 
         let mut counts: HashMap<&str, u64> = HashMap::new();
         for r in &rows {
@@ -339,9 +348,8 @@ fn string_keys_live_in_a_pool() {
         }
         assert_eq!(len as usize, counts.len());
         for pair in out[..2 * counts.len()].chunks(2) {
-            let key = pool.value::<Utf8>(pair[0]).expect("a string of the pool");
-            let key = key.as_str();
-            assert_eq!(pair[1] as u64, counts[key], "{key}");
+            let key = rows[pair[0] as usize];
+            assert_eq!(pair[1], counts[key], "{key}");
         }
     });
 }
@@ -375,10 +383,11 @@ fn for_each_visits_the_starting_entries_while_its_body_inserts() {
     for_each_backend(|mut compiler| {
         let insert = compiler.extern_fn::<ChainedTableInsertExtern>();
         let Counts { layout, key, count } = Counts::new();
+        let layout = &layout;
         let kernel = compiler.fun2(
             "insert_while_iterating",
             move |ctx, keys: Var<SRef<Slice<u64>>>, table: Var<SRefMut<Opaque<ChainedTable>>>| {
-                let table = StagedTable::new(ctx, &layout, table, insert);
+                let table = StagedTable::new(ctx, layout, table, insert);
                 let table = &table;
                 let upsert = |ctx: &Ctx, k: Var<u64>| {
                     table.find_or_insert(
@@ -405,7 +414,7 @@ fn for_each_visits_the_starting_entries_while_its_body_inserts() {
         // 2000 entries fill 8 chunks; inserting 2000 more adds 8, past the directory's
         // first allocation.
         let keys: Vec<u64> = (1..=2000).collect();
-        let mut table = ChainedTable::new(&layout);
+        let mut table = ChainedTable::new(layout);
         let visited = compiled.as_fn().call(&keys[..], &mut table);
         assert_eq!(visited, keys.iter().sum::<u64>());
         assert_eq!(table.len(), 4000);
@@ -421,10 +430,11 @@ fn a_table_of_another_layout_stops_the_kernel() {
         let mut compiler = Compiler::new();
         let insert = compiler.extern_fn::<ChainedTableInsertExtern>();
         let layout = Counts::new().layout;
+        let layout = &layout;
         let f = compiler.fun1(
             "len",
             move |ctx, table: Var<SRefMut<Opaque<ChainedTable>>>| {
-                StagedTable::new(ctx, &layout, table, insert).len(ctx)
+                StagedTable::new(ctx, layout, table, insert).len(ctx)
             },
         );
         let compiled = compiler.compile(f).expect("compile");
@@ -450,4 +460,26 @@ fn a_table_of_another_layout_stops_the_kernel() {
         .status()
         .unwrap();
     assert!(!status.success(), "a table of another layout was read");
+}
+
+/// A table's byte strings are in its own pool, which a kernel reaches only through the
+/// table staged `with_pool`: without it, reading one is refused while staging.
+#[test]
+#[should_panic(expected = "StagedTable::with_pool")]
+fn a_pool_view_needs_the_tables_pool() {
+    let mut layout = EntryLayout::new();
+    let text = layout.pool_view::<Binary>();
+    let mut compiler = Compiler::new();
+    let insert = compiler.extern_fn::<ChainedTableInsertExtern>();
+    let layout = &layout;
+    compiler.fun1(
+        "no_pool",
+        move |ctx, table: Var<SRefMut<Opaque<ChainedTable>>>| {
+            let table = StagedTable::new(ctx, layout, table, insert);
+            table.for_each(ctx, |ctx, e| {
+                let _ = e.view(ctx, text);
+            });
+            table.len(ctx)
+        },
+    );
 }

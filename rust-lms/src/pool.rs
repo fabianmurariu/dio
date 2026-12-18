@@ -24,28 +24,33 @@
 //!
 //! **Borrows.** A kernel that appends takes the pool as `&mut BytesPool`; one that only
 //! reads takes its table, `&[ByteBuffer]`; the host reads a value with
-//! [`BytesPool::value`]. Each borrows the pool, so nothing appends while a value is read,
-//! and a view the pool did not make is caught before its bytes are (see [`ByteView`]).
+//! [`BytesPool::value`]. Each borrows the pool, so nothing appends while a value is read.
 //!
-//! [`ByteView`]: crate::byte_view::ByteView
+//! **Its own views.** A view the pool made names bytes in its table by construction, so
+//! [`StagedPool::own_value`] reads it with no check; a view of unknown origin is checked
+//! once, where it becomes a value ([`StagedPool::value`]). A pool may live inside another
+//! host struct ([`PoolOwner`]), such as a hash table whose entries keep the pool's views:
+//! the struct then pairs every view with the pool that made it.
 
 use std::cell::RefCell;
 
 use rust_lms_derive::{StagedType, extern_fn};
 
 use crate::{
-    byte_view::relocate_view,
-    byte_view::{Bin, ByteBuffer, ByteKind, ByteView, MAX_INLINE_LEN, RawByteView, make_view},
+    byte_view::{
+        Bin, ByteBuffer, ByteKind, ByteView, MAX_INLINE_LEN, RawByteView, checked_view, make_view,
+        relocate_view,
+    },
     control::not,
     ctx::Ctx,
     ffi::{ExternRef, call_extern2},
     num::{add, gt, int_cast},
     opaque::Opaque,
     refer::{
-        SMutPtr, SPtr, SRefMut, copy_bytes, ptr_cast_mut, ptr_eq, ptr_offset_mut, ref_mut_as_ptr,
-        store,
+        SMutPtr, SPtr, SRefMut, copy_bytes, ptr_cast_aligned_mut, ptr_cast_mut, ptr_eq,
+        ptr_offset_mut, ref_mut_as_ptr, store,
     },
-    staged::Var,
+    staged::{Const, Var},
     r#struct::{field_addr, load_field_unchecked},
 };
 
@@ -213,58 +218,124 @@ impl BytesPool {
     }
 }
 
-/// Starts a block of `pool` with room for `len` bytes: the cold path of
-/// [`StagedPool::copy_in`], taken when the current block is full.
-#[extern_fn]
-pub fn bytes_pool_new_block(pool: &mut BytesPool, len: u64) {
-    pool.new_block(len as usize);
+/// A host struct that holds a [`BytesPool`], which a kernel given `&mut Self` appends to
+/// through [`StagedPool::of`]. [`BytesPool`] is one, the pool itself.
+///
+/// # Safety
+///
+/// `Self` holds a `BytesPool` at byte [`POOL_OFFSET`](Self::POOL_OFFSET) (a `repr(C)`
+/// field), the one [`pool_mut`](Self::pool_mut) returns, and is aligned for it.
+pub unsafe trait PoolOwner: 'static {
+    /// Where the pool is in `Self`.
+    const POOL_OFFSET: usize;
+
+    /// The pool.
+    fn pool_mut(&mut self) -> &mut BytesPool;
 }
 
-/// A kernel's handle on a [`BytesPool`] it is given as `&mut BytesPool`: copies long
-/// values into its current block, and calls [`bytes_pool_new_block`] when one does not
-/// fit.
-pub struct StagedPool {
+// SAFETY: the pool is itself, at byte 0.
+unsafe impl PoolOwner for BytesPool {
+    const POOL_OFFSET: usize = 0;
+
+    fn pool_mut(&mut self) -> &mut BytesPool {
+        self
+    }
+}
+
+/// Starts a block of `owner`'s pool with room for `len` bytes: the cold path of
+/// [`StagedPool::copy_in`], taken when the current block is full.
+#[extern_fn]
+pub fn bytes_pool_new_block<O: PoolOwner>(owner: &mut O, len: u64) {
+    owner.pool_mut().new_block(len as usize);
+}
+
+/// A kernel's handle on a [`BytesPool`] it is given as `&mut BytesPool`, or inside an
+/// `&mut O` ([`PoolOwner`]): copies long values into its current block, and calls
+/// [`bytes_pool_new_block`] when one does not fit.
+pub struct StagedPool<O: PoolOwner = BytesPool> {
     /// The parameter, lent to the cold extern while a call to it is staged.
-    pool: RefCell<Var<SRefMut<Opaque<BytesPool>>>>,
+    owner: RefCell<Var<SRefMut<Opaque<O>>>>,
     head: Var<SMutPtr<PoolHead>>,
-    new_block: ExternRef<BytesPoolNewBlockExtern>,
+    new_block: ExternRef<BytesPoolNewBlockExtern<O>>,
 }
 
 impl StagedPool {
     /// The pool `pool`, a parameter of the kernel.
     pub fn new(
         ctx: &Ctx,
-        mut pool: Var<SRefMut<Opaque<BytesPool>>>,
-        new_block: ExternRef<BytesPoolNewBlockExtern>,
+        pool: Var<SRefMut<Opaque<BytesPool>>>,
+        new_block: ExternRef<BytesPoolNewBlockExtern<BytesPool>>,
     ) -> Self {
-        // The pool's first field is its head, and a pool is aligned for it.
-        let head = ctx.bind(ptr_cast_mut::<PoolHead, Opaque<BytesPool>, _>(
-            ref_mut_as_ptr(pool.reborrow()),
-        ));
+        Self::of(ctx, pool, new_block)
+    }
+}
+
+impl<O: PoolOwner> StagedPool<O> {
+    /// The pool inside `owner`, a parameter of the kernel (or borrowed from one).
+    pub fn of(
+        ctx: &Ctx,
+        mut owner: Var<SRefMut<Opaque<O>>>,
+        new_block: ExternRef<BytesPoolNewBlockExtern<O>>,
+    ) -> Self {
+        let at = ptr_offset_mut(
+            ptr_cast_mut::<u8, Opaque<O>, _>(ref_mut_as_ptr(owner.reborrow())),
+            Const::<i64>::new(O::POOL_OFFSET as i64),
+        );
+        // SAFETY: the pool is at `POOL_OFFSET` in an `O`, aligned for it (`PoolOwner`); its
+        // first field is its head (`repr(C)`), so the address is the head's, aligned.
+        let head = ctx.bind(unsafe { ptr_cast_aligned_mut::<PoolHead, u8, _>(at) });
         Self {
-            pool: RefCell::new(pool),
+            owner: RefCell::new(owner),
             head,
             new_block,
         }
     }
 
-    /// `view`, read through the pool's table as it is now, so a value appended earlier in
-    /// the same call is readable. A view the pool did not make is caught when its bytes
-    /// are read. A pool holds any bytes: [`assume_utf8`](Var::assume_utf8) for a string.
-    pub fn value(&self, ctx: &Ctx, view: Var<u128>) -> Var<Bin> {
-        // SAFETY: fields of the live head (the parameter); its table is the pool's, alive
-        // for the call: a table the pool outgrows is kept.
+    /// The owner, for a call to an extern that is being staged.
+    pub fn owner(&self) -> std::cell::RefMut<'_, Var<SRefMut<Opaque<O>>>> {
+        self.owner.borrow_mut()
+    }
+
+    /// The pool's table as it is now: a value appended earlier in the same call is in it,
+    /// and so is every one the pool made before.
+    fn table(&self, ctx: &Ctx) -> (Var<SPtr<ByteBuffer>>, Var<u64>) {
+        // SAFETY: fields of the live head (the parameter).
         unsafe {
-            let buffers = ctx.bind(load_field_unchecked(self.head, PoolHeadType::buffers()));
-            let nbuf = ctx.bind(load_field_unchecked(self.head, PoolHeadType::nbuf()));
-            ctx.bind(ByteView::from_raw_parts(view, buffers, nbuf))
+            (
+                ctx.bind(load_field_unchecked(self.head, PoolHeadType::buffers())),
+                ctx.bind(load_field_unchecked(self.head, PoolHeadType::nbuf())),
+            )
         }
+    }
+
+    /// `view`, of unknown origin, read through the pool's table: checked once, here (a
+    /// view naming bytes outside the table stops the program). A pool holds any bytes:
+    /// [`assume_utf8`](Var::assume_utf8) for a string.
+    pub fn value(&self, ctx: &Ctx, view: Var<u128>) -> Var<Bin> {
+        let (buffers, nbuf) = self.table(ctx);
+        // SAFETY: the pool's table, alive for the call: a table the pool outgrows is kept.
+        unsafe { checked_view(ctx, view, buffers, nbuf) }
+    }
+
+    /// A view this pool made, read through its table with no check: the pool's views name
+    /// bytes in its table, which only grows.
+    ///
+    /// # Safety
+    ///
+    /// At execution, `view` is one this pool returned ([`copy_in`](Self::copy_in),
+    /// [`BytesPool::append`]) for a value of kind `K`, or zero (the empty value).
+    pub unsafe fn own_value<K: ByteKind>(&self, ctx: &Ctx, view: Var<u128>) -> Var<ByteView<K>> {
+        let (buffers, nbuf) = self.table(ctx);
+        // SAFETY: the pool's table, alive for the call, names the bytes of each view the
+        // pool made, of kind `K` (the caller); zero is the empty inline view.
+        ctx.bind(unsafe { ByteView::from_raw_parts(view, buffers, nbuf) })
     }
 
     /// `value`'s view in this pool: a short value's view as it is, and so is a long value
     /// read through this pool's current table ([`value`](Self::value)), already here; any
     /// other long value's bytes copied to the end of the current block (a new block when
     /// they do not fit) and its view pointed there. [`BytesPool::append`]'s steps, staged.
+    /// The result is one of this pool's views ([`own_value`](Self::own_value)).
     pub fn copy_in<K: ByteKind>(&self, ctx: &Ctx, value: Var<ByteView<K>>) -> Var<u128> {
         let view = ctx.var(value.view());
         let n = ctx.bind(value.byte_len());
@@ -284,12 +355,12 @@ impl StagedPool {
                     // The extern rewrites the head, read again below.
                     ctx.emit(call_extern2(
                         self.new_block,
-                        &mut *self.pool.borrow_mut(),
+                        &mut *self.owner.borrow_mut(),
                         n,
                     ));
                 });
-                // Checked: the value's bytes are inside its table (else the program stops).
-                let src = value.long_data(ctx);
+                // SAFETY: the value is long (above).
+                let src = unsafe { value.long_data(ctx) };
                 // SAFETY: a field of the live head (a parameter of the kernel).
                 let cur = ctx.bind(unsafe { load_field_unchecked(head, PoolHeadType::cur()) });
                 // SAFETY: a field of the live head (a parameter of the kernel).

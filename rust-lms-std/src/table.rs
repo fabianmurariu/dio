@@ -35,6 +35,12 @@
 //! [`StagedRun`]. This is HyPer's pre-aggregation (`relational/jit_stage7_m4.md`): the
 //! same key may be spilled more than once, so whoever reads the partitions merges.
 //!
+//! **Byte strings.** A table owns a [`BytesPool`], and an entry keeps a byte string as a
+//! view into it: a [`PoolView`] field, which only [`Entry::set_view`] writes (copying the
+//! value into the table's pool) and [`Entry::view`] reads. Every view in one is the
+//! table's own pool's, so a key is compared with no check of its bytes' bounds. A table
+//! staged [`with_pool`](StagedTable::with_pool) has them.
+//!
 //! Like a block, the host owns the memory ([`ChainedTable`], one per kernel call) and the
 //! kernel reads its [`TableHead`] through typed fields ([`StagedTable`]), built from the
 //! same [`EntryLayout`]. The kernel takes the table as a parameter, `&mut ChainedTable`
@@ -65,7 +71,9 @@
 
 use std::{
     alloc::{Layout, alloc_zeroed, dealloc, handle_alloc_error},
-    cell::RefCell,
+    cell::{RefCell, RefMut},
+    marker::PhantomData,
+    ops::Deref,
 };
 
 use rust_lms::prelude::*;
@@ -94,8 +102,8 @@ fn partition(hash: u64) -> usize {
 }
 
 /// The layout of a table's entries: the table's `next` and `hash`, then the caller's
-/// fields. One layout serves the staged side and every host table of a kernel.
-#[derive(Clone, Copy)]
+/// fields. One layout serves the staged side and every host table of a kernel. Neither
+/// `Copy` nor `Clone`, as [`RecordLayout`]: share it by reference.
 pub struct EntryLayout {
     record: RecordLayout,
     next: FieldId<SMutPtr<Record>>,
@@ -116,6 +124,14 @@ impl EntryLayout {
         self.record.field()
     }
 
+    /// Reserves a byte string of kind `K`, kept in the table's pool: see [`PoolView`].
+    pub fn pool_view<K: ByteKind>(&mut self) -> PoolView<K> {
+        PoolView {
+            view: self.record.field(),
+            _k: PhantomData,
+        }
+    }
+
     /// An entry in no table, in the kernel's stack frame and zeroed: scratch for the
     /// caller's fields, to be merged into a table's entry (its `next` and `hash` are
     /// unused). See [`RecordLayout::stack_record`].
@@ -129,6 +145,22 @@ impl Default for EntryLayout {
         Self::new()
     }
 }
+
+/// A byte string of kind `K` in an entry: its view into the table's own [`BytesPool`].
+/// The field is reached through this token alone, and only [`Entry::set_view`] writes it,
+/// with a view the table's pool made; a new entry's is zero, the empty value. So
+/// [`Entry::view`] reads it with no check of its bytes' bounds.
+pub struct PoolView<K> {
+    view: FieldId<u128>,
+    _k: PhantomData<fn() -> K>,
+}
+
+impl<K> Clone for PoolView<K> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<K> Copy for PoolView<K> {}
 
 /// What the kernel reads of a table: the directory and its mask, the number of entries,
 /// the chunks' addresses, and the layout the entries are of. Only [`ChainedTable`] writes
@@ -176,6 +208,8 @@ fn check_layout(
 pub struct ChainedTable {
     /// First: a kernel reads the head at the table's address.
     head: TableHead,
+    /// The bytes of the entries' [`PoolView`]s: appended to by the kernel, never moved.
+    pool: BytesPool,
     /// One chunk's allocation: `CHUNK_ENTRIES` entries, aligned for the layout.
     chunk: Layout,
     stride: usize,
@@ -192,6 +226,16 @@ pub struct ChainedTable {
 // SAFETY: the table owns its directory and chunks, and every pointer in them points into
 // its own chunks; a kernel changes it only through its `&mut ChainedTable` parameter.
 unsafe impl Send for ChainedTable {}
+
+// SAFETY: `pool` is a field of the `repr(C)` table, at its offset; a table is aligned for
+// every field.
+unsafe impl PoolOwner for ChainedTable {
+    const POOL_OFFSET: usize = std::mem::offset_of!(ChainedTable, pool);
+
+    fn pool_mut(&mut self) -> &mut BytesPool {
+        &mut self.pool
+    }
+}
 
 impl ChainedTable {
     /// An empty table of `layout`'s entries, which grows without spilling.
@@ -212,6 +256,7 @@ impl ChainedTable {
         let chunk = Layout::from_size_align(stride * CHUNK_ENTRIES, layout.record.align())
             .expect("a chunk of entries fits in memory");
         let mut table = Self {
+            pool: BytesPool::new(),
             chunk,
             stride,
             next: layout.next,
@@ -506,9 +551,9 @@ pub fn chained_table_insert(table: &mut ChainedTable, hash: u64) -> *mut Record 
 /// A kernel's handle on a [`ChainedTable`] parameter of `layout`'s entries.
 pub struct StagedTable<'l> {
     layout: &'l EntryLayout,
-    /// The parameter, lent to each insert call. Borrowed only while a call is staged, so
-    /// `find_or_insert` takes `&self` and may run inside `for_each`.
-    table: RefCell<Var<SRefMut<Opaque<ChainedTable>>>>,
+    /// The parameter, lent to each insert call: by itself, or held by the table's staged
+    /// pool ([`with_pool`](Self::with_pool)), whose cold extern it is lent to as well.
+    table: Handle,
     /// The same address, as the head the kernel reads.
     head: Var<SMutPtr<TableHead>>,
     insert: ExternRef<ChainedTableInsertExtern>,
@@ -537,9 +582,36 @@ impl<'l> StagedTable<'l> {
         check_layout(ctx, layout, id, stride, "a table of another layout");
         Self {
             layout,
-            table: RefCell::new(table),
+            table: Handle::Table(RefCell::new(table)),
             head,
             insert,
+        }
+    }
+
+    /// The table with its pool staged too, so its entries' [`PoolView`]s can be read and
+    /// set ([`Entry::view`], [`Entry::set_view`]). `new_block` starts a block of the pool.
+    pub fn with_pool(
+        self,
+        ctx: &Ctx,
+        new_block: ExternRef<BytesPoolNewBlockExtern<ChainedTable>>,
+    ) -> Self {
+        let table = match self.table {
+            Handle::Table(table) => table.into_inner(),
+            Handle::Pool(_) => panic!("the table's pool is staged already"),
+        };
+        Self {
+            table: Handle::Pool(StagedPool::of(ctx, table, new_block)),
+            ..self
+        }
+    }
+
+    /// The table's pool.
+    fn pool(&self) -> &StagedPool<ChainedTable> {
+        match &self.table {
+            Handle::Pool(pool) => pool,
+            Handle::Table(_) => {
+                panic!("a table's PoolView is read or set through StagedTable::with_pool")
+            }
         }
     }
 
@@ -562,9 +634,9 @@ impl<'l> StagedTable<'l> {
         &self,
         ctx: &Ctx,
         hash: Var<u64>,
-        same_key: impl FnOnce(&Ctx, &DynamicRecord) -> Var<bool>,
-        init: impl FnOnce(&Ctx, &DynamicRecord),
-    ) -> DynamicRecord {
+        same_key: impl FnOnce(&Ctx, &Entry<'_, 'l>) -> Var<bool>,
+        init: impl FnOnce(&Ctx, &Entry<'_, 'l>),
+    ) -> Entry<'_, 'l> {
         let entry = ctx.join(|ctx, found| {
             // SAFETY: a head of the live directory.
             let at = ctx.var(unsafe { load_mut(self.slot(ctx, hash)) });
@@ -594,7 +666,7 @@ impl<'l> StagedTable<'l> {
     /// table, and an insert that adds a chunk can move the directory. The chunks
     /// themselves never move or shrink, so every entry below the starting length stays
     /// readable (zeroed, if a spill emptied the table meanwhile).
-    pub fn for_each(&self, ctx: &Ctx, f: impl FnOnce(&Ctx, DynamicRecord)) {
+    pub fn for_each(&self, ctx: &Ctx, f: impl FnOnce(&Ctx, Entry<'_, 'l>)) {
         let len = self.len(ctx);
         range(0u64, len).for_each(ctx, move |ctx, k| {
             let chunks = self.chunks(ctx);
@@ -634,10 +706,61 @@ impl<'l> StagedTable<'l> {
         self.layout.record.record_ptr(ctx, chunk, slot)
     }
 
-    fn entry_at(&self, at: Var<SMutPtr<Record>>) -> DynamicRecord {
-        // SAFETY: `at` is an entry of this table, alive for the call (the parameter), of
-        // this layout (checked on entry).
-        unsafe { self.layout.record.wrap(at) }
+    fn entry_at(&self, at: Var<SMutPtr<Record>>) -> Entry<'_, 'l> {
+        Entry {
+            // SAFETY: `at` is an entry of this table, alive for the call (the parameter),
+            // of this layout (checked on entry).
+            record: unsafe { self.layout.record.wrap(at) },
+            table: self,
+        }
+    }
+}
+
+/// The table parameter, alone or held by the table's staged pool.
+enum Handle {
+    Table(RefCell<Var<SRefMut<Opaque<ChainedTable>>>>),
+    Pool(StagedPool<ChainedTable>),
+}
+
+impl Handle {
+    /// The parameter, for a call that is being staged.
+    fn borrow_mut(&self) -> RefMut<'_, Var<SRefMut<Opaque<ChainedTable>>>> {
+        match self {
+            Handle::Table(table) => table.borrow_mut(),
+            Handle::Pool(pool) => pool.owner(),
+        }
+    }
+}
+
+/// An entry of a [`StagedTable`]: its fields ([`DynamicRecord`], by `Deref`), and its byte
+/// strings, which are in that table's pool ([`PoolView`]).
+pub struct Entry<'t, 'l> {
+    record: DynamicRecord,
+    table: &'t StagedTable<'l>,
+}
+
+impl Deref for Entry<'_, '_> {
+    type Target = DynamicRecord;
+
+    fn deref(&self) -> &DynamicRecord {
+        &self.record
+    }
+}
+
+impl Entry<'_, '_> {
+    /// The byte string in field `field`, read with no check of its bounds.
+    pub fn view<K: ByteKind>(&self, ctx: &Ctx, field: PoolView<K>) -> Var<ByteView<K>> {
+        let view = self.record.get(ctx, field.view);
+        // SAFETY: only `set_view` writes the field (the token is its only way in), with a
+        // view this table's pool made of a value of kind `K`; a new or spilled entry's is
+        // zero. The entry is this table's, and the pool is the table's own.
+        unsafe { self.table.pool().own_value(ctx, view) }
+    }
+
+    /// Copies `value` into the table's pool and keeps its view in field `field`.
+    pub fn set_view<K: ByteKind>(&self, ctx: &Ctx, field: PoolView<K>, value: Var<ByteView<K>>) {
+        let view = self.table.pool().copy_in(ctx, value);
+        self.record.set(ctx, field.view, view);
     }
 }
 

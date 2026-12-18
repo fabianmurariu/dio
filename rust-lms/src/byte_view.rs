@@ -183,8 +183,7 @@ pub(crate) struct ViewRepr {
 ///
 /// Built safely, a long view names bytes inside its table, and its bytes are of its kind
 /// (UTF-8 for [`Utf8`]): [`inline`](Self::inline) and [`in_table`](Self::in_table)
-/// check both. Kernels check the first again before they read ([`ByteView`]'s
-/// `long_data`).
+/// check both, so a kernel reads its bytes with no check of its own.
 #[repr(transparent)]
 pub struct RawByteView<'a, K: ByteKind = Binary> {
     repr: ViewRepr,
@@ -328,6 +327,12 @@ impl ByteKind for Binary {}
 /// A byte string of kind `K`: an Arrow view and its buffer table (a [`RawByteView`] at
 /// run time). `Copy`, no lifetime; the host keeps the table and its blocks alive for the
 /// kernel call.
+///
+/// **Valid by construction.** A long view names bytes inside its table, whatever made
+/// it: a kernel argument or constant (checked on the host, [`RawByteView`]), an Arrow
+/// array's row (Arrow checks every view when the array is built), a value a pool made
+/// ([`StagedPool`](crate::pool::StagedPool)), or [`ByteView::from_parts`], which checks
+/// a view of unknown origin once, where it is made. Reading the bytes checks nothing.
 #[derive(Clone, Copy)]
 pub struct ByteView<K: ByteKind>(PhantomData<fn() -> K>);
 
@@ -415,7 +420,7 @@ fn view_value(
     ])
 }
 
-/// A [`ByteView`] from a view and the table it indexes. See [`ByteView::from_parts`].
+/// A [`ByteView`] from a view and the table it indexes. See [`ByteView::from_raw_parts`].
 #[derive(Clone, Copy)]
 pub struct MakeByteView<V, B, N, K> {
     view: V,
@@ -441,35 +446,70 @@ where
     }
 }
 
-/// `view` against `table`, unchecked here: [`ByteView::from_parts`] for each kind.
-fn parts<V, K>(
-    view: V,
-    table: Var<SRef<Slice<ByteBuffer>>>,
-) -> MakeByteView<V::Staged, impl Staged<Out = SPtr<ByteBuffer>>, impl Staged<Out = u64>, K>
+/// `view` against the `nbuf` entries at `buffers`, checked: a long view naming bytes
+/// outside them stops the program (a trap). An inline view reads no table.
+///
+/// # Safety
+///
+/// At execution, the `nbuf` entries at `buffers` are alive for the kernel call, and for
+/// `Utf8` the value's bytes are UTF-8.
+pub(crate) unsafe fn checked_view<K: ByteKind>(
+    ctx: &Ctx,
+    view: Var<u128>,
+    buffers: Var<SPtr<ByteBuffer>>,
+    nbuf: Var<u64>,
+) -> Var<ByteView<K>> {
+    let len = ctx.bind(int_cast::<u64, u32, _>(low_u32(view)));
+    ctx.if_then(gt(len, MAX_INLINE_LEN as u64), |ctx| {
+        let buf_idx = ctx.bind(int_cast::<u64, u32, _>(low_u32(view >> 64u128)));
+        let offset = ctx.bind(int_cast::<u64, u32, _>(low_u32(view >> 96u128)));
+        ctx.emit(check(
+            lt(buf_idx, nbuf),
+            "a byte view's buffer is outside its table",
+        ));
+        let buffer = ctx.bind(ptr_offset(buffers, int_cast::<i64, u64, _>(buf_idx)));
+        // SAFETY: entry `buf_idx` is one of the table's `nbuf` (checked above), alive for
+        // the call (the caller).
+        let size = ctx.bind(unsafe { load_field_unchecked(buffer, ByteBufferType::len()) });
+        // Both are below 2^32, so the sum does not wrap.
+        ctx.emit(check(
+            le(offset + len, size),
+            "a byte view's bytes are outside its buffer",
+        ));
+    });
+    // SAFETY: a long view names bytes inside the table (checked above, and an inline one
+    // names none); the table is alive and the bytes of kind `K` (the caller).
+    ctx.bind(unsafe { ByteView::from_raw_parts(view, buffers, nbuf) })
+}
+
+/// [`checked_view`] over a borrowed table, which is alive for the call.
+fn parts<V, K>(ctx: &Ctx, view: V, table: Var<SRef<Slice<ByteBuffer>>>) -> Var<ByteView<K>>
 where
     V: IntoStaged<u128>,
+    V::Staged: 'static,
+    K: ByteKind,
 {
-    MakeByteView {
-        view: view.into_staged(),
-        buffers: table.into_ptr(),
-        nbuf: table.len(),
-        _k: PhantomData,
-    }
+    let view = ctx.bind(view.into_staged());
+    let (buffers, nbuf) = (ctx.bind(table.into_ptr()), ctx.bind(table.len()));
+    // SAFETY: a borrowed table's entries are alive for the borrow (`ByteBuffer`); a `Utf8`
+    // caller's bytes are UTF-8 (`ByteView::<Utf8>::from_parts`).
+    unsafe { checked_view(ctx, view, buffers, nbuf) }
 }
 
 impl ByteView<Binary> {
     /// The value of `view` against `table`, the table its `buf_idx` indexes: an Arrow
     /// array's buffers, or a pool's. Safe: a table is borrowed from the owner of its
-    /// bytes (see [`ByteBuffer`]), and a long view is checked against it before its
-    /// bytes are read (a view outside its table stops the program).
-    pub fn from_parts<V>(
-        view: V,
-        table: Var<SRef<Slice<ByteBuffer>>>,
-    ) -> MakeByteView<V::Staged, impl Staged<Out = SPtr<ByteBuffer>>, impl Staged<Out = u64>, Binary>
+    /// bytes (see [`ByteBuffer`]), and a long view is checked against it here, once (a
+    /// view outside its table stops the program), so its bytes are read with no check.
+    ///
+    /// For a view whose origin is unknown. A view its owner made is valid already:
+    /// read an Arrow array's rows through arrow-lms, a pool's values through the pool.
+    pub fn from_parts<V>(ctx: &Ctx, view: V, table: Var<SRef<Slice<ByteBuffer>>>) -> Var<Bin>
     where
         V: IntoStaged<u128>,
+        V::Staged: 'static,
     {
-        parts(view, table)
+        parts(ctx, view, table)
     }
 }
 
@@ -480,14 +520,12 @@ impl ByteView<Utf8> {
     ///
     /// At execution, the value's bytes are UTF-8: a [`Str`] promises it to whoever reads
     /// it as `&str` ([`RawByteView::as_str`]). Its memory is checked as a [`Bin`]'s.
-    pub unsafe fn from_parts<V>(
-        view: V,
-        table: Var<SRef<Slice<ByteBuffer>>>,
-    ) -> MakeByteView<V::Staged, impl Staged<Out = SPtr<ByteBuffer>>, impl Staged<Out = u64>, Utf8>
+    pub unsafe fn from_parts<V>(ctx: &Ctx, view: V, table: Var<SRef<Slice<ByteBuffer>>>) -> Var<Str>
     where
         V: IntoStaged<u128>,
+        V::Staged: 'static,
     {
-        parts(view, table)
+        parts(ctx, view, table)
     }
 }
 
@@ -497,8 +535,9 @@ impl<K: ByteKind> ByteView<K> {
     ///
     /// # Safety
     ///
-    /// At execution, the `nbuf` entries at `buffers` are alive for the kernel call, and
-    /// for `Utf8` the value's bytes are UTF-8.
+    /// At execution, the `nbuf` entries at `buffers` are alive for the kernel call, a long
+    /// view names bytes inside one of them (nothing checks it again), and for `Utf8` the
+    /// value's bytes are UTF-8.
     pub unsafe fn from_raw_parts<V, B, N>(
         view: V,
         buffers: B,
@@ -532,7 +571,8 @@ impl Var<Bin> {
         impl Staged<Out = u64>,
         Utf8,
     > {
-        // SAFETY: the table is the value's own, alive for the call; UTF-8 is the caller's.
+        // SAFETY: the view and table of a valid value, alive for the call; UTF-8 is the
+        // caller's.
         unsafe { ByteView::from_raw_parts(self.view(), self.buffers(), self.buffer_count()) }
     }
 }
@@ -737,36 +777,27 @@ impl<K: ByteKind> Var<ByteView<K>> {
                 // The data starts 4 bytes into the 16-byte slot.
                 ctx.goto(out, ptr_offset(bytes, Const::new(4i64)));
             });
-            self.long_data(ctx)
+            // SAFETY: not inline (above).
+            unsafe { self.long_data(ctx) }
         })
     }
 
     /// The address of a long value's bytes: `offset` into entry `buf_idx` of its table.
-    /// Checked: a `buf_idx` past the table, or bytes past the end of their entry, stop the
-    /// program (a trap). An inline view has no table entry, so it stops too.
-    pub fn long_data(self, ctx: &Ctx) -> Var<SPtr<u8>> {
+    /// No check: a value's long view names bytes inside its table ([`ByteView`]).
+    ///
+    /// # Safety
+    ///
+    /// At execution, the value is long: an inline view's `buf_idx` and `offset` are its
+    /// data.
+    pub(crate) unsafe fn long_data(self, ctx: &Ctx) -> Var<SPtr<u8>> {
         let view = ctx.bind(self.view());
-        let buf_idx = ctx.bind(int_cast::<u64, u32, _>(low_u32(view >> 64u128)));
-        let offset = ctx.bind(int_cast::<u64, u32, _>(low_u32(view >> 96u128)));
-        ctx.emit(check(
-            lt(buf_idx, self.buffer_count()),
-            "a byte view's buffer is outside its table",
-        ));
-        let buffer = ctx.bind(ptr_offset(self.buffers(), int_cast::<i64, u64, _>(buf_idx)));
-        // SAFETY: entry `buf_idx` is one of the table's `nbuf`, which the value's table
-        // keeps alive for the call (`ByteView::from_parts`).
-        let (base, len) = unsafe {
-            (
-                ctx.bind(load_field_unchecked(buffer, ByteBufferType::ptr())),
-                ctx.bind(load_field_unchecked(buffer, ByteBufferType::len())),
-            )
-        };
-        // Both are below 2^32, so the sum does not wrap.
-        ctx.emit(check(
-            le(offset + self.byte_len(), len),
-            "a byte view's bytes are outside its buffer",
-        ));
-        ctx.bind(ptr_offset(base, int_cast::<i64, u64, _>(offset)))
+        let buf_idx = int_cast::<i64, u32, _>(low_u32(view >> 64u128));
+        let offset = int_cast::<i64, u32, _>(low_u32(view >> 96u128));
+        let buffer = ctx.bind(ptr_offset(self.buffers(), buf_idx));
+        // SAFETY: a long value's `buf_idx` is an entry of its table, alive for the call
+        // (`ByteView`); the caller promises the value is long.
+        let base = ctx.bind(unsafe { load_field_unchecked(buffer, ByteBufferType::ptr()) });
+        ctx.bind(ptr_offset(base, offset))
     }
 
     /// Its bytes, for an extern that reads them during the call. An inline value's
@@ -815,7 +846,7 @@ impl<K: ByteKind> Var<ByteView<K>> {
             // Both long, of one length: the bytes after the prefix.
             let len = ctx.bind(self.byte_len());
             // SAFETY: neither is inline: they have one length, and not an inline one.
-            let (da, db) = (self.long_data(ctx), other.long_data(ctx));
+            let (da, db) = unsafe { (self.long_data(ctx), other.long_data(ctx)) };
             bytes_eq(ctx, da, db, ctx.var(4u64), len)
         })
     }

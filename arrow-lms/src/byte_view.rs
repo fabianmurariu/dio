@@ -218,9 +218,10 @@ impl<K: ArrowByteKind> FfiByteViewArray<K> {
                 .into_raw_slice::<ByteBuffer>()
         };
         let (buffers, nbuf) = (table().into_ptr(), table().len());
-        // SAFETY: the table's entries are alive for the call (above); the kernel checks the
-        // row's view against them before it reads its bytes. A `Utf8` array's values are
-        // UTF-8: Arrow validated them when the `StringViewArray` was built.
+        // SAFETY: the table's entries are alive for the call (above). Arrow checked every
+        // view against them when the array was built (`GenericByteViewArray::try_new`:
+        // each long view's buffer and its range in it), and a `Utf8` array's values as
+        // UTF-8; the descriptor is built only from such an array (`new`).
         unsafe {
             ByteView::<K>::from_raw_parts(
                 element(Self::views(array), index.into_staged()),

@@ -46,14 +46,28 @@ static LAYOUT_SEQ: AtomicU64 = AtomicU64::new(1);
 /// max field alignment, so [`stride`](Self::stride) pads to pack records in an
 /// array. Compute the *same* layout from the same field sequence on the host (to
 /// size/init the buffer) and in codegen (to access fields) — they agree by
-/// construction, exactly like a `#[repr(C)]` struct would. `Copy` (an id + three
-/// counters), so it rides freely into codegen closures.
-#[derive(Clone, Copy, Debug)]
+/// construction, exactly like a `#[repr(C)]` struct would.
+///
+/// Neither `Copy` nor `Clone`: two copies of one layout would each place their next field
+/// at the same offset under the same brand, so two fields would overlap. Share a layout
+/// by reference (an `Rc` for closures that outlive the scope). A copy that only reads,
+/// for records of the fields reserved so far while the layout grows on, is a
+/// [`snapshot`](Self::snapshot).
+///
+/// ```compile_fail
+/// use rust_lms_std::RecordLayout;
+///
+/// let layout = RecordLayout::new();
+/// let fork = layout.clone();
+/// ```
+#[derive(Debug)]
 pub struct RecordLayout {
     id: u64,
     size: usize,
     align: usize,
     count: usize,
+    /// A snapshot: it reserves no fields.
+    frozen: bool,
 }
 
 impl RecordLayout {
@@ -63,6 +77,7 @@ impl RecordLayout {
             size: 0,
             align: 1,
             count: 0,
+            frozen: false,
         }
     }
 
@@ -80,6 +95,7 @@ impl RecordLayout {
     /// let _f = layout.field::<SRef<i64>>();
     /// ```
     pub fn field<T: StagedType + CopyType + ZeroValid + 'static>(&mut self) -> FieldId<T> {
+        assert!(!self.frozen, "a snapshot of a layout reserves no fields");
         let a = T::align_of().max(1);
         let offset = align_up(self.size, a);
         let index = self.count;
@@ -91,6 +107,17 @@ impl RecordLayout {
             index,
             offset,
             _t: PhantomData,
+        }
+    }
+
+    /// This layout as it is now, which reserves no fields: for records of the fields
+    /// reserved so far (a key's, say), while this layout grows on into a larger record
+    /// that starts with them. Its fields' tokens work on both; a field reserved later is
+    /// past the end of a record made from the snapshot, which `DynamicRecord` refuses.
+    pub fn snapshot(&self) -> RecordLayout {
+        RecordLayout {
+            frozen: true,
+            ..*self
         }
     }
 

@@ -29,7 +29,7 @@ fn a_kernel_reads_values_from_every_block() {
                 let (hits, bytes) = (ctx.var(0u64), ctx.var(0u64));
                 rows.staged_iter().for_each(ctx, |ctx, row| {
                     // SAFETY: the values are `String`s.
-                    let s = ctx.bind(unsafe { ByteView::<Utf8>::from_parts(row, table) });
+                    let s = unsafe { ByteView::<Utf8>::from_parts(ctx, row, table) };
                     ctx.if_then(s.ends_with(ctx, seven), |ctx| ctx.store(hits, hits + 1u64));
                     ctx.store(bytes, bytes + s.byte_len());
                 });
@@ -64,7 +64,7 @@ fn a_kernel_copies_values_into_a_pool() {
     for_each_backend(|mut compiler| {
         let mut pool = BytesPool::with_block_size(64);
         let host = pool.append(b"appended by the host first");
-        let new_block = compiler.extern_fn::<BytesPoolNewBlockExtern>();
+        let new_block = compiler.extern_fn::<BytesPoolNewBlockExtern<BytesPool>>();
         let fun = compiler.fun4(
             "copy_in",
             move |ctx,
@@ -76,7 +76,7 @@ fn a_kernel_copies_values_into_a_pool() {
                 rows.with_indices(ctx, |ctx, rows| {
                     rows.adopt(ctx, out, |ctx, out| {
                         rows.for_each_index(ctx, |ctx, i| {
-                            let s = ctx.bind(ByteView::<Binary>::from_parts(rows.get(i), table));
+                            let s = ByteView::<Binary>::from_parts(ctx, rows.get(i), table);
                             let view = pool.copy_in(ctx, s);
                             ctx.emit(out.set(i, view));
                         });
@@ -123,7 +123,7 @@ fn a_value_already_in_the_pool_keeps_its_view() {
     for_each_backend(|mut compiler| {
         // A block per value: the table outgrows its first allocation.
         let mut pool = BytesPool::with_block_size(32);
-        let new_block = compiler.extern_fn::<BytesPoolNewBlockExtern>();
+        let new_block = compiler.extern_fn::<BytesPoolNewBlockExtern<BytesPool>>();
         let fun = compiler.fun5(
             "copy_twice",
             move |ctx,
@@ -133,9 +133,8 @@ fn a_value_already_in_the_pool_keeps_its_view() {
                   again: Var<SRefMut<Slice<u128>>>,
                   pool: Var<SRefMut<Opaque<BytesPool>>>| {
                 let pool = StagedPool::new(ctx, pool, new_block);
-                let source = |ctx: &Ctx, row: Var<u128>| {
-                    ctx.bind(ByteView::<Binary>::from_parts(row, table))
-                };
+                let source =
+                    |ctx: &Ctx, row: Var<u128>| ByteView::<Binary>::from_parts(ctx, row, table);
                 rows.with_indices(ctx, |ctx, rows| {
                     rows.adopt(ctx, copied, |ctx, copied| {
                         rows.adopt(ctx, again, |ctx, again| {

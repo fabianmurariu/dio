@@ -791,7 +791,85 @@ Diagnosed from the IR and by A/B rebuilds:
   misses with the next. Not the zeroed pool blocks (981 ms with uninitialised ones),
   nor the inline table head (979 ms boxed), nor the row loop (974 ms as a `zip`). The
   options are to make an in-bounds view a type (checked once, where views are
-  created), to make the checks branchless, or to keep them.
+  created), to make the checks branchless, or to keep them. **Fixed in M7**, the
+  first.
+
+### M7: Byte views valid by construction
+
+The group_count fix (option A of M6's diagnosis). A view's bounds are checked where the
+view is made, never where its bytes are read, and every source of views either checks
+or is in bounds by construction.
+
+Measured first: with only one side of `bytes_eq` unchecked (the row's view or the
+stored key's), the kernel is as slow as with both checked (3.93 s and 4.06 s against
+4.12 s, on a loaded machine); with neither, 0.82 s. Both sides have to be correct by
+construction.
+
+- **`ByteView<K>` holds a valid view.** A long view names bytes inside its table, for
+  every value, so `long_data` checks nothing. It is `unsafe` and crate-private now: its
+  one precondition is that the value is long (an inline view's `buf_idx` and `offset`
+  are its data), and each of its three callers branches on that first.
+- **Where views come from:**
+  - kernel arguments and constants: the host constructors check (`RawByteView::inline`,
+    `in_table`), unchanged;
+  - an Arrow array's rows: Arrow checked every view when the array was built
+    (`GenericByteViewArray::try_new`, and `ArrayData::build` through
+    `validate_values`; skipping it is `unsafe` in Arrow). `from_raw_parts`' contract now
+    says a long view is in its table, and arrow-lms' SAFETY comment cites Arrow's check;
+  - a view of unknown origin: `ByteView::from_parts(ctx, view, table)` and
+    `StagedPool::value` check it once, where it becomes a value (the two traps that
+    were in `long_data`), so a view read many times is checked once;
+  - a pool's own views: `StagedPool::own_value` (`unsafe`: the view is one this pool
+    made) reads with no check.
+- **A table owns its pool.** `ChainedTable` holds a `BytesPool`, reached by kernels
+  through the new `PoolOwner` trait (`StagedPool::of`; `BytesPool` is its own owner,
+  and `bytes_pool_new_block` is generic over the owner). An entry keeps a byte string
+  in a `PoolView<K>` field (`EntryLayout::pool_view`): the token is the field's only
+  way in, `Entry::set_view` copies the value into the table's pool and stores its view,
+  and `Entry::view` reads it with `own_value`. A new or spilled entry's field is zero,
+  the empty value. `find_or_insert` and `for_each` hand out an `Entry` (a
+  `DynamicRecord` by `Deref`, plus its table), so a view is always read against the
+  pool of the table it is in, never another table's. The table is staged
+  `.with_pool(ctx, new_block)`; reading a `PoolView` without it is a staging panic.
+- **Layouts cannot fork.** `RecordLayout` and `EntryLayout` were `Copy`: two copies of
+  one layout could each reserve their next field at the same offset under the same
+  brand, so a field from one copy aliased a field of the other. For plain numbers that
+  is wrong data; for a `PoolView` it would let safe code write any `u128` where the
+  table trusts a view of its pool, and for a `bool` field an invalid value. Neither is
+  `Copy` or `Clone` now (a `compile_fail` doctest); a layout is shared by reference.
+  Kernel closures need not be `'static`, so the tests and benches borrow it. sql-gen
+  grows a copy of a packed key's layout into its group record and keeps the original for
+  key-only scratch records; that copy is `RecordLayout::snapshot`, a frozen copy that
+  reserves no fields (a staging panic), so only one side grows and nothing overlaps.
+- **The bench reads Arrow.** group_count's rows are a `StringViewArray`
+  (`StringViewBuilder`, no deduplication, so each long row is its own copy as before),
+  read through `keys.column(ctx, strs, ..)` at branded indices. The kernel has no
+  `unsafe` left: the `from_parts` (UTF-8) and `assume_utf8` calls are gone.
+- **Tests:** `a_pool_view_needs_the_tables_pool` (the staging panic); the string-key
+  table test now keeps its keys in the table's pool and checks every group's count;
+  `a_view_outside_its_table_stops_the_kernel` checks the trap at `from_parts`.
+
+Cost in `unsafe` (non-comment tokens, against M6): rust-lms +14, rust-lms-std +2, the
+benches −2. The check that guarded every read is now an argument at each place a view
+is made or trusted, each with its SAFETY comment: `long_data`'s precondition and its
+three callers; the checked constructor; `own_value`; `PoolOwner` (an `unsafe` trait, its
+two impls, and the head cast it justifies); `Entry::view`. The budget ceilings move to
+match (rust-lms 365, rust-lms-std 59, tests+benches 73).
+
+Benchmarks (`group_count/u64_str`, criterion medians, under `caffeinate`, base = the
+commit before this plan, 7c05767, run back to back):
+
+| `chained`, groups | Cranelift base | M7 | | LLVM base | M7 | |
+|---|---:|---:|---:|---:|---:|---:|
+| 1k | 170 ms | 172 ms | +1.2% | 111 ms | 113 ms | +1.7% |
+| 64k | 242 ms | 240 ms | −0.8% | 142 ms | 142 ms | +0.4% |
+| 1M | 763 ms | 780 ms | +2.3% | 431 ms | 452 ms | +4.9% |
+| 4M | 950 ms | 956 ms | +0.6% | 628 ms | 647 ms | +2.9% |
+
+M6 had Cranelift at +41% (1M) and +36% (4M). The rows are now an Arrow array, so each
+row also reads its validity (`null_count == 0`, a select) and the column's length is
+compared once: the likely source of the few percent left on LLVM. `ffi_index` and
+`native` read the same rows through Arrow too, and are within noise or faster.
 
 ## 6. Budget
 
@@ -807,14 +885,16 @@ The M5 column adds the change from the M4 commit (8908d95): +9, +2, −1, 0, −
 The M6 column adds the change from the M5 commit (11f3c1f): +1, 0, 0, 0, +1. M6 adds
 no API of its own; the four `unsafe` in the graph_iter bench are R4's amendment, the
 CSR invariant, which put back what M3 had removed at a cost (§5, M6).
+The M7 column adds the change from the M6 commit (ef3bbbc): +14, 0, +2, 0, −2: byte
+views checked where they are made instead of where they are read (§5, M7).
 
-| | today | after M0 | M1 | M2 | M3 | M4 | M5 | M6 | target |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| rust-lms src | 513 | 516 | 502 | 377 | 381 | 372 | 381 | 382 | ≤ 90 |
-| rust-lms-derive (templates) | 21 | 22 | 22 | 30 | 30 | 33 | 35 | 35 | ≤ 20 |
-| rust-lms-std src | 82 | 82 | 80 | 75 | 71 | 62 | 61 | 61 | ≤ 15 |
-| arrow-lms src | 61 | 61 | 62 | 56 | 58 | 55 | 55 | 55 | ≤ 10 |
-| all tests + benches | 360 | 370 | 370 | 362 | 221 | 122 | 70 | 71 | ≤ 20 |
+| | today | after M0 | M1 | M2 | M3 | M4 | M5 | M6 | M7 | target |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| rust-lms src | 513 | 516 | 502 | 377 | 381 | 372 | 381 | 382 | 396 | ≤ 90 |
+| rust-lms-derive (templates) | 21 | 22 | 22 | 30 | 30 | 33 | 35 | 35 | 35 | ≤ 20 |
+| rust-lms-std src | 82 | 82 | 80 | 75 | 71 | 62 | 61 | 61 | 63 | ≤ 15 |
+| arrow-lms src | 61 | 61 | 62 | 56 | 58 | 55 | 55 | 55 | 55 | ≤ 10 |
+| all tests + benches | 360 | 370 | 370 | 362 | 221 | 122 | 70 | 71 | 69 | ≤ 20 |
 
 What legitimately remains:
 
@@ -826,9 +906,11 @@ What legitimately remains:
   - `Send`/`Sync` for the frozen executable;
   - the `unsafe` traits `StagedType`/`CopyType`/`RuntimeParam`/`RuntimeResult`/`ExternFn`/`Field`;
   - the opaque-iterator and chunked-iterator internals (thunks, `Box::from_raw`);
-  - `call_externN_unchecked`.
+  - `call_externN_unchecked`;
+  - byte views in bounds by construction: `long_data`, `own_value`, `PoolOwner`.
 - **The derive:** layout impls and the extern thunk.
-- **rust-lms-std:** allocation in `HostVec`/`svec_grow`; the push store past `len`.
+- **rust-lms-std:** allocation in `HostVec`/`svec_grow`; the push store past `len`;
+  a table's pool views (`PoolOwner`, `Entry::view`).
 - **arrow-lms:** the `trusted` promotion; `Send`/`Sync`.
 - **Tests:** counting `GlobalAlloc`s, and the tests whose point is calling an `unsafe fn`
   extern.
@@ -839,7 +921,7 @@ What legitimately remains:
 ```
 M0 ──► M1 ──► M2 ──► M3
               │
-              └────► M4 ──► M5 ──► M6
+              └────► M4 ──► M5 ──► M6 ──► M7
 ```
 
 - M0 comes first and stands alone: it is the soundness work.
@@ -873,6 +955,9 @@ What already fits:
   not affect it.
 - Record layouts are fully built before any record is wrapped, and every record field is
   `i64`/`f64`/`u64`, so H9/H10 (frozen layouts, `ZeroValid`) do not affect it.
+- M7 makes `RecordLayout` neither `Copy` nor `Clone`. sql-gen passes layouts by value
+  and keeps a packed key's layout while growing a copy into the group record: it passes
+  `&RecordLayout` instead, and keeps `layout.snapshot()` for the key.
 - Byte literals owned by the executable (M4) and plain `fn` `#[extern_fn]` targets (M5)
   only remove code.
 
@@ -886,7 +971,7 @@ What it needs, and where the plan now provides it:
 | row loop: `array.value_unchecked(i)` + `validity().is_valid(i)` per column at the same `i` | 4 per column read | M3.7 batch-scoped `Idx<'batch>` |
 | join locators: count extern + base extern + `ptr_offset(base, i)` + `load_field_unchecked` | 5 | M5.4 (done) extern returns `&[Locator]`, lent as `LentSlice`; `staged_iter` + typed field `get` |
 | `group_records_base` + `group_len` (pointer and length from separate calls) | `layout.record(ctx, base, g)` | M5.4 extern returns a record array (ptr, len, layout); not done: records with a run-time layout are not a `Slice<T>`, so this needs a record-array view in rust-lms-std |
-| `group_strings` returns a bare `*const ByteBuffer` (breaks G2) | `ByteView::from_parts` | M4.4 buffer table as a slice; checked `long_data` |
+| `group_strings` returns a bare `*const ByteBuffer` (breaks G2) | `ByteView::from_parts` | M4.4 buffer table as a slice; M7 a group's strings in its `ChainedTable`'s pool (`PoolView`), read unchecked; `from_parts(ctx, ..)` checks a stray view once |
 | `group_intern(…, out: *mut u128)` + stack slot `store`/`load_mut` | 3 | M5.5 (done) return value |
 | `#[unsafe(no_mangle)] pub extern "C"` on 15 externs | 15 | M5.1 (done) plain `fn` |
 

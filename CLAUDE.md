@@ -145,7 +145,10 @@ RUST_LMS_DEBUG_IR=1 cargo test -p rust-lms <name> -- --nocapture
   `targets[start..end]` — with a `// SAFETY:` naming that invariant; don't write a
   loop of unchecked reads where an iterator, `range` or a branded index does. Pointers are aligned by
   construction (`ptr_cast` only to no stricter alignment); a slice is `(ptr, len)`,
-  never a bare pointer.
+  never a bare pointer. A `ByteView` is valid by construction: a view of unknown
+  origin is checked once where it becomes a value (`ByteView::from_parts(ctx, ..)`,
+  `StagedPool::value`), never where its bytes are read; keep a table's strings in its
+  own pool (`PoolView`, `Entry::view`/`set_view`).
 - **`unsafe` is budgeted and documented** (docs/ref_unsafe.md). Every `unsafe` block
   and impl has a `// SAFETY:` comment (clippy `undocumented_unsafe_blocks`, an error
   in CI), and an `unsafe fn` wraps its operations in `unsafe {}`. Test/bench files
