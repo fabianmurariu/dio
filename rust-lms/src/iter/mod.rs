@@ -75,6 +75,7 @@ pub use slice_iter::{SliceCursor, SliceIter};
 pub use sorted::{IntersectBy, IntersectCursor, Lookahead, MergeBy, MergeCursor};
 pub use take::{Skip, SkipCursor, Take, TakeCursor};
 pub use take_while::{TakeWhile, TakeWhileCursor};
+pub(crate) use traits::Internal;
 pub use traits::{
     Close, Cursor, IndexedSource, IndexedStagedIterator, IntoStagedIterator, MinMax, StagedIterator,
 };

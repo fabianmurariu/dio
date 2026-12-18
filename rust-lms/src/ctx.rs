@@ -181,6 +181,40 @@ impl Ctx {
         v
     }
 
+    /// Bind a variable whose value `remat` emits wherever the variable is used, not
+    /// here: an iterator's item read where a closure reads it, so a filter on one side
+    /// of a `zip` loads the other side only for the items that pass. `fields` are
+    /// `(byte offset, shape, expression)`: a read of one of them emits only its
+    /// expression. See [`CompilationContext::defer_var`].
+    ///
+    /// # Safety
+    ///
+    /// As [`CompilationContext::defer_var`], for `remat` and each field: wherever the
+    /// variable is in scope, emitting it is valid and gives the value it would give
+    /// here. Each field's expression gives that field of `remat`'s value.
+    pub(crate) unsafe fn bind_deferred<T, F>(
+        &self,
+        remat: F,
+        fields: Vec<(usize, Shape, crate::staged::Remat)>,
+    ) -> Var<T>
+    where
+        T: StagedType + 'static,
+        F: Fn(&mut CompilationContext<'_>) -> Value<T> + 'static,
+    {
+        let v = self.alloc::<T>();
+        let id = v.id;
+        let deferred = crate::staged::Deferred {
+            shape: Shape::of::<T>(),
+            whole: Rc::new(move |ctx| Value::into_raw(remat(ctx))),
+            fields,
+        };
+        self.push(Box::new(move |ctx| {
+            // SAFETY: forwarded from the caller.
+            unsafe { ctx.defer_var(id, deferred) }
+        }));
+        v
+    }
+
     /// Bind an expression that **carries a Rust borrow**.
     ///
     /// [`bind`](Self::bind) cannot be used for these. Its expression is stored

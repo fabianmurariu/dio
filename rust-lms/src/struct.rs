@@ -228,6 +228,13 @@ where
     type Out = F::Out;
 
     fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
+        // A deferred variable's field is emitted alone (an iterator item's one side).
+        if let Some(id) = self.ptr.as_var(crate::iter::Internal) {
+            let (parent, field) = (Shape::of::<P::Out>(), Shape::of::<F::Out>());
+            if let Some(value) = ctx.deferred_field(id, parent, F::OFFSET, field) {
+                return Value::from_raw(value);
+            }
+        }
         match self.ptr.codegen(ctx).into_raw() {
             RawValue::Leaves(parent) => Value::from_raw(field_of::<F>(ctx, parent.as_slice())),
             RawValue::Scalar(base_ptr) => {

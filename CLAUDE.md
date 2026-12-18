@@ -121,7 +121,10 @@ RUST_LMS_DEBUG_IR=1 cargo test -p rust-lms <name> -- --nocapture
   is safe), `src/struct.rs` (`#[derive(StagedType)]`, `Field`, four field-access
   traits, `Owned<T>`).
 - **Iterators** (`src/iter/`) — push-based, fused: sources + combinators +
-  terminals. Prefer branchless terminals (`count_if`/`sum_if`) in hot loops.
+  terminals. Prefer branchless terminals (`count_if`/`sum_if`) in hot loops. A `zip`
+  of two random-access sides shares one counter, and its item is read where it is
+  used: `filter(|_, e| lt(e.second(), w)).map(|_, e| e.first())` loads `first` only
+  for items that pass (a deferred variable; it cannot be assigned).
 - **Optionals** — `StagedOpt` (`src/staged_opt.rs`, never materializes → control
   flow) vs `COption` (`src/option.rs`, FFI-safe, stored value).
 - **FFI** (`src/ffi.rs`, `#[extern_fn]`, `src/lend.rs`) — call plain Rust fns from a

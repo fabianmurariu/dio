@@ -781,7 +781,8 @@ Diagnosed from the IR and by A/B rebuilds:
   every `csr` case within −2% to +5% of base (window ±0.1%).
 - **graph_iter `slice_ffi` window** (+15–18%, open). The same eager `zip`, over two lent
   slices. A lend hands out an iterator, not an indexable slice, so there is no way yet
-  to filter on one and read the other lazily.
+  to filter on one and read the other lazily. **Fixed in M8**: `zip` reads each side
+  where it is used.
 - **group_count `u64_str/chained`** (+41% at 1M groups, open). The kernel is otherwise
   instruction for instruction the same; the cost is M4.3's two bounds traps in
   `ByteView::long_data` (buffer index < count, `offset + len` ≤ buffer length), taken
@@ -871,6 +872,72 @@ row also reads its validity (`null_count == 0`, a select) and the column's lengt
 compared once: the likely source of the few percent left on LLVM. `ffi_index` and
 `native` read the same rows through Arrow too, and are within noise or faster.
 
+### M8: A zip reads each side where it is used
+
+The `slice_ffi` window fix (M6's last open regression). `zip` of two random-access
+sides already shared one counter, but its step loaded both sides and handed the closure
+a `Var<ZipItem>`, a value already computed: a filter on `ts[j]` ran after `nbrs[j]` was
+loaded. LLVM often moves that load behind the branch; Cranelift never does. Now the item
+is read where a closure reads it, and the API is unchanged:
+
+```rust
+nbrs.zip(ts)
+    .filter(|_, e| lt(e.second(), WINDOW))   // loads ts[j]
+    .map(|_, e| e.first())                   // loads nbrs[j], kept edges only
+```
+
+- **Deferred variables.** `Ctx::bind_deferred(remat, fields)` binds a variable that holds
+  no backend value: `remat` is emitted again at each use
+  (`CompilationContext::defer_var`). The variable belongs to its scope like any other,
+  so a use after the step is the existing staging panic, never an emission where its
+  operands are undefined. A deferred variable cannot be assigned (a staging panic;
+  `ctx.var(e)` binds a copy).
+- **A field read emits only its field.** `fields` lists `(offset, shape, expression)`;
+  `LoadField` on a variable asks for its field first (`deferred_field`), through a sealed
+  `Staged::as_var` (the `Internal` token: only rust-lms's `Var`/`VarUse` answer). It has to
+  be the field alone: emitting both sides and letting the unused load die does not work,
+  because Cranelift's redundant-load pass replaces the map's `nbrs[j]` with the filter's
+  dead copy, which brings it back before the branch.
+- **Where it applies.** `SliceCursor::next_at` defers its element (a fresh copy of the
+  index; the slice it owns, borrowed for the whole loop, so nothing writes the
+  elements), and zip's shared-counter step defers the pair over its two sides. Every
+  `next_at` returns a fresh binding, so the pair reads nothing that is assigned later.
+  A side that is not a slice (a range, a `map`) is computed in the step as before; a
+  zip without random access on both sides pulls each side as before.
+- **The cost.** An item used several times is read at each use; LLVM and Cranelift
+  merge identical loads with no store between. An item used inside an inner loop is
+  read there on each pass: `ctx.bind(e.first())` before the loop reads it once.
+- **The csr window drops its `get_unchecked` loop.** It filtered `ts.get_unchecked(j)` and
+  mapped `targets.get_unchecked(j)` over a range, because an eager zip loaded both. It is
+  now `targets[start..end].zip(ts[start..end])` (two `subslice_unchecked`, the CSR
+  invariant), with the same filter and map as `slice_ffi`.
+- **`zip_lazy` was tried first** (a separate zip whose closures got a position and read
+  `e.second(ctx)`), to measure the gain before changing `zip`: −14% on Cranelift, the same
+  as M8, and removed.
+- **Tests:** `test_iter_zip_filters_on_one_side_and_reads_the_other`,
+  `test_iter_zip_item_read_in_several_places` (through `enumerate`, which binds the pair
+  whole), `test_iter_zip_item_cannot_be_assigned` (the staging panic). The optimised
+  Cranelift IR of the first is the hand-written loop: `ts[j]` before the branch,
+  `ids[j]` after it.
+
+Cost in `unsafe` (against M7): rust-lms +5 (`defer_var` and its call, `bind_deferred`,
+the slice cursor's deferred read, the zip's deferred pair); the bench's two
+`get_unchecked` reads become two `subslice_unchecked`, net 0. Ceiling: rust-lms 370.
+
+Benchmarks (`graph_iter/window`, criterion medians, 30 samples, under `caffeinate`,
+M7 (c03d327) and M8 run back to back):
+
+| window | Cranelift M7 | M8 | | LLVM M7 | M8 | |
+|---|---:|---:|---:|---:|---:|---:|
+| `slice_ffi`, power_law | 26.55 ms | 22.47 ms | −15.4% | 23.70 ms | 22.92 ms | −3.3% |
+| `slice_ffi`, uniform | 24.44 ms | 20.83 ms | −14.8% | 20.50 ms | 20.35 ms | −0.8% |
+
+`zip_dot` (`iter` bench, a zip whose closure reads both sides) is within ±1.2% on both
+backends. The csr window as a zip, measured in a later run against the same M7
+baseline: −8.5% (power_law) and −5.2% (uniform) on Cranelift, −8.6% and −4.3% on LLVM,
+while `native` moved −9.3% and +0.1% in that run: as fast as the `get_unchecked` loop,
+or a few percent faster.
+
 ## 6. Budget
 
 These are targets, recorded after each milestone. The library numbers count `unsafe`
@@ -887,14 +954,16 @@ no API of its own; the four `unsafe` in the graph_iter bench are R4's amendment,
 CSR invariant, which put back what M3 had removed at a cost (§5, M6).
 The M7 column adds the change from the M6 commit (ef3bbbc): +14, 0, +2, 0, −2: byte
 views checked where they are made instead of where they are read (§5, M7).
+The M8 column adds the change from the M7 commit (c03d327): +5, 0, 0, 0, 0: a zip's
+item read where it is used (§5, M8).
 
-| | today | after M0 | M1 | M2 | M3 | M4 | M5 | M6 | M7 | target |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| rust-lms src | 513 | 516 | 502 | 377 | 381 | 372 | 381 | 382 | 396 | ≤ 90 |
-| rust-lms-derive (templates) | 21 | 22 | 22 | 30 | 30 | 33 | 35 | 35 | 35 | ≤ 20 |
-| rust-lms-std src | 82 | 82 | 80 | 75 | 71 | 62 | 61 | 61 | 63 | ≤ 15 |
-| arrow-lms src | 61 | 61 | 62 | 56 | 58 | 55 | 55 | 55 | 55 | ≤ 10 |
-| all tests + benches | 360 | 370 | 370 | 362 | 221 | 122 | 70 | 71 | 69 | ≤ 20 |
+| | today | after M0 | M1 | M2 | M3 | M4 | M5 | M6 | M7 | M8 | target |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| rust-lms src | 513 | 516 | 502 | 377 | 381 | 372 | 381 | 382 | 396 | 401 | ≤ 90 |
+| rust-lms-derive (templates) | 21 | 22 | 22 | 30 | 30 | 33 | 35 | 35 | 35 | 35 | ≤ 20 |
+| rust-lms-std src | 82 | 82 | 80 | 75 | 71 | 62 | 61 | 61 | 63 | 63 | ≤ 15 |
+| arrow-lms src | 61 | 61 | 62 | 56 | 58 | 55 | 55 | 55 | 55 | 55 | ≤ 10 |
+| all tests + benches | 360 | 370 | 370 | 362 | 221 | 122 | 70 | 71 | 69 | 69 | ≤ 20 |
 
 What legitimately remains:
 
@@ -907,7 +976,9 @@ What legitimately remains:
   - the `unsafe` traits `StagedType`/`CopyType`/`RuntimeParam`/`RuntimeResult`/`ExternFn`/`Field`;
   - the opaque-iterator and chunked-iterator internals (thunks, `Box::from_raw`);
   - `call_externN_unchecked`;
-  - byte views in bounds by construction: `long_data`, `own_value`, `PoolOwner`.
+  - byte views in bounds by construction: `long_data`, `own_value`, `PoolOwner`;
+  - deferred variables (`defer_var`, `bind_deferred`): a zip's item read where it is
+    used, argued once in the slice cursor and once in the zip.
 - **The derive:** layout impls and the extern thunk.
 - **rust-lms-std:** allocation in `HostVec`/`svec_grow`; the push store past `len`;
   a table's pool views (`PoolOwner`, `Entry::view`).
@@ -921,7 +992,7 @@ What legitimately remains:
 ```
 M0 ──► M1 ──► M2 ──► M3
               │
-              └────► M4 ──► M5 ──► M6 ──► M7
+              └────► M4 ──► M5 ──► M6 ──► M7 ──► M8
 ```
 
 - M0 comes first and stands alone: it is the soundness work.

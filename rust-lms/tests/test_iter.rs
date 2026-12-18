@@ -425,6 +425,73 @@ fn test_iter_zip_stops_at_shorter_primary_through_combinator() {
 }
 
 #[test]
+fn test_iter_zip_filters_on_one_side_and_reads_the_other() {
+    for_each_backend(|mut compiler| {
+        let f = compiler.fun2(
+            "zip_window",
+            |ctx, ids: Var<SRef<Slice<u64>>>, ts: Var<SRef<Slice<u64>>>| {
+                ids.staged_iter()
+                    .zip(ts)
+                    .filter(|_, e| lt(e.second(), 10u64))
+                    .map(|_, e| e.first())
+                    .sum(ctx)
+            },
+        );
+        let compiled = compiler.compile(f).expect("compile failed");
+
+        let ids = [1u64, 2, 4, 8, 16];
+        let ts = [5u64, 50, 7, 70];
+        // Stops at the shorter: ids 1 and 4 pass.
+        assert_eq!(compiled.call(&ids[..], &ts[..]), 5);
+        assert_eq!(compiled.call(&ids[..], &[][..]), 0);
+    });
+}
+
+/// A zip's item is read where it is used, so it holds no value to overwrite.
+#[test]
+#[should_panic(expected = "cannot be assigned")]
+fn test_iter_zip_item_cannot_be_assigned() {
+    let mut compiler = Compiler::new();
+    let f = compiler.fun2(
+        "zip_assign",
+        |ctx, a: Var<SRef<Slice<i64>>>, b: Var<SRef<Slice<i64>>>| {
+            a.staged_iter().zip(b).for_each(ctx, |ctx, e| {
+                let copy = ctx.var(e);
+                ctx.store(copy, Pair::new(Const::<i64>::new(0), Const::<i64>::new(0))); // fine: a copy
+                ctx.store(e, Pair::new(Const::<i64>::new(0), Const::<i64>::new(0)));
+            });
+            Const::<()>::new(())
+        },
+    );
+    let _ = compiler.compile(f);
+}
+
+#[test]
+fn test_iter_zip_item_read_in_several_places() {
+    for_each_backend(|mut compiler| {
+        let f = compiler.fun2(
+            "zip_both",
+            |ctx, a: Var<SRef<Slice<i64>>>, b: Var<SRef<Slice<i64>>>| {
+                a.staged_iter()
+                    .zip(b)
+                    .enumerate()
+                    .filter(|_, e| lt(e.second().first(), e.second().second()))
+                    .filter(|_, e| ne(e.first(), 0u64))
+                    .map(|_, e| e.second().first() * e.second().second())
+                    .sum(ctx)
+            },
+        );
+        let compiled = compiler.compile(f).expect("compile failed");
+
+        // Positions 1 and 3 pass the first filter; 0 would too, but the second drops it.
+        assert_eq!(
+            compiled.call(&[1, 2, 5, 3][..], &[9, 4, 1, 10][..]),
+            2 * 4 + 3 * 10
+        );
+    });
+}
+
+#[test]
 fn test_iter_zip_element_wise_sum() {
     for_each_backend(|mut compiler| {
         // sum of (a[i] + b[i]) for all i

@@ -392,10 +392,28 @@ impl SigRefId {
 
 /// Backend variables holding one neutral [`Value`], one per leaf. Keeping the shape in
 /// the binding prevents scalar and leaf variables from being split across unrelated maps.
-#[derive(Clone, Copy)]
+///
+/// A [`Deferred`](VarValue::Deferred) variable holds no backend variable: its expression
+/// is emitted again wherever the variable is used (see [`CompilationContext::defer_var`]).
+#[derive(Clone)]
 pub(crate) enum VarValue {
     Scalar(VarHandle),
     Leaves(Inline<VarHandle>),
+    Deferred(std::rc::Rc<Deferred>),
+}
+
+/// Emits a deferred variable's value, or one of its fields, where it is used.
+pub(crate) type Remat = std::rc::Rc<dyn Fn(&mut CompilationContext<'_>) -> RawValue>;
+
+/// A variable emitted where it is used ([`CompilationContext::defer_var`]).
+pub(crate) struct Deferred {
+    /// The shape of the variable's type.
+    pub(crate) shape: Shape,
+    /// The whole value.
+    pub(crate) whole: Remat,
+    /// Fields that can be emitted alone, by byte offset and shape: a field read emits
+    /// only its own, not the rest of the value.
+    pub(crate) fields: Vec<(usize, Shape, Remat)>,
 }
 
 impl VarValue {
@@ -1200,7 +1218,7 @@ impl<'c> CompilationContext<'c> {
     /// against `T`, so a type whose [`Shape`] disagrees with its codegen fails at the
     /// variable boundary instead of reaching an unrelated scalar operation.
     pub(crate) fn resolve_var<T: StagedType>(&mut self, id: usize) -> RawValue {
-        let binding = *self.variables.get(&id).unwrap_or_else(|| {
+        let binding = self.variables.get(&id).cloned().unwrap_or_else(|| {
             panic!(
                 "staged variable {id} is used outside the scope that defines it: a `Var` \
                      bound inside a branch, loop body or block is only defined there"
@@ -1208,6 +1226,9 @@ impl<'c> CompilationContext<'c> {
         });
         let held_in_leaves = matches!(Shape::of::<T>(), Shape::Leaves(_));
         match binding {
+            VarValue::Deferred(deferred) if deferred.shape == Shape::of::<T>() => {
+                (deferred.whole)(self)
+            }
             VarValue::Scalar(var) if !held_in_leaves => RawValue::scalar(self.use_var(var)),
             VarValue::Leaves(vars) if held_in_leaves => {
                 let leaves: Vec<ValueId> = vars
@@ -1234,7 +1255,7 @@ impl<'c> CompilationContext<'c> {
         name: &'static str,
         reuse: bool,
     ) {
-        let existing = reuse.then(|| self.variables.get(&id).copied()).flatten();
+        let existing = reuse.then(|| self.variables.get(&id).cloned()).flatten();
         let types = leaf_types(shape);
         let leaves = value.all_leaves();
         assert_eq!(
@@ -1247,6 +1268,10 @@ impl<'c> CompilationContext<'c> {
         let binding = match (existing, value) {
             (Some(binding @ VarValue::Scalar(_)), RawValue::Scalar(_))
             | (Some(binding @ VarValue::Leaves(_)), RawValue::Leaves(_)) => binding,
+            (Some(VarValue::Deferred(..)), _) => panic!(
+                "staged variable {id} is read where it is used (an iterator's item) and \
+                 cannot be assigned: bind a copy with `ctx.var`"
+            ),
             (Some(_), _) => panic!("staged variable {id} changed shape"),
             (None, RawValue::Scalar(_)) => VarValue::Scalar(self.declare_var(types[0])),
             (None, RawValue::Leaves(_)) => {
@@ -1257,6 +1282,7 @@ impl<'c> CompilationContext<'c> {
         let vars = match &binding {
             VarValue::Scalar(var) => std::slice::from_ref(var).to_vec(),
             VarValue::Leaves(vars) => vars.as_slice().to_vec(),
+            VarValue::Deferred(..) => unreachable!("a deferred binding is never assigned"),
         };
         for (var, &leaf) in vars.into_iter().zip(leaves) {
             self.def_var(var, leaf);
@@ -1265,6 +1291,50 @@ impl<'c> CompilationContext<'c> {
             let depth = self.hoist_depth.unwrap_or(self.scope_depth);
             self.declared.push((id, depth));
         }
+    }
+
+    /// Bind variable `id` to `deferred`, emitted again wherever the variable is used
+    /// instead of once here. A field read ([`Self::deferred_field`]) emits only that
+    /// field's expression, so a filter on one side of a `zip` loads only that side.
+    ///
+    /// The variable belongs to the current scope like any other, so a use after the
+    /// scope ends is a staging panic, never an emission where `remat`'s operands are
+    /// undefined.
+    ///
+    /// # Safety
+    ///
+    /// Wherever `id` is in scope, emitting `remat` must be valid and give the value it
+    /// gives here: it reads only variables that nothing assigns while `id` is in scope,
+    /// and memory that nothing writes while it is.
+    pub(crate) unsafe fn defer_var(&mut self, id: usize, deferred: Deferred) {
+        let binding = VarValue::Deferred(std::rc::Rc::new(deferred));
+        if self.variables.insert(id, binding).is_none() {
+            let depth = self.hoist_depth.unwrap_or(self.scope_depth);
+            self.declared.push((id, depth));
+        }
+    }
+
+    /// Field `offset` of shape `field` of variable `id`, emitted alone, when `id` is
+    /// deferred with that field: `None` when the whole value must be emitted instead.
+    pub(crate) fn deferred_field(
+        &mut self,
+        id: usize,
+        parent: Shape,
+        offset: usize,
+        field: Shape,
+    ) -> Option<RawValue> {
+        let Some(VarValue::Deferred(deferred)) = self.variables.get(&id) else {
+            return None;
+        };
+        if deferred.shape != parent {
+            return None;
+        }
+        let remat = deferred
+            .fields
+            .iter()
+            .find(|&&(o, shape, _)| o == offset && shape == field)
+            .map(|(_, _, remat)| remat.clone())?;
+        Some(remat(self))
     }
 
     /// Emit `body` as a scope that need not run to its end on every path out of it (a
@@ -1512,6 +1582,14 @@ pub trait Staged {
 
     /// Generate the code for this computation, consuming it.
     fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out>;
+
+    /// The staged variable this expression is, if it is one: how a field read reaches
+    /// a deferred variable's field without emitting the rest of it. Sealed: only
+    /// rust-lms's `Var` answers.
+    #[doc(hidden)]
+    fn as_var(&self, _: crate::iter::Internal) -> Option<usize> {
+        None
+    }
 }
 
 /// A [`Staged`] expression behind a box: `Box<dyn DynStaged<O>>` is a `Staged<Out = O>`
@@ -1651,6 +1729,10 @@ impl<T: StagedType> Staged for Var<T> {
     fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         Value::from_raw(ctx.resolve_var::<T>(self.id))
     }
+
+    fn as_var(&self, _: crate::iter::Internal) -> Option<usize> {
+        Some(self.id)
+    }
 }
 
 impl<T: StagedType> Staged for VarUse<T> {
@@ -1658,6 +1740,10 @@ impl<T: StagedType> Staged for VarUse<T> {
 
     fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
         Value::from_raw(ctx.resolve_var::<T>(self.id))
+    }
+
+    fn as_var(&self, _: crate::iter::Internal) -> Option<usize> {
+        Some(self.id)
     }
 }
 

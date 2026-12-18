@@ -1,8 +1,10 @@
 //! Zip combinator — pairs elements from two sources at the same index.
 
 use crate::iter::traits::Internal;
+use crate::staged::Remat;
 use crate::types::IntCmp;
 use rust_lms_derive::StagedType;
+use std::rc::Rc;
 
 use crate::{
     ctx::Ctx,
@@ -332,7 +334,7 @@ where
                 // SAFETY: as above.
                 let (y, cb) = unsafe { self.b.next_at(ctx, pos, Internal) };
                 ctx.store(pos, add(pos, 1u64));
-                (ctx.bind(Pair::new(x, y)), (ca, cb))
+                (lazy_pair(ctx, x, y), (ca, cb))
             }
             None => {
                 // `a` first: if `b` is then exhausted, `a`'s element is dropped,
@@ -358,8 +360,35 @@ where
         let (x, ca) = unsafe { self.a.next_at(ctx, index, Internal) };
         // SAFETY: as above.
         let (y, cb) = unsafe { self.b.next_at(ctx, index, Internal) };
-        (ctx.bind(Pair::new(x, y)), (ca, cb))
+        (lazy_pair(ctx, x, y), (ca, cb))
     }
+}
+
+/// The pair of two sides read at one index, built where it is used: a closure that
+/// reads one field emits only that side's read. A side read where it is used (a
+/// slice's element) is then loaded only on the paths that read it.
+fn lazy_pair<A, B>(ctx: &Ctx, x: Var<A>, y: Var<B>) -> Var<ZipItem<A, B>>
+where
+    A: CopyType + 'static,
+    B: CopyType + 'static,
+{
+    let side = |offset, shape, var: Remat| (offset, shape, var);
+    let fields = vec![
+        side(
+            ZipItemType::__field_first::<A, B>::OFFSET,
+            Shape::of::<A>(),
+            Rc::new(move |cc| Value::into_raw(x.codegen(cc))),
+        ),
+        side(
+            ZipItemType::__field_second::<A, B>::OFFSET,
+            Shape::of::<B>(),
+            Rc::new(move |cc| Value::into_raw(y.codegen(cc))),
+        ),
+    ];
+    // SAFETY: the pair and its fields read no memory, only `x` and `y`, which every
+    // `next_at` binds fresh for this step (`ctx.bind`, or a deferred read) and nothing
+    // assigns; field `first` is `x` and `second` is `y`.
+    unsafe { ctx.bind_deferred(move |cc| Pair::new(x, y).codegen(cc), fields) }
 }
 
 impl<I, S> IndexedStagedIterator for Zip<I, S>

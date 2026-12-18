@@ -467,7 +467,13 @@ let total = slice.staged_iter()
   implement `IndexedStagedIterator`/`IndexedSource`, which unlocks `zip`.
 - **Combinators** wrap the consumer before handing it upstream — they introduce
   `if_then`s, never new loops: `map`, `filter`, `filter_map`, `scan` (stateful),
-  `take_while`, `skip_while`, `zip`.
+  `take_while`, `skip_while`, `zip`. A `zip` of two random-access sides (slices,
+  lent slices, ranges) shares one counter, and its item is a *deferred* variable: each
+  use emits only the fields it reads, where it reads them
+  (`CompilationContext::defer_var`; `LoadField` asks for its field alone). A filter
+  on one side therefore loads the other only for the items that pass, the loop a
+  hand-written zip would be. The item is in scope for its step only, like any
+  variable, and cannot be assigned (bind a copy with `ctx.var`).
 - **Terminals** drive `for_each`: eager reductions `sum`/`count`/`min`/`max`/`fold`,
   the branchless `sum_if`/`count_if` (predicated add via `select` instead of a
   data-dependent branch — keeps the loop vectorizable), and the short-circuiting

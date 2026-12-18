@@ -244,20 +244,19 @@ impl Nbrs for Csr {
         edges.staged_iter()
     }
 
-    /// Filters on `ts` first and reads `targets` only for an edge that passes, as a
-    /// hand-written loop would: a `zip` of the two would load both for every edge.
+    /// A `zip` reads each side where it is used: the filter loads `ts[j]`, and the map
+    /// loads `targets[j]` only for an edge that passes, as a hand-written loop would.
     fn window_nbrs(&self, ctx: &Ctx, n: Var<u64>) -> impl StagedIterator<Item = u64> + '_ {
         let (start, end) = self.bounds(ctx, n);
-        let (targets, ts) = (self.targets, self.ts);
-        range(start, end)
-            .filter(move |_, j| {
-                // SAFETY: `j` is in a CSR range, below `ts.len()` (`bounds`).
-                lt(unsafe { ts.get_unchecked(j) }, WINDOW)
-            })
-            .map(move |_, j| {
-                // SAFETY: as above, below `targets.len()`.
-                unsafe { targets.get_unchecked(j) }
-            })
+        // SAFETY: a CSR range: `start <= end <= targets.len()` (`bounds`).
+        let edges = ctx.bind(unsafe { self.targets.subslice_unchecked(start, end) });
+        // SAFETY: as above, `ts` has one entry per edge.
+        let ts = ctx.bind(unsafe { self.ts.subslice_unchecked(start, end) });
+        edges
+            .staged_iter()
+            .zip(ts)
+            .filter(|_, e| lt(e.second(), WINDOW))
+            .map(|_, e| e.first())
     }
 }
 

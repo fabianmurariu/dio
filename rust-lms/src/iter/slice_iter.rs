@@ -17,7 +17,7 @@ use crate::{
     label::Label,
     num::{add, ge},
     slice::{SliceGetUnchecked, SliceLen, SliceOps, TrustedSliceType, UncheckedSliceOps},
-    staged::{LifetimeErased, Staged, Var, VarUse},
+    staged::{CompilationContext, LifetimeErased, Staged, Var, VarUse},
     types::{CopyType, StagedType},
 };
 
@@ -158,9 +158,25 @@ where
         Some(self.len)
     }
 
+    /// The element is read where it is used, not here: a `zip` filtering on its other
+    /// side loads this one only for the items that pass.
     unsafe fn next_at(self, ctx: &Ctx, index: Var<u64>, _: Internal) -> (Var<T>, ()) {
-        // SAFETY: forwarded from the caller (`index < len`).
-        (unsafe { self.load(ctx, index) }, ())
+        // A copy: the caller's index (a zip's counter) moves on after this step.
+        let at = ctx.bind(index);
+        let slice = self.slice.id;
+        let read = move |cc: &mut CompilationContext<'_>| {
+            let slice = Var::<<VarUse<R> as LifetimeErased>::ErasedOut>::new(slice);
+            // SAFETY: `at < len` (the caller), and `len` is this slice's own length.
+            unsafe { slice.use_once().get_unchecked(at) }.codegen(cc)
+        };
+        // SAFETY: `read` is emitted again at each use, while the item is in scope:
+        // - `at` is bound here and never assigned; `slice` was bound once when the
+        //   cursor opened, and the cursor owns it, so nothing assigns it;
+        // - `at < len` holds wherever the item is in scope, as it does here;
+        // - the cursor borrows the slice for the whole loop, so nothing writes the
+        //   elements meanwhile (a shared slice is read-only, a unique one is held here).
+        let elem = unsafe { ctx.bind_deferred(read, Vec::new()) };
+        (elem, ())
     }
 }
 
