@@ -10,7 +10,7 @@
 //! [`FfiValidity`] is an Arrow array's validity: a bitmap of valid rows and the null
 //! count. With no nulls the bitmap is empty and never read.
 
-use std::{fmt, sync::Arc};
+use std::fmt;
 
 use arrow::buffer::NullBuffer;
 use rust_lms::prelude::*;
@@ -48,7 +48,9 @@ mod word {
 }
 
 /// A bitmap word: `u8`, `u16`, `u32`, `u64` or `u128`.
-pub trait BitmapWord: Int + StagedType<RuntimeValue = Self> + word::Sealed {
+pub trait BitmapWord:
+    Int + StagedType<RuntimeValue = Self> + Send + Sync + 'static + word::Sealed
+{
     /// `log2(Self::BITS)`: the shift from a bit to its word.
     const SHIFT: u64;
 }
@@ -132,7 +134,8 @@ impl<W: BitmapWord> RawBitmap<W> {
 }
 
 /// A run of bits a kernel reads as a [`Bitmap`]: bits `bit_offset..bit_offset + bit_len`
-/// of its words, least significant bit first. It owns its words, so a kernel given
+/// of its words, least significant bit first. It holds its words ([`SharedValues`]: its
+/// own, or borrowed from a cart it keeps alive, never copied), so a kernel given
 /// `&FfiBitmap<W>` reads them for as long as the call borrows it.
 #[repr(C)]
 #[derive(Clone, StagedType)]
@@ -140,7 +143,7 @@ impl<W: BitmapWord> RawBitmap<W> {
 pub struct FfiBitmap<W: BitmapWord> {
     /// What a kernel reads: the first field, at the bitmap's address.
     raw: RawBitmap<W>,
-    words: Arc<[W]>,
+    words: SharedValues<W>,
 }
 
 impl<W: BitmapWord> fmt::Debug for FfiBitmap<W> {
@@ -155,24 +158,25 @@ impl<W: BitmapWord> FfiBitmap<W> {
     /// # Panics
     ///
     /// If `words` does not hold them.
-    pub fn new(words: impl Into<Arc<[W]>>, bit_offset: usize, bit_len: usize) -> Self {
+    pub fn new(words: impl Into<SharedValues<W>>, bit_offset: usize, bit_len: usize) -> Self {
         let words = words.into();
         Self {
-            raw: RawBitmap::new(&words, bit_offset, bit_len),
+            raw: RawBitmap::new(words.get(), bit_offset, bit_len),
             words,
         }
     }
 
-    /// Every bit of `words`, from bit 0.
-    pub fn from_words(words: impl Into<Arc<[W]>>) -> Self {
+    /// Every bit of `words`, from bit 0. Words borrowed from host data are given with
+    /// the data's owner: `FfiBitmap::from_words(SharedValues::project(owner, |o| o.words()))`.
+    pub fn from_words(words: impl Into<SharedValues<W>>) -> Self {
         let words = words.into();
-        let bits = words.len() << W::SHIFT;
+        let bits = words.get().len() << W::SHIFT;
         Self::new(words, 0, bits)
     }
 
     /// No bits.
     pub fn empty() -> Self {
-        Self::from_words([])
+        Self::from_words(SharedValues::empty())
     }
 
     /// How many bits.
@@ -187,7 +191,7 @@ impl<W: BitmapWord> FfiBitmap<W> {
     /// Bit `i` of the run, read on the host; `None` past it.
     pub fn get(&self, i: usize) -> Option<bool> {
         let bit = self.raw.bit_offset as usize + i;
-        (i < self.len()).then(|| self.words[bit >> W::SHIFT].bit(bit & ((1 << W::SHIFT) - 1)))
+        (i < self.len()).then(|| self.words.get()[bit >> W::SHIFT].bit(bit & ((1 << W::SHIFT) - 1)))
     }
 }
 
@@ -547,11 +551,11 @@ mod tests {
     fn runs<W: BitmapWord>(words: &[W]) -> Vec<FfiBitmap<W>> {
         let bits = words.len() << W::SHIFT;
         let word = 1usize << W::SHIFT;
-        let mut runs = vec![FfiBitmap::from_words(words), FfiBitmap::empty()];
+        let mut runs = vec![FfiBitmap::from_words(words.to_vec()), FfiBitmap::empty()];
         for offset in [0, 3, word - 1, word + 5].into_iter().filter(|&o| o < bits) {
             let lens = [0, 1, word - 3, word, bits - offset - 1, bits - offset];
             for len in lens.into_iter().filter(|&len| offset + len <= bits) {
-                runs.push(FfiBitmap::new(words, offset, len));
+                runs.push(FfiBitmap::new(words.to_vec(), offset, len));
             }
         }
         runs
@@ -680,7 +684,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "bits 30..34 are past the 32 bits given")]
     fn a_bitmap_holds_its_bits() {
-        FfiBitmap::<u32>::new([0u32], 30, 4);
+        FfiBitmap::<u32>::new(vec![0u32], 30, 4);
     }
 
     /// Every bit of a run starting mid-word, in words of every width, against the
@@ -700,7 +704,7 @@ mod tests {
                 );
                 let compiled = compiler.compile(f).expect("compile");
                 for offset in [0, 3, 8, 13] {
-                    let bitmap = FfiBitmap::<W>::new(words, offset, bits - offset);
+                    let bitmap = FfiBitmap::<W>::new(words.to_vec(), offset, bits - offset);
                     for i in 0..bits - offset {
                         let bit = compiled.call(&bitmap, i as u64);
                         assert_eq!(bit, host_bit(offset + i), "offset {offset}, bit {i}");

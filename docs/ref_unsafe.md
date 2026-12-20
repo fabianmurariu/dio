@@ -938,6 +938,90 @@ baseline: −8.5% (power_law) and −5.2% (uniform) on Cranelift, −8.6% and �
 while `native` moved −9.3% and +0.1% in that run: as fast as the `get_unchecked` loop,
 or a few percent faster.
 
+### M9: Spilled entries keep their table's pool
+
+Found while porting db4 to this branch (2026-12-19). M7 keeps a table's strings in its
+own pool, and a spill leaves that pool alone, so spilled records still point into it.
+But `into_spilled` dropped the pool, and `StagedRun` gave no way to read a `PoolView`:
+a capped table with string keys spilled records whose strings no one could read. db4's
+partitioned group-by (`relational/jit_stage7_m4.md`) is exactly that table.
+
+- **`Spilled` owns the pool.** `into_spilled` moves the table's pool into the `Spilled`
+  it returns, then points every run's head at the pool's table (`buffers`, `nbuf`).
+  This happens only there, once the pool is final, because a pool's table moves while
+  a kernel is still appending.
+- **`SpilledEntry`.** `StagedRun::for_each` hands out a `SpilledEntry`: the record
+  (`RecordRef`, by `Deref`), its `hash()`, and `view(ctx, PoolView<K>)`, which reads the
+  view against the run's pool with no check. That read is the one new `unsafe`, argued
+  as `Entry::view` is: only `set_view` writes the field, with a view the table's pool
+  made, and a spill copies it unchanged into the pool's new owner.
+- **`ReadEntry`.** A trait with `get` and `view`, implemented by `Entry` and
+  `SpilledEntry`, so a caller reads keys the same way from a table and from a run.
+- **The table's pool, for output.** `StagedTable::pool` is public, and
+  `ChainedTable::into_pool` gives the pool to the host. A kernel that writes its output
+  strings through the table's pool needs no second copy of an entry's string:
+  `copy_in` finds a value read from the pool already there and returns its view. The
+  host then takes the pool for its output with `into_pool`.
+- **Tests:** `string_keys_spill_with_their_pool_and_merge_back` (`tests/table.rs`). Keys
+  of three length classes, 5000-byte ones among them, are counted at caps 1, 4 and none,
+  so the pool's table moves while the first kernel runs. Each partition is merged into
+  a new table from its spilled entries' views, and the host reads the merged keys
+  through `into_pool`. The merge also copies every key into its table's pool again and
+  asserts that the view comes back unchanged. Mutations caught: `into_spilled` dropping
+  the pool (SIGSEGV), and `copy_in` always copying (the assert's trap).
+- Only Cranelift was run locally (no LLVM 22 on the machine); CI runs both backends.
+
+Cost in `unsafe` (against M8): rust-lms-std +1 (`SpilledEntry::view`). Ceiling:
+rust-lms-std 60.
+
+### M10: Descriptors hold what they borrow (`SharedValues`, `SharedSlice`)
+
+Found while porting db4 to this branch (2026-12-19). M4.5 made `FfiBitmap` own its
+words as an `Arc<[W]>`, so a bitmap kept in host data (db4's per-layer sets of nodes,
+in memory-mapped statistics) had to be copied into one on every `PreparedGraph`: a
+copy per layer of every entry's bit, where a prepare should cost nothing per entry. And
+db4's other descriptors (`FfiSlice`s into segment columns) still relied on a lock the
+caller held, read through `unsafe`.
+
+- **`SharedValues<X>` (rust-lms `shared`).** A slice borrowed from a **cart**, an `Arc`
+  of any host value, which it holds, as [`yoke`](https://docs.rs/yoke) does (and through
+  it: `Yoke<&'static [X], ErasedArcCart>`). It is made only by *projecting* the cart
+  (`project(cart, |c| &c.column)`), with a function that must work for every borrow of
+  the cart, so the slice can borrow from the cart and nothing else. A clone is a
+  reference count; the values never move or change while a clone lives. Also from a
+  `Vec<X>` or an `Arc<[X]>`, and `map` takes a part under the same cart.
+- **`SharedSlice<T>`.** An `FfiSlice<T>` first, then the `SharedValues` it describes.
+  A kernel takes it by reference, alone or as a field, and reads it as `SRef<Slice<T>>`
+  with `SharedSlice::values`, safely: the one `unsafe` (`assume_shared`) is in that
+  function, argued once.
+- **`FfiBitmap` holds `SharedValues<W>`**, not `Arc<[W]>`: words borrowed from host data
+  are given with their owner and never copied. `BitmapWord` is `Send + Sync + 'static`.
+- **The derive** gives a struct with a non-`Copy` field no `CopyType` instead of a
+  compile error (`for<'__copy>` on each field's bound, as on `Self`), so a plain
+  descriptor can hold `SharedSlice` fields.
+- **The cart's contract.** An `Arc` lends only `&C`, so its contents do not change,
+  unless `C` has interior mutability over the projected memory, which a cart must not
+  have. A file mapped into a cart is assumed unchanged while mapped: changing a
+  database's files under it is outside what this guards, as for any database.
+- **Tests:** `rust-lms/tests/test_shared.rs`, with no `unsafe`: a CSR descriptor of two
+  projections of one cart, read by a kernel after the host dropped its own handle, then
+  through a clone after the original is dropped; a `map`ped part, owned values, and
+  the empty slice. arrow-lms's bitmap tests pass words as `Vec`s.
+
+Cost in `unsafe` (against M9): rust-lms +1 (`SharedSlice::values`). The `unsafe` in
+yoke is not counted. Ceiling: rust-lms 371. In exchange db4 reads segment data with no
+`unsafe` and no lock argument.
+
+**Host structs branded by layout (rust-lms-std).** `LayoutBrand { id, stride }`, from
+`RecordLayout::brand`, is what a host struct holding records of a layout carries for its
+kernel to check on entry, `RecordLayout::check_brand(ctx, brand, what)` (a trap on
+mismatch), as `ChainedTable`'s head does for its entries. db4's block writer and sealed
+block carry one in a `repr(C)` head, so a kernel takes them as `&mut BlockWriter` /
+`&Block` and wraps their header only after the check. `check_brand` takes the brand by
+value, so it adds no `unsafe`: the one read of the head is the caller's, beside its read
+of the header. Since a brand is unique per layout, a layout two kernels share (a partial
+group-by's and its merge's) is built once and shared, not rebuilt equal.
+
 ## 6. Budget
 
 These are targets, recorded after each milestone. The library numbers count `unsafe`
@@ -956,14 +1040,18 @@ The M7 column adds the change from the M6 commit (ef3bbbc): +14, 0, +2, 0, −2:
 views checked where they are made instead of where they are read (§5, M7).
 The M8 column adds the change from the M7 commit (c03d327): +5, 0, 0, 0, 0: a zip's
 item read where it is used (§5, M8).
+The M9 column adds the change from the M8 commit (8705873): 0, 0, +1, 0, 0: a spilled
+entry's string read from its run's pool (§5, M9).
+The M10 column adds the change from M9: +1, 0, 0, 0, 0: a shared slice read by a kernel
+(§5, M10).
 
-| | today | after M0 | M1 | M2 | M3 | M4 | M5 | M6 | M7 | M8 | target |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| rust-lms src | 513 | 516 | 502 | 377 | 381 | 372 | 381 | 382 | 396 | 401 | ≤ 90 |
-| rust-lms-derive (templates) | 21 | 22 | 22 | 30 | 30 | 33 | 35 | 35 | 35 | 35 | ≤ 20 |
-| rust-lms-std src | 82 | 82 | 80 | 75 | 71 | 62 | 61 | 61 | 63 | 63 | ≤ 15 |
-| arrow-lms src | 61 | 61 | 62 | 56 | 58 | 55 | 55 | 55 | 55 | 55 | ≤ 10 |
-| all tests + benches | 360 | 370 | 370 | 362 | 221 | 122 | 70 | 71 | 69 | 69 | ≤ 20 |
+| | today | after M0 | M1 | M2 | M3 | M4 | M5 | M6 | M7 | M8 | M9 | M10 | target |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| rust-lms src | 513 | 516 | 502 | 377 | 381 | 372 | 381 | 382 | 396 | 401 | 401 | 402 | ≤ 90 |
+| rust-lms-derive (templates) | 21 | 22 | 22 | 30 | 30 | 33 | 35 | 35 | 35 | 35 | 35 | 35 | ≤ 20 |
+| rust-lms-std src | 82 | 82 | 80 | 75 | 71 | 62 | 61 | 61 | 63 | 63 | 64 | 64 | ≤ 15 |
+| arrow-lms src | 61 | 61 | 62 | 56 | 58 | 55 | 55 | 55 | 55 | 55 | 55 | 55 | ≤ 10 |
+| all tests + benches | 360 | 370 | 370 | 362 | 221 | 122 | 70 | 71 | 69 | 69 | 69 | 69 | ≤ 20 |
 
 What legitimately remains:
 
@@ -979,9 +1067,11 @@ What legitimately remains:
   - byte views in bounds by construction: `long_data`, `own_value`, `PoolOwner`;
   - deferred variables (`defer_var`, `bind_deferred`): a zip's item read where it is
     used, argued once in the slice cursor and once in the zip.
+  - a shared slice read by a kernel (`SharedSlice::values`): the descriptor holds the
+    cart its slice was projected from.
 - **The derive:** layout impls and the extern thunk.
 - **rust-lms-std:** allocation in `HostVec`/`svec_grow`; the push store past `len`;
-  a table's pool views (`PoolOwner`, `Entry::view`).
+  a table's pool views (`PoolOwner`, `Entry::view`, `SpilledEntry::view`).
 - **arrow-lms:** the `trusted` promotion; `Send`/`Sync`.
 - **Tests:** counting `GlobalAlloc`s, and the tests whose point is calling an `unsafe fn`
   extern.
@@ -992,7 +1082,7 @@ What legitimately remains:
 ```
 M0 ──► M1 ──► M2 ──► M3
               │
-              └────► M4 ──► M5 ──► M6 ──► M7 ──► M8
+              └────► M4 ──► M5 ──► M6 ──► M7 ──► M8 ──► M9 ──► M10
 ```
 
 - M0 comes first and stands alone: it is the soundness work.

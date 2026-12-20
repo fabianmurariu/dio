@@ -566,8 +566,11 @@ pub fn derive_staged_type(input: TokenStream) -> TokenStream {
         if let Some(wc) = trusted_where_clause {
             preds.extend(wc.predicates.iter().map(|p| quote! { #p }));
         }
+        // `for<'__copy>`, as for `Self`: a field that is not `Copy` (a descriptor that
+        // owns what it points at, say) leaves the struct without `CopyType` instead of
+        // being a compile error.
         for ty in &staged_types {
-            preds.push(quote! { #ty: ::rust_lms::types::CopyType });
+            preds.push(quote! { for<'__copy> #ty: ::rust_lms::types::CopyType });
         }
         quote! { where #(#preds),* }
     };

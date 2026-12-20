@@ -142,11 +142,11 @@ impl Counts {
                           table: Var<SRefMut<Opaque<ChainedTable>>>| {
                         let table = StagedTable::new(ctx, layout, table, insert);
                         let run = StagedRun::new(ctx, layout, run);
-                        run.for_each(ctx, |ctx, record, hash| {
+                        run.for_each(ctx, |ctx, record| {
                             let k = record.get(ctx, key);
                             let e = table.find_or_insert(
                                 ctx,
-                                hash,
+                                record.hash(),
                                 |ctx, e| ctx.bind(eq(e.get(ctx, key), k)),
                                 |ctx, e| {
                                     e.set(ctx, key, k);
@@ -352,6 +352,139 @@ fn string_keys_live_in_a_pool() {
             assert_eq!(pair[1], counts[key], "{key}");
         }
     });
+}
+
+/// String keys across spills: a capped table copies each new key into its pool, spills
+/// often, and hands the pool over with the spilled entries (`into_spilled`). A second
+/// kernel reads each partition's keys back from that pool (`SpilledEntry::view`) and
+/// merges them into a table of its own, whose pool the host then takes (`into_pool`) to
+/// read the keys. Keys of 5000 bytes, copied again whenever a spill emptied the table,
+/// fill several of the pool's 64 KiB blocks, so its table grows and moves while the
+/// first kernel runs. The merge also copies every key into the
+/// merged table's pool once more (`StagedTable::pool`): a value already there is not
+/// copied again, so the view comes back as it was.
+#[test]
+fn string_keys_spill_with_their_pool_and_merge_back() {
+    let words: Vec<String> = (0..24)
+        .map(|i| match i % 3 {
+            0 => format!("k{i}"),
+            1 => format!("a long key that differs only at the end: {i:03}"),
+            _ => format!("{}{i:03}", "x".repeat(5000)),
+        })
+        .collect();
+    let rows: Vec<&str> = (0..300).map(|i| words[(i * 7) % 24].as_str()).collect();
+    let mut source = BytesPool::new();
+    let views: Vec<u128> = rows.iter().map(|r| source.append(r.as_bytes())).collect();
+    let mut want: HashMap<&str, u64> = HashMap::new();
+    for r in &rows {
+        *want.entry(r).or_default() += 1;
+    }
+
+    let mut layout = EntryLayout::new();
+    let text = layout.pool_view::<Binary>();
+    let count = layout.field::<u64>();
+    let layout = &layout;
+    // The length and first four bytes: long keys collide on purpose.
+    let hash = |ctx: &Ctx, view: Var<u128>| hash_word(ctx, SEED, int_cast::<u64, u128, _>(view));
+    for cap in [1, 4, usize::MAX] {
+        for_each_backend(|mut compiler| {
+            let insert = compiler.extern_fn::<ChainedTableInsertExtern>();
+            let new_block = compiler.extern_fn::<BytesPoolNewBlockExtern<ChainedTable>>();
+            let count_kernel = compiler.fun3(
+                "count",
+                move |ctx,
+                      rows: Var<SRef<Slice<u128>>>,
+                      source: Var<SRef<Slice<ByteBuffer>>>,
+                      table: Var<SRefMut<Opaque<ChainedTable>>>| {
+                    let table =
+                        StagedTable::new(ctx, layout, table, insert).with_pool(ctx, new_block);
+                    rows.staged_iter().for_each(ctx, |ctx, view| {
+                        let s = ByteView::<Binary>::from_parts(ctx, view, source);
+                        let e = table.find_or_insert(
+                            ctx,
+                            hash(ctx, view),
+                            |ctx, e| e.view(ctx, text).bytes_eq(ctx, s),
+                            |ctx, e| {
+                                e.set_view(ctx, text, s);
+                                e.set(ctx, count, ctx.var(0u64));
+                            },
+                        );
+                        e.set(ctx, count, ctx.bind(add(e.get(ctx, count), 1u64)));
+                    });
+                    table.len(ctx)
+                },
+            );
+            let count_kernel = compiler.compile(count_kernel).expect("compile");
+            let mut table = ChainedTable::with_cap(layout, cap);
+            count_kernel
+                .as_fn()
+                .call(&views, source.buffers(), &mut table);
+            let spilled = table.into_spilled();
+            // The merge on every backend, whichever counted.
+            for_each_backend(|mut compiler| {
+                let insert = compiler.extern_fn::<ChainedTableInsertExtern>();
+                let new_block = compiler.extern_fn::<BytesPoolNewBlockExtern<ChainedTable>>();
+                let merge_kernel = compiler.fun4(
+                    "merge",
+                    move |ctx,
+                          run: Var<SRef<Opaque<SpilledRun>>>,
+                          mut keys: Var<SRefMut<Slice<u128>>>,
+                          mut counts: Var<SRefMut<Slice<u64>>>,
+                          table: Var<SRefMut<Opaque<ChainedTable>>>| {
+                        let table =
+                            StagedTable::new(ctx, layout, table, insert).with_pool(ctx, new_block);
+                        StagedRun::new(ctx, layout, run).for_each(ctx, |ctx, record| {
+                            let s = record.view(ctx, text);
+                            let e = table.find_or_insert(
+                                ctx,
+                                record.hash(),
+                                |ctx, e| e.view(ctx, text).bytes_eq(ctx, s),
+                                |ctx, e| {
+                                    e.set_view(ctx, text, s);
+                                    e.set(ctx, count, ctx.var(0u64));
+                                },
+                            );
+                            let merged = add(e.get(ctx, count), record.get(ctx, count));
+                            e.set(ctx, count, ctx.bind(merged));
+                        });
+                        let at = ctx.var(0u64);
+                        table.for_each(ctx, |ctx, e| {
+                            let s = e.view(ctx, text);
+                            let again = table.pool().copy_in(ctx, s);
+                            ctx.emit(assert(
+                                eq(again, s.view()),
+                                "an entry's string is copied again",
+                            ));
+                            ctx.bind(keys.reborrow().set(at, again));
+                            ctx.bind(counts.reborrow().set(at, e.get(ctx, count)));
+                            ctx.store(at, add(at, 1u64));
+                        });
+                        table.len(ctx)
+                    },
+                );
+                let merge_kernel = compiler.compile(merge_kernel).expect("compile");
+                let mut got: HashMap<String, u64> = HashMap::new();
+                for run in spilled.runs() {
+                    let mut merged = ChainedTable::new(layout);
+                    let mut keys = vec![0u128; run.len()];
+                    let mut counts = vec![0u64; run.len()];
+                    let len = merge_kernel
+                        .as_fn()
+                        .call(run, &mut keys, &mut counts, &mut merged);
+                    let pool = merged.into_pool();
+                    for (&view, &n) in keys.iter().zip(&counts).take(len as usize) {
+                        let key = pool
+                            .value::<Binary>(view)
+                            .expect("a view of the merged pool");
+                        let key = String::from_utf8(key.bytes().to_vec()).unwrap();
+                        assert!(got.insert(key, n).is_none(), "a key in two partitions");
+                    }
+                }
+                let got: HashMap<&str, u64> = got.iter().map(|(k, &n)| (k.as_str(), n)).collect();
+                assert_eq!(got, want, "cap {cap}");
+            });
+        });
+    }
 }
 
 /// `hash_word` is the folded multiply of the hash and word xor-ed, by the spreading

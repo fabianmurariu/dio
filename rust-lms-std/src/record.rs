@@ -251,6 +251,41 @@ impl RecordLayout {
     }
 }
 
+/// What a host struct holding records of a layout carries for a kernel to check on
+/// entry, before it reads any record through the layout's tokens: the layout's brand and
+/// its stride ([`RecordLayout::brand`], [`RecordLayout::check_brand`]). With both equal,
+/// the kernel's field offsets are the records', and every field it reads is inside one.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, StagedType)]
+pub struct LayoutBrand {
+    #[staged(u64)]
+    id: u64,
+    #[staged(u64)]
+    stride: u64,
+}
+
+impl RecordLayout {
+    /// This layout's brand, for a host struct of its records to carry.
+    pub fn brand(&self) -> LayoutBrand {
+        LayoutBrand {
+            id: self.id,
+            stride: self.stride() as u64,
+        }
+    }
+
+    /// Checks, where the kernel begins, that `brand`, read from the host struct the kernel
+    /// is given, is this layout's: the program stops with `what` if not.
+    pub fn check_brand(&self, ctx: &Ctx, brand: Var<LayoutBrand>, what: &'static str) {
+        let id = ctx.bind(brand.get(LayoutBrandType::id()));
+        let stride = ctx.bind(brand.get(LayoutBrandType::stride()));
+        ctx.emit(assert(eq(id, Const::<u64>::new(self.id)), what));
+        ctx.emit(assert(
+            eq(stride, Const::<u64>::new(self.stride() as u64)),
+            what,
+        ));
+    }
+}
+
 impl Default for RecordLayout {
     fn default() -> Self {
         Self::new()

@@ -75,6 +75,7 @@ pub mod opaque;
 pub mod option;
 pub mod pool;
 pub mod refer;
+pub mod shared;
 pub mod slice;
 pub mod staged;
 pub mod staged_opt;
@@ -154,6 +155,7 @@ pub mod prelude {
             ptr_offset_mut, read_unaligned, ref_as_const, ref_as_ptr, ref_mut_as_ptr, store,
             store_ref, write_unaligned,
         },
+        shared::{Cart, SharedSlice, SharedValues},
         slice::{
             AsRawSlice, AsSlice, BorrowedSlice, BorrowedSliceMut, MutSliceType, RawSliceOps,
             RawSliceType, ReprRawSliceOps, ReprSliceOps, Slice, SliceAt, SliceGetOr, SliceGetRange,

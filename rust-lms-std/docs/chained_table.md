@@ -357,7 +357,7 @@ stay generated. They are a handful of loads.
 | **The full hash stored in each entry, compared before the key.** | Comparing two `u64`s rejects almost every entry of the wrong key without reading it, which matters for string keys that live in a pool. The stored hash also lets `relink` work without knowing how to hash the key. | 8 bytes per entry. |
 | **Insert at the chain's head.** | O(1): no walk to the tail. The find just walked the chain and failed, so the key is known to be absent. | Chain order is newest first (order is irrelevant here; `for_each` uses insertion order). |
 | **Insertion-order iteration over `0..len`.** | Sequential through the chunks, with no walk over empty directory slots. Results come out in first-seen order, which makes them deterministic and easy to test. | — |
-| **The table holds no pool.** | String keys belong to the caller: `init` copies the bytes into a `BytesPool` (`copy_in`), and `same_key` reads them back (`StagedPool::value`). The table only stores fields and stays generic. | The caller has to wire up the pool. |
+| **The table owns its pool** (since `ref_unsafe.md` M7; first designed without one). | A string key is a `PoolView` field: `Entry::set_view` copies the bytes into the table's pool, `Entry::view` reads them back with no bounds check, since every view in the field is the pool's own. The pool goes with the spilled entries (`into_spilled`, read through `SpilledEntry::view`, M9) or to the host (`into_pool`), so an output written through `StagedTable::pool` keeps a key's view without copying its bytes. | A kernel stages the table `with_pool` to reach its strings. |
 | **Zeroed chunks.** | A new entry's fields start at zero, so `init` only sets what it reads back. | The cost of zeroing 256 entries per chunk, paid once. |
 | **No deletion, no shrinking, one kernel call at a time.** | Group-by never removes a group. Each worker thread builds its own table (a partial), and the partials are merged afterwards. | Not a general-purpose map. |
 | **Typed record addresses (`Record`).** | Entries, directory heads and chunks are `SMutPtr<Record>` / `*mut Record`, never `*mut u8`, so a record's address can't be passed where any other bytes are expected. | — |
@@ -444,6 +444,7 @@ a live `&mut` borrow.
 | `high_hash_bits_split_chains_when_the_directory_doubles` | Hashes differing only above the mask share a head until doubling separates them; relinking keeps every entry findable. |
 | `an_entry_held_across_growth_stays_put` | §5. |
 | `string_keys_live_in_a_pool` | Keys copied into a `BytesPool`, compared as bytes (long keys of equal length and prefix), and read back. |
+| `string_keys_spill_with_their_pool_and_merge_back` | String keys spilled at caps 1, 4 and none, read back from their run's pool and merged; the merged keys read on the host through `into_pool`; an entry's string copied into its own pool again keeps its view. |
 | `hash_word_is_the_folded_multiply` | The staged hash against the same arithmetic on the host. |
 
 **Host** (`src/table.rs`, unit tests of `ChainedTable::insert`):

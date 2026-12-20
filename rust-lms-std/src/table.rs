@@ -31,15 +31,20 @@
 //! holding `cap` entries: the host copies every entry out to one of [`PARTITIONS`]
 //! in-memory partitions, by the top bits of its hash, empties the table and inserts.
 //! [`into_spilled`](ChainedTable::into_spilled) spills what is left and hands the
-//! partitions over ([`Spilled`]); a kernel reads one partition's records back through
-//! [`StagedRun`]. This is HyPer's pre-aggregation (`relational/jit_stage7_m4.md`): the
+//! partitions over ([`Spilled`]), with the table's pool, which holds the spilled entries'
+//! byte strings; a kernel reads one partition's records back through [`StagedRun`], their
+//! strings included ([`SpilledEntry::view`]). This is HyPer's pre-aggregation (`relational/jit_stage7_m4.md`): the
 //! same key may be spilled more than once, so whoever reads the partitions merges.
 //!
 //! **Byte strings.** A table owns a [`BytesPool`], and an entry keeps a byte string as a
 //! view into it: a [`PoolView`] field, which only [`Entry::set_view`] writes (copying the
 //! value into the table's pool) and [`Entry::view`] reads. Every view in one is the
 //! table's own pool's, so a key is compared with no check of its bytes' bounds. A table
-//! staged [`with_pool`](StagedTable::with_pool) has them.
+//! staged [`with_pool`](StagedTable::with_pool) has them. The pool outlives the table in
+//! two ways: [`into_spilled`](ChainedTable::into_spilled) moves it into the [`Spilled`]
+//! whose records point into it, and [`into_pool`](ChainedTable::into_pool) hands it to a
+//! caller that wrote its output through it ([`StagedTable::pool`]), so an entry's string
+//! written out is not copied again.
 //!
 //! Like a block, the host owns the memory ([`ChainedTable`], one per kernel call) and the
 //! kernel reads its [`TableHead`] through typed fields ([`StagedTable`]), built from the
@@ -288,9 +293,19 @@ impl ChainedTable {
     }
 
     /// Every entry spilled, the table's own included: the table spilled one last time.
+    /// The table's pool goes with them, since their [`PoolView`]s point into it.
     pub fn into_spilled(mut self) -> Spilled {
         self.spill();
-        std::mem::replace(&mut self.spilled, Spilled::new(&EntryLayout::new()))
+        let mut spilled = std::mem::replace(&mut self.spilled, Spilled::new(&EntryLayout::new()));
+        spilled.keep_pool(std::mem::take(&mut self.pool));
+        spilled
+    }
+
+    /// The table's pool: its entries' byte strings, and every value a kernel copied in
+    /// through [`StagedTable::pool`]. For a caller whose output holds views into the pool
+    /// and outlives the table.
+    pub fn into_pool(mut self) -> BytesPool {
+        std::mem::take(&mut self.pool)
     }
 
     /// A new entry of `hash`, linked at the head of its chain, after spilling the table
@@ -398,10 +413,13 @@ impl Drop for ChainedTable {
 pub struct Spilled {
     stride: usize,
     partitions: Vec<SpilledRun>,
+    /// The table's pool, which the records' [`PoolView`]s point into: appended to no more.
+    pool: BytesPool,
 }
 
-/// What the kernel reads of a [`SpilledRun`]: its records, how many, and their layout.
-/// The run's first field, so the run's address is the head's.
+/// What the kernel reads of a [`SpilledRun`]: its records, how many, and their layout,
+/// and the table of the pool its records' [`PoolView`]s point into. The run's first
+/// field, so the run's address is the head's.
 #[repr(C)]
 #[derive(Clone, Copy, StagedType)]
 struct RunHead {
@@ -413,6 +431,12 @@ struct RunHead {
     layout: u64,
     #[staged(u64)]
     stride: u64,
+    /// The [`Spilled`]'s pool's table, set once the pool is final
+    /// ([`ChainedTable::into_spilled`]); empty before.
+    #[staged(SPtr<ByteBuffer>)]
+    buffers: *const ByteBuffer,
+    #[staged(u64)]
+    nbuf: u64,
 }
 
 /// One partition of a [`Spilled`]: records of one stride, packed, 16-byte aligned (the
@@ -425,7 +449,8 @@ pub struct SpilledRun {
     words: Vec<u128>,
 }
 
-// SAFETY: `head.records` points into `words`, which the run owns.
+// SAFETY: `head.records` points into `words`, which the run owns, and `head.buffers`
+// into the pool of the `Spilled` that owns the run, which nothing appends to.
 unsafe impl Send for SpilledRun {}
 // SAFETY: as above.
 unsafe impl Sync for SpilledRun {}
@@ -439,6 +464,8 @@ impl SpilledRun {
                 len: 0,
                 layout,
                 stride: stride as u64,
+                buffers: std::ptr::null(),
+                nbuf: 0,
             },
             words,
         }
@@ -466,6 +493,18 @@ impl Spilled {
             partitions: (0..PARTITIONS)
                 .map(|_| SpilledRun::new(id, stride))
                 .collect(),
+            pool: BytesPool::new(),
+        }
+    }
+
+    /// Keeps `pool`, the one the records' views point into, and points every run at its
+    /// table. Called once no more is appended to it, so the table no longer moves.
+    fn keep_pool(&mut self, pool: BytesPool) {
+        self.pool = pool;
+        let table = self.pool.buffers();
+        for run in &mut self.partitions {
+            run.head.buffers = table.as_ptr();
+            run.head.nbuf = table.len() as u64;
         }
     }
 
@@ -500,6 +539,8 @@ pub struct StagedRun<'l> {
     layout: &'l EntryLayout,
     records: Var<SPtr<Record>>,
     len: Var<u64>,
+    buffers: Var<SPtr<ByteBuffer>>,
+    nbuf: Var<u64>,
 }
 
 impl<'l> StagedRun<'l> {
@@ -509,12 +550,14 @@ impl<'l> StagedRun<'l> {
         // The run's first field is its head, and a run is aligned for it.
         let head = ctx.bind(ptr_cast::<RunHead, Opaque<SpilledRun>, _>(ref_as_ptr(run)));
         // SAFETY: fields of the run's head, live for the call (the parameter).
-        let (id, stride, records, len) = unsafe {
+        let (id, stride, records, len, buffers, nbuf) = unsafe {
             (
                 ctx.bind(load_field_unchecked(head, RunHeadType::layout())),
                 ctx.bind(load_field_unchecked(head, RunHeadType::stride())),
                 ctx.bind(load_field_unchecked(head, RunHeadType::records())),
                 ctx.bind(load_field_unchecked(head, RunHeadType::len())),
+                ctx.bind(load_field_unchecked(head, RunHeadType::buffers())),
+                ctx.bind(load_field_unchecked(head, RunHeadType::nbuf())),
             )
         };
         check_layout(ctx, layout, id, stride, "a spilled run of another layout");
@@ -522,12 +565,14 @@ impl<'l> StagedRun<'l> {
             layout,
             records,
             len,
+            buffers,
+            nbuf,
         }
     }
 
-    /// Calls `f` with each record, in the order spilled, and its hash. The record's
-    /// `next` means nothing here.
-    pub fn for_each(&self, ctx: &Ctx, f: impl FnOnce(&Ctx, RecordRef, Var<u64>)) {
+    /// Calls `f` with each record, in the order spilled. The record's `next` means
+    /// nothing here.
+    pub fn for_each(&self, ctx: &Ctx, f: impl FnOnce(&Ctx, SpilledEntry<'_, 'l>)) {
         let layout = self.layout;
         let records = self.records;
         range(0u64, self.len).for_each(ctx, move |ctx, k| {
@@ -536,8 +581,38 @@ impl<'l> StagedRun<'l> {
             // on entry), and the run is shared and unchanged for the call.
             let record = unsafe { layout.record.wrap_ref(at) };
             let hash = record.get(ctx, layout.hash);
-            f(ctx, record, hash)
+            f(
+                ctx,
+                SpilledEntry {
+                    record,
+                    hash,
+                    run: self,
+                },
+            )
         });
+    }
+}
+
+/// A record of a [`StagedRun`]: its fields ([`RecordRef`], by `Deref`), its hash, and its
+/// byte strings, which are in the pool of the [`Spilled`] the run belongs to.
+pub struct SpilledEntry<'r, 'l> {
+    record: RecordRef,
+    hash: Var<u64>,
+    run: &'r StagedRun<'l>,
+}
+
+impl Deref for SpilledEntry<'_, '_> {
+    type Target = RecordRef;
+
+    fn deref(&self) -> &RecordRef {
+        &self.record
+    }
+}
+
+impl SpilledEntry<'_, '_> {
+    /// The hash the entry was inserted with.
+    pub fn hash(&self) -> Var<u64> {
+        self.hash
     }
 }
 
@@ -605,8 +680,11 @@ impl<'l> StagedTable<'l> {
         }
     }
 
-    /// The table's pool.
-    fn pool(&self) -> &StagedPool<ChainedTable> {
+    /// The table's pool: where its entries' byte strings are, and where a kernel may copy
+    /// other values, such as an output's, so that an entry's string written there is
+    /// already in it and [`copy_in`](StagedPool::copy_in) copies nothing. The host takes
+    /// the pool with [`ChainedTable::into_pool`].
+    pub fn pool(&self) -> &StagedPool<ChainedTable> {
         match &self.table {
             Handle::Pool(pool) => pool,
             Handle::Table(_) => {
@@ -744,6 +822,49 @@ impl Deref for Entry<'_, '_> {
 
     fn deref(&self) -> &DynamicRecord {
         &self.record
+    }
+}
+
+/// Reading an entry, in its table ([`Entry`]) or spilled from one ([`SpilledEntry`]): its
+/// fields, and its byte strings from the pool they are in.
+pub trait ReadEntry {
+    /// Field `field`.
+    fn get<T: StagedType + CopyType + 'static>(&self, ctx: &Ctx, field: FieldId<T>) -> Var<T>;
+
+    /// The byte string in field `field`, read with no check of its bounds.
+    fn view<K: ByteKind>(&self, ctx: &Ctx, field: PoolView<K>) -> Var<ByteView<K>>;
+}
+
+impl ReadEntry for Entry<'_, '_> {
+    fn get<T: StagedType + CopyType + 'static>(&self, ctx: &Ctx, field: FieldId<T>) -> Var<T> {
+        self.record.get(ctx, field)
+    }
+
+    fn view<K: ByteKind>(&self, ctx: &Ctx, field: PoolView<K>) -> Var<ByteView<K>> {
+        Entry::view(self, ctx, field)
+    }
+}
+
+impl ReadEntry for SpilledEntry<'_, '_> {
+    fn get<T: StagedType + CopyType + 'static>(&self, ctx: &Ctx, field: FieldId<T>) -> Var<T> {
+        self.record.get(ctx, field)
+    }
+
+    fn view<K: ByteKind>(&self, ctx: &Ctx, field: PoolView<K>) -> Var<ByteView<K>> {
+        SpilledEntry::view(self, ctx, field)
+    }
+}
+
+impl SpilledEntry<'_, '_> {
+    /// The byte string in field `field`, read with no check of its bounds.
+    pub fn view<K: ByteKind>(&self, ctx: &Ctx, field: PoolView<K>) -> Var<ByteView<K>> {
+        let view = self.record.get(ctx, field.view);
+        // SAFETY: only `Entry::set_view` wrote the field, with a view its table's pool made
+        // of a value of kind `K` (or zero, the empty value), and a spill copies it as it
+        // is. `into_spilled` moved that pool, whole and final, into the `Spilled` this
+        // run belongs to, and set the run's table to the pool's, alive while the run is
+        // (the parameter).
+        ctx.bind(unsafe { ByteView::from_raw_parts(view, self.run.buffers, self.run.nbuf) })
     }
 }
 

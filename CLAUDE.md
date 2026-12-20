@@ -119,7 +119,9 @@ RUST_LMS_DEBUG_IR=1 cargo test -p rust-lms <name> -- --nocapture
   (`Slice<T>` fat pointers, `SliceType`, closed under sub-slicing), `src/index.rs`
   (branded indices: `with_indices` → `Idx`, checked once, then unchecked access that
   is safe), `src/struct.rs` (`#[derive(StagedType)]`, `Field`, four field-access
-  traits, `Owned<T>`).
+  traits, `Owned<T>`). `src/shared.rs` (`SharedSlice<T>`: a slice a kernel reads that
+  holds the `Arc` cart it was projected from, yoke-style, so it needs no `unsafe` and no
+  lifetime).
 - **Iterators** (`src/iter/`) — push-based, fused: sources + combinators +
   terminals. Prefer branchless terminals (`count_if`/`sum_if`) in hot loops. A `zip`
   of two random-access sides shares one counter, and its item is read where it is

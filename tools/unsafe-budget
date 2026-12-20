@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Counts the `unsafe` tokens in code (comment lines are skipped) per group and fails when
-# a group is over its ceiling. The ceilings are the counts when M8 of docs/ref_unsafe.md
+# a group is over its ceiling. The ceilings are the counts when M10 of docs/ref_unsafe.md
 # landed: they may only go down. Lower a ceiling when a change removes `unsafe`; raising
 # one needs a reason in the change that does it (docs/ref_unsafe.md §6 says what may
 # remain).
@@ -26,9 +26,9 @@ done
 
 # name | ceiling | pathspecs
 groups=(
-    "rust-lms|370|rust-lms/src/*.rs rust-lms/src/**/*.rs"
+    "rust-lms|371|rust-lms/src/*.rs rust-lms/src/**/*.rs"
     "rust-lms-derive|32|rust-lms-derive/src/*.rs rust-lms-derive/src/**/*.rs"
-    "rust-lms-std|59|rust-lms-std/src/*.rs rust-lms-std/src/**/*.rs"
+    "rust-lms-std|60|rust-lms-std/src/*.rs rust-lms-std/src/**/*.rs"
     "arrow-lms|51|arrow-lms/src/*.rs arrow-lms/src/**/*.rs"
     "tests+benches|73|${tests[*]}"
 )
