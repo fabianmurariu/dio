@@ -132,11 +132,12 @@ pub mod prelude {
             lent_slice_iter1, lent_slice_iter2,
         },
         num::{
-            BitAnd, BitOp, BitOpKind, BitOr, BitXor, Bitcast, Bits, FloatNum, FloatPromote, Ge,
-            Int, IntCast, IntNum, IntToFloat, Le, Ne, Num, Ordered, Shl, Shr, add, bitand, bitcast,
-            bitor, bitxor, count_ones, div, eq, float_promote, ge, gt, i128_hi, i128_lo, int_cast,
-            int_to_float, le, leading_zeros, lt, max, min, mul, mul_high, ne, pack_i128, rem,
-            select, shl, shr, sub, swap_bytes, trailing_zeros,
+            Abs, BitAnd, BitOp, BitOpKind, BitOr, BitXor, Bitcast, Bits, FloatFn, FloatFnKind,
+            FloatNum, FloatPromote, Ge, Int, IntCast, IntNum, IntToFloat, Le, Ne, Num, Ordered,
+            Powf, Shl, Shr, Signed, abs, add, bitand, bitcast, bitor, bitxor, count_ones, div, eq,
+            exp, float_promote, ge, gt, i128_hi, i128_lo, int_cast, int_to_float, le,
+            leading_zeros, ln, lt, max, min, mul, mul_high, ne, pack_i128, powf, rem, select, shl,
+            shr, sqrt, sub, swap_bytes, trailing_zeros,
         },
         opaque::Opaque,
         option::{

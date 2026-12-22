@@ -52,6 +52,7 @@ use std::collections::HashMap;
 use crate::{
     compiler::CompileError,
     func::{ExternFnDef, FunDef, TypeInfo},
+    num::MathFn,
     staged::{CompilationContext, Kept, LoadKind, RawValue, ValueId},
     types::ScalarType,
 };
@@ -103,6 +104,8 @@ fn jit_lookup(
     // picked up by the interface-based generic `convert-to-llvm` pass under these melior
     // bindings, so lower `cf` explicitly first — every branch becomes `llvm.br`/`llvm.cond_br`.
     pass_manager.add_pass(pass::conversion::create_control_flow_to_llvm());
+    // `math` ops become LLVM intrinsics; LLVM calls libm for those with no instruction.
+    pass_manager.add_pass(pass::conversion::create_math_to_llvm());
     pass_manager.add_pass(pass::conversion::create_to_llvm());
     // Resolve the `builtin.unrealized_conversion_cast`s that `func_addr` inserts (function
     // value → `llvm.ptr`) once `func.constant` has become `llvm.mlir.addressof` (docs/llvm.md §7).
@@ -121,7 +124,9 @@ fn jit_lookup(
     );
 
     let engine = ExecutionEngine::new(&module, JIT_OPT_LEVEL, &[], false, false);
-    for (symbol, address) in symbols {
+    // The libm calls bind to the host functions Cranelift calls, for the same results.
+    let math = MathFn::symbols();
+    for (symbol, address) in symbols.iter().chain(&math) {
         // SAFETY: each `address` is a real `extern "C"` fn pointer supplied by the caller,
         // matching the declared signature of the extern named `symbol`.
         unsafe {
@@ -166,7 +171,10 @@ pub(crate) fn assemble(
     // the right symbol (the storage-pointer ABI: every callee is `(ptr, …) -> void`).
     let internal_meta: Vec<Option<(String, usize)>> = functions
         .iter()
-        .map(|f| f.as_ref().map(|d| (d.name.clone(), d.param_infos.len())))
+        .map(|f| {
+            f.as_ref()
+                .map(|d| (own_symbol(&d.name), d.param_infos.len()))
+        })
         .collect();
     let extern_meta: Vec<(String, usize)> = externs
         .iter()
@@ -178,7 +186,7 @@ pub(crate) fn assemble(
     for def in functions.into_iter().flatten() {
         let (op, _) = build_function(
             &context,
-            &def.name,
+            &own_symbol(&def.name),
             &def.param_infos,
             &def.param_var_ids,
             def.body,
@@ -215,6 +223,12 @@ pub(crate) fn assemble(
         pointer as *const u8,
         kept,
     ))
+}
+
+/// The symbol of the kernel's own function `name`, which no libm or libc name takes: LLVM
+/// lowers some intrinsics to calls by those names (`llvm.pow.f32` to `powf`).
+fn own_symbol(name: &str) -> String {
+    format!("rust_lms.{name}")
 }
 
 /// Build one function body (`name`) into a `func.func` op under the storage-pointer ABI:

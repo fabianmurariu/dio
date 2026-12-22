@@ -1,5 +1,5 @@
 use crate::{
-    cranelift::CraneliftBackend,
+    cranelift::{CraneliftBackend, math_import},
     ctx::Ctx,
     ffi::ExternFn,
     func,
@@ -7,6 +7,7 @@ use crate::{
         CodeMap, Compiled, Executable, ExternFnDef, FrozenExecutable, FunDef, FunRef0, FunRef1,
         FunRef2, FunRef3, FunRef4, FunRef5, FunRef6, FunRef7, FunRef8, TypeInfo,
     },
+    num::MathFn,
     prelude::{CompilationContext, ScalarType, Staged, StagedType, ValueId, Var},
     staged::{LoadKind, Value},
 };
@@ -700,6 +701,9 @@ impl Compiler {
         for extern_def in &self.extern_functions {
             builder.symbol(extern_def.name.clone(), extern_def.fn_ptr);
         }
+        for (name, host) in MathFn::symbols() {
+            builder.symbol(math_import(name), host);
+        }
 
         let mut module = JITModule::new(builder);
 
@@ -825,6 +829,7 @@ impl Compiler {
                             func_ref_cache: HashMap::new(),
                             extern_ref_cache: HashMap::new(),
                             sig_specs: HashMap::new(),
+                            math_refs: HashMap::new(),
                         };
                         let mut ctx = CompilationContext {
                             backend: &mut backend,
@@ -919,6 +924,7 @@ impl Compiler {
                         func_ref_cache: HashMap::new(),
                         extern_ref_cache: HashMap::new(),
                         sig_specs: HashMap::new(),
+                        math_refs: HashMap::new(),
                     };
                     let mut ctx = CompilationContext {
                         backend: &mut backend,

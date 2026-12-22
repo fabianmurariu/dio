@@ -12,6 +12,7 @@ use std::{collections::HashMap, marker::PhantomData};
 use cranelift_codegen::ir::{Block, FuncRef, SigRef, StackSlot, Value as CraneliftValue};
 use cranelift_frontend::Variable;
 
+use crate::num::MathFn;
 use crate::types::{
     ConstantType, CopyType, FloatCmp, IntCmp, MAX_LEAVES, ScalarType, Shape, StagedType,
 };
@@ -526,6 +527,14 @@ pub trait Backend {
     fn fsub(&mut self, a: ValueId, b: ValueId) -> ValueId;
     fn fmul(&mut self, a: ValueId, b: ValueId) -> ValueId;
     fn fdiv(&mut self, a: ValueId, b: ValueId) -> ValueId;
+    /// The square root, correctly rounded.
+    fn sqrt(&mut self, a: ValueId) -> ValueId;
+    fn fabs(&mut self, a: ValueId) -> ValueId;
+    /// `|a|` of a signed int, `MIN` wrapping to itself.
+    fn iabs(&mut self, a: ValueId) -> ValueId;
+    /// `f` of `args`, all of one float type: an op where the backend has one, else a call
+    /// to the host function [`MathFn::symbols`] binds to its libm name.
+    fn math(&mut self, f: MathFn, args: &[ValueId]) -> ValueId;
     // bitwise / shift
     fn band(&mut self, a: ValueId, b: ValueId) -> ValueId;
     fn bor(&mut self, a: ValueId, b: ValueId) -> ValueId;
@@ -652,6 +661,18 @@ impl CompilationContext<'_> {
     }
     pub(crate) fn bswap(&mut self, a: ValueId) -> ValueId {
         self.backend.bswap(a)
+    }
+    pub(crate) fn sqrt(&mut self, a: ValueId) -> ValueId {
+        self.backend.sqrt(a)
+    }
+    pub(crate) fn fabs(&mut self, a: ValueId) -> ValueId {
+        self.backend.fabs(a)
+    }
+    pub(crate) fn iabs(&mut self, a: ValueId) -> ValueId {
+        self.backend.iabs(a)
+    }
+    pub(crate) fn math(&mut self, f: MathFn, args: &[ValueId]) -> ValueId {
+        self.backend.math(f, args)
     }
 }
 

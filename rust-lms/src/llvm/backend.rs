@@ -29,6 +29,7 @@ use melior::{
 use mlir_sys::MlirValue;
 
 use crate::{
+    num::MathFn,
     staged::{
         Backend, BlockHandle, FuncRefId, LoadKind, SigRefId, SigSpec, StackSlotId, ValueId,
         VarHandle, expect_arguments,
@@ -314,6 +315,18 @@ impl<'c> MlirBackend<'c> {
             .expect("operation produces one result")
             .to_raw();
         self.intern(raw, ty)
+    }
+
+    /// The `math` dialect op `name` of `args`, its result of the first one's type.
+    fn math_op(&mut self, name: &str, args: &[ValueId]) -> ValueId {
+        let ty = args[0].scalar_type();
+        let operands: Vec<Value> = args.iter().map(|&a| self.get(a)).collect();
+        let op = OperationBuilder::new(name, self.location)
+            .add_operands(&operands)
+            .add_results(&[scalar_to_mlir(self.context, ty)])
+            .build()
+            .unwrap_or_else(|e| panic!("valid {name}: {e}"));
+        self.emit_value(op, ty)
     }
 
     /// Append a result-less op to the current block.
@@ -643,6 +656,25 @@ impl<'c> Backend for MlirBackend<'c> {
             .build()
             .expect("valid llvm.intr.ctlz");
         self.emit_value(op, ty)
+    }
+    fn sqrt(&mut self, a: ValueId) -> ValueId {
+        self.math_op("math.sqrt", &[a])
+    }
+    fn fabs(&mut self, a: ValueId) -> ValueId {
+        self.math_op("math.absf", &[a])
+    }
+    fn iabs(&mut self, a: ValueId) -> ValueId {
+        self.math_op("math.absi", &[a])
+    }
+    fn math(&mut self, f: MathFn, args: &[ValueId]) -> ValueId {
+        let ty = args[0].scalar_type();
+        expect_arguments("math", args, &vec![ty; f.arity()]);
+        let name = match f {
+            MathFn::Ln => "math.log",
+            MathFn::Exp => "math.exp",
+            MathFn::Pow => "math.powf",
+        };
+        self.math_op(name, args)
     }
     fn popcnt(&mut self, a: ValueId) -> ValueId {
         let ty = a.scalar_type();

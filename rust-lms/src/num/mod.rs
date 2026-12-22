@@ -2,24 +2,29 @@
 //!
 //! This module provides:
 //! - Numeric traits: [`Ordered`] (comparisons), [`Num`], [`Int`] (the integers of
-//!   every width: shifts, bit counts), [`IntNum`] (adds rem), [`FloatNum`] (marker).
+//!   every width: shifts, bit counts), [`IntNum`] (adds rem), [`Signed`] (abs),
+//!   [`FloatNum`] (sqrt, ln, exp, powf).
 //! - Operation structs: `Add`, `Sub`, `Mul`, `Div`, `Rem`, `Lt`, `Gt`, `Eq`,
 //!   `Select`.
 //! - Helper functions for ergonomic expression building.
 //! - `std::ops::{Add, Sub, Mul, Div, Rem}` impls so `var + 5`, `x % 2`, etc.
 //!   work directly on staged carriers.
 
+mod math;
 mod ops;
 mod traits;
 
+#[doc(hidden)]
+pub use math::MathFn;
 pub use ops::{
-    Add, BitAnd, BitOp, BitOpKind, BitOr, BitXor, Bitcast, Div, Eq, FloatPromote, Ge, Gt, IntCast,
-    IntToFloat, Le, Lt, Mul, MulHigh, Ne, PackI128, Rem, Select, Shl, Shr, Sub,
+    Abs, Add, BitAnd, BitOp, BitOpKind, BitOr, BitXor, Bitcast, Div, Eq, FloatFn, FloatFnKind,
+    FloatPromote, Ge, Gt, IntCast, IntToFloat, Le, Lt, Mul, MulHigh, Ne, PackI128, Powf, Rem,
+    Select, Shl, Shr, Sub,
 };
-pub use traits::{Bits, FloatNum, Int, IntNum, Num, Ordered};
+pub use traits::{Bits, FloatNum, Int, IntNum, Num, Ordered, Signed};
 
 pub use ops::{
-    add, bitand, bitcast, bitor, bitxor, count_ones, div, eq, float_promote, ge, gt, i128_hi,
-    i128_lo, int_cast, int_to_float, le, leading_zeros, lt, max, min, mul, mul_high, ne, pack_i128,
-    rem, select, shl, shr, sub, swap_bytes, trailing_zeros,
+    abs, add, bitand, bitcast, bitor, bitxor, count_ones, div, eq, exp, float_promote, ge, gt,
+    i128_hi, i128_lo, int_cast, int_to_float, le, leading_zeros, ln, lt, max, min, mul, mul_high,
+    ne, pack_i128, powf, rem, select, shl, shr, sqrt, sub, swap_bytes, trailing_zeros,
 };

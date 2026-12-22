@@ -29,9 +29,10 @@ use cranelift_codegen::{
 };
 use cranelift_frontend::{FuncInstBuilder, FunctionBuilder};
 use cranelift_jit::JITModule;
-use cranelift_module::{FuncId, Module};
+use cranelift_module::{FuncId, Linkage, Module};
 
 use crate::{
+    num::MathFn,
     staged::{
         Backend, BlockHandle, FuncRefId, LoadKind, SigRefId, SigSpec, StackSlotId, ValueId,
         VarHandle, expect_arguments,
@@ -75,6 +76,8 @@ pub(crate) struct CraneliftBackend<'a, 'b> {
     /// Imported signatures retain their neutral types, which Cranelift's `I8`/`I64`
     /// representation cannot recover without losing `Bool`/`Ptr` distinctions.
     pub(crate) sig_specs: HashMap<SigRef, SigSpec>,
+    /// Per-function imports of the libm functions [`Backend::math`] calls, by name.
+    pub(crate) math_refs: HashMap<&'static str, FuncRef>,
     /// Gives each instruction an id when readable text is kept; `None` otherwise.
     pub(crate) ids: Option<&'b mut InstIds>,
 }
@@ -92,6 +95,12 @@ impl<'a, 'b> CraneliftBackend<'a, 'b> {
         self.tag();
         self.builder.ins()
     }
+}
+
+/// The name a kernel imports libm's `name` by, out of the way of the kernel's own
+/// functions.
+pub(crate) fn math_import(name: &str) -> String {
+    format!("__rust_lms_{name}")
 }
 
 /// Encode a `Vec<BlockArg>` from opaque `ValueId`s for a branch/jump.
@@ -198,6 +207,37 @@ impl<'a, 'b> Backend for CraneliftBackend<'a, 'b> {
             self.ins().fdiv(a.cranelift(), b.cranelift()),
             a.scalar_type(),
         )
+    }
+    fn sqrt(&mut self, a: ValueId) -> ValueId {
+        ValueId::from_cranelift(self.ins().sqrt(a.cranelift()), a.scalar_type())
+    }
+    fn fabs(&mut self, a: ValueId) -> ValueId {
+        ValueId::from_cranelift(self.ins().fabs(a.cranelift()), a.scalar_type())
+    }
+    fn iabs(&mut self, a: ValueId) -> ValueId {
+        ValueId::from_cranelift(self.ins().iabs(a.cranelift()), a.scalar_type())
+    }
+    fn math(&mut self, f: MathFn, args: &[ValueId]) -> ValueId {
+        let ty = args[0].scalar_type();
+        expect_arguments("math", args, &vec![ty; f.arity()]);
+        let name = f.symbol(ty);
+        let func_ref = match self.math_refs.get(name) {
+            Some(&func_ref) => func_ref,
+            None => {
+                let mut signature = self.module.make_signature();
+                (signature.params).extend(args.iter().map(|_| AbiParam::new(ty.to_cranelift())));
+                signature.returns.push(AbiParam::new(ty.to_cranelift()));
+                let id = (self.module)
+                    .declare_function(&math_import(name), Linkage::Import, &signature)
+                    .expect("a libm function has one signature");
+                let func_ref = self.module.declare_func_in_func(id, self.builder.func);
+                self.math_refs.insert(name, func_ref);
+                func_ref
+            }
+        };
+        let args: Vec<Value> = args.iter().map(|&v| v.cranelift()).collect();
+        let inst = self.ins().call(func_ref, &args);
+        ValueId::from_cranelift(self.builder.inst_results(inst)[0], ty)
     }
     // ---- bitwise / shift ----
     fn band(&mut self, a: ValueId, b: ValueId) -> ValueId {

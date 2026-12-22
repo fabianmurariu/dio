@@ -7,7 +7,10 @@ use crate::{
     types::StagedType,
 };
 
-use super::traits::{Bits, FloatNum, Int, IntNum, Num, Ordered};
+use super::{
+    MathFn,
+    traits::{Bits, FloatNum, Int, IntNum, Num, Ordered, Signed},
+};
 
 // =============================================================================
 // Arithmetic Operations
@@ -1383,3 +1386,118 @@ impl_bit_ops_for!([P, F] crate::r#struct::LoadField<P, F>);
 impl_num_ops_for!([P, F] crate::r#struct::FieldPath<P, F>);
 impl_rem_op_for!([P, F] crate::r#struct::FieldPath<P, F>);
 impl_bit_ops_for!([P, F] crate::r#struct::FieldPath<P, F>);
+
+/// The float functions of [`FloatNum`], each as Rust's method of that name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FloatFnKind {
+    /// Correctly rounded: one instruction on every backend.
+    Sqrt,
+    Ln,
+    Exp,
+}
+
+/// A float function of a float, its result of the same type.
+#[derive(Clone, Copy)]
+pub struct FloatFn<E> {
+    expr: E,
+    kind: FloatFnKind,
+}
+
+impl<E, T> Staged for FloatFn<E>
+where
+    E: Staged<Out = T>,
+    T: FloatNum,
+{
+    type Out = T;
+
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
+        let value = self.expr.codegen(ctx).leaf();
+        Value::scalar(match self.kind {
+            FloatFnKind::Sqrt => ctx.sqrt(value),
+            FloatFnKind::Ln => ctx.math(MathFn::Ln, &[value]),
+            FloatFnKind::Exp => ctx.math(MathFn::Exp, &[value]),
+        })
+    }
+}
+
+fn float_fn<T: FloatNum, E: IntoStaged<T>>(expr: E, kind: FloatFnKind) -> FloatFn<E::Staged> {
+    FloatFn {
+        expr: expr.into_staged(),
+        kind,
+    }
+}
+
+/// The square root, as `sqrt`.
+pub fn sqrt<T: FloatNum, E: IntoStaged<T>>(expr: E) -> FloatFn<E::Staged> {
+    float_fn(expr, FloatFnKind::Sqrt)
+}
+
+/// The natural logarithm, as `ln`.
+pub fn ln<T: FloatNum, E: IntoStaged<T>>(expr: E) -> FloatFn<E::Staged> {
+    float_fn(expr, FloatFnKind::Ln)
+}
+
+/// `e` to the power of `expr`, as `exp`.
+pub fn exp<T: FloatNum, E: IntoStaged<T>>(expr: E) -> FloatFn<E::Staged> {
+    float_fn(expr, FloatFnKind::Exp)
+}
+
+/// `base` to the power of `exponent`, as `powf`.
+#[derive(Clone, Copy)]
+pub struct Powf<L, R> {
+    base: L,
+    exponent: R,
+}
+
+impl<L, R, T> Staged for Powf<L, R>
+where
+    L: Staged<Out = T>,
+    R: Staged<Out = T>,
+    T: FloatNum,
+{
+    type Out = T;
+
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
+        let base = self.base.codegen(ctx).leaf();
+        let exponent = self.exponent.codegen(ctx).leaf();
+        Value::scalar(ctx.math(MathFn::Pow, &[base, exponent]))
+    }
+}
+
+/// `base` to the power of `exponent`, as `powf`.
+pub fn powf<T: FloatNum, L: IntoStaged<T>, R: IntoStaged<T>>(
+    base: L,
+    exponent: R,
+) -> Powf<L::Staged, R::Staged> {
+    Powf {
+        base: base.into_staged(),
+        exponent: exponent.into_staged(),
+    }
+}
+
+/// The absolute value of a signed number, as `wrapping_abs` for an int and `abs` for a
+/// float.
+#[derive(Clone, Copy)]
+pub struct Abs<E> {
+    expr: E,
+}
+
+impl<E, T> Staged for Abs<E>
+where
+    E: Staged<Out = T>,
+    T: Signed,
+{
+    type Out = T;
+
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
+        let value = self.expr.codegen(ctx);
+        Value::from_raw(T::codegen_abs(Value::into_raw(value), ctx))
+    }
+}
+
+/// The absolute value, as `wrapping_abs` for an int and `abs` for a float.
+pub fn abs<T: Signed, E: IntoStaged<T>>(expr: E) -> Abs<E::Staged> {
+    Abs {
+        expr: expr.into_staged(),
+    }
+}

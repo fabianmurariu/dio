@@ -7,8 +7,8 @@
 //!   type, `i128` and `u128` included.
 //! - [`IntNum`]: an [`Int`] that is also a [`Num`], adding remainder (modulo). Every
 //!   integer type but `i128`/`u128`, which have no division.
-//! - [`FloatNum`]: marker for floating-point staged types; reserved for future
-//!   float-only operations (sqrt, abs, ...). Implemented by `f64`.
+//! - [`FloatNum`]: the floats, `f32` and `f64`, with `sqrt`, `ln`, `exp` and `powf`.
+//! - [`Signed`]: the numbers with a sign, the signed ints and the floats, with `abs`.
 //! - [`Bits`]: bitwise `& | ^`. Implemented by every integer type and by `bool`,
 //!   where they are logical and/or/xor (non-short-circuiting).
 //!
@@ -94,8 +94,14 @@ pub trait IntNum: Num + Int {
     fn codegen_rem(left: RawValue, right: RawValue, ctx: &mut CompilationContext<'_>) -> RawValue;
 }
 
-/// Floating-point numbers — marker; reserved for future float-only ops.
-pub trait FloatNum: Num {}
+/// Floating-point numbers, with the float functions of `num::ops`.
+pub trait FloatNum: Signed {}
+
+/// Numbers with a sign: the signed ints and the floats.
+pub trait Signed: Num {
+    /// `|x|`: a signed int's `MIN` wraps to itself, and a float's sign bit is cleared.
+    fn codegen_abs(value: RawValue, ctx: &mut CompilationContext<'_>) -> RawValue;
+}
 
 // =============================================================================
 // Macro-generated impls for primitive integer types
@@ -162,6 +168,11 @@ macro_rules! impl_int_num {
         }
         impl_int_ordered!($ty, Slt, Sgt, Sle, Sge);
         impl_int!($ty, true, sshr);
+        impl Signed for $ty {
+            fn codegen_abs(v: RawValue, ctx: &mut CompilationContext<'_>) -> RawValue {
+                RawValue::scalar(ctx.iabs(v.leaf()))
+            }
+        }
         impl IntNum for $ty {
             fn codegen_rem(l: RawValue, r: RawValue, ctx: &mut CompilationContext<'_>) -> RawValue {
                 RawValue::scalar(ctx.srem(l.leaf(), r.leaf()))
@@ -258,6 +269,11 @@ macro_rules! impl_float_num {
             }
             fn codegen_ge(l: RawValue, r: RawValue, ctx: &mut CompilationContext<'_>) -> RawValue {
                 RawValue::scalar(ctx.fcmp(FloatCmp::Ge, l.leaf(), r.leaf()))
+            }
+        }
+        impl Signed for $ty {
+            fn codegen_abs(v: RawValue, ctx: &mut CompilationContext<'_>) -> RawValue {
+                RawValue::scalar(ctx.fabs(v.leaf()))
             }
         }
         impl FloatNum for $ty {}
