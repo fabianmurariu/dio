@@ -17,14 +17,14 @@ mod traits;
 #[doc(hidden)]
 pub use math::MathFn;
 pub use ops::{
-    Abs, Add, BitAnd, BitOp, BitOpKind, BitOr, BitXor, Bitcast, Div, Eq, FloatFn, FloatFnKind,
+    Abs, Add, BitAnd, BitOp, BitOpKind, BitOr, BitXor, Bitcast, BoolToInt, Div, Eq, FloatFn, FloatFnKind,
     FloatPromote, Ge, Gt, IntCast, IntToFloat, Le, Lt, Mul, MulHigh, Ne, PackI128, Powf, Rem,
     Select, Shl, Shr, Sub,
 };
 pub use traits::{Bits, FloatNum, Int, IntNum, Num, Ordered, Signed};
 
 pub use ops::{
-    abs, add, bitand, bitcast, bitor, bitxor, count_ones, div, eq, exp, float_promote, ge, gt,
+    abs, add, bitand, bitcast, bitor, bitxor, bool_to_int, count_ones, div, eq, exp, float_promote, ge, gt,
     i128_hi, i128_lo, int_cast, int_to_float, le, leading_zeros, ln, lt, max, min, mul, mul_high,
     ne, pack_i128, powf, rem, select, shl, shr, sqrt, sub, swap_bytes, trailing_zeros,
 };

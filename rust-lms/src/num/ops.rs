@@ -819,6 +819,48 @@ where
     }
 }
 
+/// A `bool` as an int: 1 for `true`, 0 for `false`. See [`bool_to_int`].
+pub struct BoolToInt<E, TO> {
+    expr: E,
+    _to: PhantomData<TO>,
+}
+
+impl<E: Clone, TO> Clone for BoolToInt<E, TO> {
+    fn clone(&self) -> Self {
+        Self {
+            expr: self.expr.clone(),
+            _to: PhantomData,
+        }
+    }
+}
+
+impl<E: Copy, TO> Copy for BoolToInt<E, TO> {}
+
+impl<E, TO> Staged for BoolToInt<E, TO>
+where
+    E: Staged<Out = bool>,
+    TO: Int,
+{
+    type Out = TO;
+
+    fn codegen(self, ctx: &mut CompilationContext) -> Value<Self::Out> {
+        let value = self.expr.codegen(ctx).leaf();
+        Value::scalar(ctx.bool_to_int(TO::scalar_type(), value))
+    }
+}
+
+/// `expr` as the int `TO`: 1 for `true`, 0 for `false`.
+pub fn bool_to_int<TO, E>(expr: E) -> BoolToInt<E::Staged, TO>
+where
+    TO: Int,
+    E: IntoStaged<bool>,
+{
+    BoolToInt {
+        expr: expr.into_staged(),
+        _to: PhantomData,
+    }
+}
+
 /// Reinterpret the bits of a value as another same-sized type — e.g. `f64` ↔ `u64`.
 /// No value conversion, just a type change (Cranelift `bitcast` when the register
 /// class differs, otherwise a no-op). Used to key a `Float64` GROUP BY on its `u64`

@@ -323,6 +323,14 @@ impl<'a, 'b> Backend for CraneliftBackend<'a, 'b> {
     fn uextend(&mut self, to: ScalarType, v: ValueId) -> ValueId {
         ValueId::from_cranelift(self.ins().uextend(to.to_cranelift(), v.cranelift()), to)
     }
+    fn bool_to_int(&mut self, to: ScalarType, v: ValueId) -> ValueId {
+        // A `Bool` is an `i8` holding 0 or 1: already an 8-bit int, else zero-extended.
+        if to.to_cranelift() == v.scalar_type().to_cranelift() {
+            ValueId::from_cranelift(v.cranelift(), to)
+        } else {
+            ValueId::from_cranelift(self.ins().uextend(to.to_cranelift(), v.cranelift()), to)
+        }
+    }
     fn ireduce(&mut self, to: ScalarType, v: ValueId) -> ValueId {
         ValueId::from_cranelift(self.ins().ireduce(to.to_cranelift(), v.cranelift()), to)
     }

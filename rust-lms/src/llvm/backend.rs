@@ -749,6 +749,10 @@ impl<'c> Backend for MlirBackend<'c> {
         let v = self.get(v);
         self.emit_value(arith::extui(v, ty, self.location), to)
     }
+    fn bool_to_int(&mut self, to: ScalarType, v: ValueId) -> ValueId {
+        // A `Bool` is an `i1`.
+        self.uextend(to, v)
+    }
     fn ireduce(&mut self, to: ScalarType, v: ValueId) -> ValueId {
         let ty = scalar_to_mlir(self.context, to);
         let v = self.get(v);

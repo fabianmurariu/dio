@@ -558,6 +558,8 @@ pub trait Backend {
     // casts
     fn sextend(&mut self, to: ScalarType, v: ValueId) -> ValueId;
     fn uextend(&mut self, to: ScalarType, v: ValueId) -> ValueId;
+    /// A `Bool` as the int `to`: 1 or 0.
+    fn bool_to_int(&mut self, to: ScalarType, v: ValueId) -> ValueId;
     fn ireduce(&mut self, to: ScalarType, v: ValueId) -> ValueId;
     /// The `I128` whose low half is `lo` and high half is `hi`, both `I64`.
     fn iconcat(&mut self, lo: ValueId, hi: ValueId) -> ValueId;
@@ -882,6 +884,17 @@ impl<'c> CompilationContext<'c> {
         );
         let result = self.backend.uextend(to, value);
         expect_type(result, to, "uextend")
+    }
+
+    #[doc(hidden)]
+    pub(crate) fn bool_to_int(&mut self, to: ScalarType, value: ValueId) -> ValueId {
+        expect_type(value, ScalarType::Bool, "bool_to_int");
+        assert!(
+            to.is_integer(),
+            "bool_to_int: expected an integer type, found {to:?}"
+        );
+        let result = self.backend.bool_to_int(to, value);
+        expect_type(result, to, "bool_to_int")
     }
 
     #[doc(hidden)]
