@@ -64,10 +64,17 @@ const JIT_OPT_LEVEL: usize = 2;
 
 /// A context with all dialects and LLVM translations registered — the known-good
 /// setup proven by the Phase -1 spike.
+///
+/// Single-threaded: a threaded context starts a thread pool of its own, and on macOS
+/// every pool thread that calls `llvm::get_threadid()` leaks its thread port (LLVM 22's
+/// `Threading.inc` deallocates the uninitialised `Self`, not `InitSelf`). A context per
+/// compile then leaks a few ports each time, until the process meets the kernel's port
+/// limit and is killed. A kernel is one module, so the pool bought nothing measurable.
 pub(crate) fn make_context() -> Context {
     let registry = DialectRegistry::new();
     register_all_dialects(&registry);
     let context = Context::new();
+    context.enable_multi_threading(false);
     context.append_dialect_registry(&registry);
     context.load_all_available_dialects();
     register_all_llvm_translations(&context);
