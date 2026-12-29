@@ -52,6 +52,7 @@ use std::collections::HashMap;
 use crate::{
     compiler::CompileError,
     func::{ExternFnDef, FunDef, TypeInfo},
+    jit::Brand,
     num::MathFn,
     staged::{CompilationContext, Kept, LoadKind, RawValue, ValueId},
     types::ScalarType,
@@ -167,13 +168,55 @@ pub(crate) struct MlirExecutable {
 /// the Cranelift path. Internal/extern references resolve through id-aligned symbol tables
 /// pre-registered on each backend; extern host addresses are bound by symbol at JIT time.
 pub(crate) fn assemble(
+    brand: Brand,
     functions: Vec<Option<FunDef>>,
     externs: &[ExternFnDef],
     main_return_info: &TypeInfo,
     main_body: impl FnOnce(&mut CompilationContext) -> RawValue,
 ) -> Result<(MlirExecutable, *const u8, Vec<Kept>), CompileError> {
-    let context = make_context();
+    with_context(|context| {
+        assemble_in(
+            context,
+            brand,
+            functions,
+            externs,
+            main_return_info,
+            main_body,
+        )
+    })
+}
 
+/// How many compiles a thread's MLIR context serves before it is replaced: a context
+/// interns every type and attribute it has seen, for as long as it lives.
+const CONTEXT_COMPILES: usize = 256;
+
+thread_local! {
+    /// This thread's MLIR context and how many compiles it has served.
+    static CONTEXT: std::cell::Cell<Option<(Context, usize)>> = const { std::cell::Cell::new(None) };
+}
+
+/// `f` run with this thread's MLIR context, made on the thread's first compile (building
+/// one costs more than a small kernel's compile) and replaced every [`CONTEXT_COMPILES`].
+/// A compile never awaits, so a task does not move threads in between. A compile inside a
+/// compile, or one that panics, takes a context of its own.
+fn with_context<R>(f: impl FnOnce(&Context) -> R) -> R {
+    let (context, compiles) = (CONTEXT.take())
+        .filter(|(_, compiles)| *compiles < CONTEXT_COMPILES)
+        .unwrap_or_else(|| (make_context(), 0));
+    let result = f(&context);
+    CONTEXT.set(Some((context, compiles + 1)));
+    result
+}
+
+/// [`assemble`] in `context`.
+fn assemble_in(
+    context: &Context,
+    brand: Brand,
+    functions: Vec<Option<FunDef>>,
+    externs: &[ExternFnDef],
+    main_return_info: &TypeInfo,
+    main_body: impl FnOnce(&mut CompilationContext) -> RawValue,
+) -> Result<(MlirExecutable, *const u8, Vec<Kept>), CompileError> {
     // Id-aligned metadata so a body's `declare_func(id)`/`declare_extern_func(id)` resolves to
     // the right symbol (the storage-pointer ABI: every callee is `(ptr, …) -> void`).
     let internal_meta: Vec<Option<(String, usize)>> = functions
@@ -192,7 +235,7 @@ pub(crate) fn assemble(
     let mut kept = Vec::new();
     for def in functions.into_iter().flatten() {
         let (op, _) = build_function(
-            &context,
+            context,
             &own_symbol(&def.name),
             &def.param_infos,
             &def.param_var_ids,
@@ -201,13 +244,14 @@ pub(crate) fn assemble(
             &internal_meta,
             &extern_meta,
             &mut kept,
+            brand,
         );
         ops.push(op);
     }
     // `__main__` is a zero-argument function under the same ABI (one output pointer). Every
     // backend registers all externs, so its declaration set is the full one the module needs.
     let (main_op, extern_decls) = build_function(
-        &context,
+        context,
         "__main__",
         &[],
         &[],
@@ -216,15 +260,16 @@ pub(crate) fn assemble(
         &internal_meta,
         &extern_meta,
         &mut kept,
+        brand,
     );
     ops.push(main_op);
 
-    let module = backend::assemble_module(&context, ops, &extern_decls);
+    let module = backend::assemble_module(context, ops, &extern_decls);
     let symbols: Vec<(&str, *const u8)> = externs
         .iter()
         .map(|e| (e.name.as_str(), e.fn_ptr))
         .collect();
-    let (engine, pointer) = jit_lookup(&context, module, "__main__", &symbols);
+    let (engine, pointer) = jit_lookup(context, module, "__main__", &symbols);
     Ok((
         MlirExecutable { _engine: engine },
         pointer as *const u8,
@@ -253,6 +298,7 @@ fn build_function<'c>(
     internal_meta: &[Option<(String, usize)>],
     extern_meta: &[(String, usize)],
     kept: &mut Vec<Kept>,
+    brand: Brand,
 ) -> (Operation<'c>, Vec<backend::FuncDecl>) {
     let num_params = param_infos.len();
     let mut mlir = MlirBackend::new(context, vec![ScalarType::Ptr; num_params + 1]);
@@ -289,6 +335,7 @@ fn build_function<'c>(
             scope_depth: 0,
             kept: Vec::new(),
             hoist_depth: None,
+            brand,
         };
         crate::func::emit_function_body(
             &mut ctx,

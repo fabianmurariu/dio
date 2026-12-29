@@ -54,6 +54,7 @@ extern crate self as rust_lms;
 
 pub mod byte_view;
 pub mod compiler;
+mod compiler_funs;
 
 pub mod control;
 /// Cranelift backend: the default code generator (`impl Backend`), behind `func::compile`.
@@ -61,10 +62,10 @@ pub(crate) mod cranelift;
 pub mod ctx;
 pub mod ffi;
 pub mod func;
-pub(crate) mod func_def;
 pub(crate) mod func_impl;
 pub mod index;
 pub mod iter;
+pub mod jit;
 pub mod label;
 pub mod lend;
 /// LLVM/MLIR backend (docs/llvm.md, Phase 1+). Compiled only with `--features llvm`.
@@ -183,6 +184,7 @@ pub mod prelude {
     pub use crate::{
         compiler::{Compiler, JitBackend},
         ctx::Ctx,
+        jit::Jit,
     };
     #[cfg(feature = "derive")]
     pub use rust_lms_derive::{StagedType, extern_fn};

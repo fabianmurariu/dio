@@ -2,13 +2,13 @@
 //!
 //! This module provides:
 //! - `Compiler`: The central coordinator that owns function and variable definitions
-//! - `FunRefN<T0, ..., OUT>`: Type-safe handles to function definitions (N = 0..8)
+//! - `FunRefN<T0, ..., OUT>`: Type-safe handles to function definitions (N = 0..9)
 //! - `CallN`: Function call expressions
 //! - `Compiled<T>`: The result of compilation, owns the JIT module
 //!
 //! # Multi-Parameter Functions
 //!
-//! Functions with 0-8 parameters are supported via `fun0`, `fun1`, ..., `fun8`.
+//! Functions with 0-9 parameters are supported via `fun0`, `fun1`, ..., `fun9`.
 //! Each returns a type-safe `FunRefN` that encodes the parameter and return types.
 //!
 //! # Aggregate Values
@@ -529,3 +529,4 @@ impl_compiled_fn!(5, FunType5, [A: a, B: b, C: c, D: d, E: e]);
 impl_compiled_fn!(6, FunType6, [A: a, B: b, C: c, D: d, E: e, F: f]);
 impl_compiled_fn!(7, FunType7, [A: a, B: b, C: c, D: d, E: e, F: f, G: g]);
 impl_compiled_fn!(8, FunType8, [A: a, B: b, C: c, D: d, E: e, F: f, G: g, H: h]);
+impl_compiled_fn!(9, FunType9, [A: a, B: b, C: c, D: d, E: e, F: f, G: g, H: h, I: i]);

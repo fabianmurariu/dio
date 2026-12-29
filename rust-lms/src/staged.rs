@@ -469,6 +469,8 @@ pub struct CompilationContext<'c> {
     pub(crate) kept: Vec<Kept>,
     /// Inside [`Self::hoisted`]: the depth new variables belong to.
     pub(crate) hoist_depth: Option<usize>,
+    /// The compile's brand: a function or extern handle is resolved only if it bears it.
+    pub(crate) brand: crate::jit::Brand,
 }
 
 /// How a load may be optimised.
@@ -646,11 +648,15 @@ impl CompilationContext<'_> {
     pub(crate) fn import_signature(&mut self, sig: &SigSpec) -> SigRefId {
         self.backend.import_signature(sig)
     }
+    /// The function of handle id `func_id`, which must be this compile's.
     pub(crate) fn declare_func(&mut self, func_id: usize) -> FuncRefId {
-        self.backend.declare_func(func_id)
+        let index = self.brand.index(func_id, "function");
+        self.backend.declare_func(index)
     }
+    /// The extern of handle id `extern_id`, which must be this compile's.
     pub(crate) fn declare_extern_func(&mut self, extern_id: usize) -> FuncRefId {
-        self.backend.declare_extern_func(extern_id)
+        let index = self.brand.index(extern_id, "extern");
+        self.backend.declare_extern_func(index)
     }
     pub(crate) fn ctz(&mut self, a: ValueId) -> ValueId {
         self.backend.ctz(a)

@@ -1,20 +1,16 @@
 use crate::{
     cranelift::{CraneliftBackend, math_import},
-    ctx::Ctx,
     ffi::ExternFn,
     func,
-    func::{
-        CodeMap, Compiled, Executable, ExternFnDef, FrozenExecutable, FunDef, FunRef0, FunRef1,
-        FunRef2, FunRef3, FunRef4, FunRef5, FunRef6, FunRef7, FunRef8, TypeInfo,
-    },
+    func::{CodeMap, Compiled, Executable, ExternFnDef, FrozenExecutable, FunDef, TypeInfo},
+    jit::{Brand, make_isa},
     num::MathFn,
-    prelude::{CompilationContext, ScalarType, Staged, StagedType, ValueId, Var},
+    prelude::{CompilationContext, ScalarType, Staged, ValueId},
     staged::{LoadKind, Value},
 };
 use cranelift_codegen::{
     ir::{AbiParam, InstBuilder, types},
-    settings,
-    settings::Configurable,
+    isa::OwnedTargetIsa,
 };
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_jit::{JITBuilder, JITModule};
@@ -22,12 +18,17 @@ use cranelift_module::{FuncId, Linkage, Module, default_libcall_names};
 use std::{collections::HashMap, sync::Arc};
 
 pub struct Compiler {
-    /// Function definitions indexed by ID
-    functions: Vec<Option<FunDef>>,
-    /// External function definitions indexed by ID
+    /// Function definitions, by their handles' index (see [`Brand`]).
+    pub(crate) functions: Vec<Option<FunDef>>,
+    /// External function definitions, by their handles' index.
     extern_functions: Vec<ExternFnDef>,
     /// Next variable ID to assign
-    next_var_id: usize,
+    pub(crate) next_var_id: usize,
+    /// This compile's brand, in every handle it hands out.
+    pub(crate) brand: Brand,
+    /// The Cranelift target ISA shared by the [`Jit`](crate::jit::Jit) that made it, for
+    /// these settings; `None`: made by the compile.
+    isa: Option<OwnedTargetIsa>,
     /// Code-generation backend `compile` targets.
     backend: JitBackend,
     /// Keep each function's Cranelift IR as readable text; see [`DEBUG_IR_SOURCE`].
@@ -73,12 +74,15 @@ impl Compiler {
             next_var_id: 0,
             backend: JitBackend::Cranelift,
             debug_ir_source: false,
+            brand: Brand::new(),
+            isa: None,
         }
     }
 
     /// Select the code-generation backend (builder style). See [`JitBackend`].
     pub fn with_backend(mut self, backend: JitBackend) -> Self {
         self.backend = backend;
+        self.isa = None;
         self
     }
 
@@ -87,12 +91,19 @@ impl Compiler {
     /// defining functions: their statements record their origins as they are defined.
     pub fn with_debug_ir_source(mut self, on: bool) -> Self {
         self.debug_ir_source = on;
+        self.isa = None;
+        self
+    }
+
+    /// Compiles with `isa`, a target ISA made for these settings (`None`: its own).
+    pub(crate) fn with_isa(mut self, isa: Option<OwnedTargetIsa>) -> Self {
+        self.isa = isa;
         self
     }
 
     /// Whether to keep readable text: the builder flag or [`DEBUG_IR_SOURCE`], on
     /// Cranelift only (LLVM keeps none, so records no origins either).
-    fn debug_ir_source(&self) -> bool {
+    pub(crate) fn debug_ir_source(&self) -> bool {
         (self.debug_ir_source || debug_ir_source_on()) && self.backend == JitBackend::Cranelift
     }
 
@@ -125,475 +136,7 @@ impl Compiler {
             fn_ptr: S::FN_PTR,
         });
 
-        crate::ffi::ExternRef::new(extern_id)
-    }
-
-    /// Define a unary function.
-    ///
-    /// The body function is called immediately to build the staged graph.
-    /// No Cranelift calls happen until `compile()` is called.
-    ///
-    /// The body function receives a [`Ctx`] that allows creating
-    /// local variables within the function.
-    ///
-    /// # Struct Pass-by-Value
-    ///
-    /// If `A` is a `#[repr(C)] Copy` struct, the function will accept the struct
-    /// by value at the Rust level (`fn(Point)`) and hold it as its fields' leaves, or
-    /// by a pointer to its storage when it has more than [`MAX_LEAVES`](crate::types::MAX_LEAVES).
-    pub fn fun1<A, OUT, F, BODY>(&mut self, name: &str, body_fn: F) -> FunRef1<A, OUT>
-    where
-        A: StagedType,
-        OUT: StagedType,
-        F: FnOnce(&Ctx, Var<A>) -> BODY,
-        BODY: Staged<Out = OUT> + 'static,
-    {
-        FunDef::make_fun1(
-            self.debug_ir_source(),
-            &mut self.next_var_id,
-            &mut self.functions,
-            name,
-            body_fn,
-        )
-    }
-
-    /// Define a recursive unary function.
-    ///
-    /// Similar to `fun1`, but the body function receives a reference to itself,
-    /// allowing for recursive calls. The function reference is passed as the first
-    /// argument to the body closure, followed by the [`Ctx`] and parameter.
-    ///
-    /// # Example
-    /// ```ignore
-    /// let factorial = compiler.fun1_rec("factorial", |f, ctx, x: Var<i64>| {
-    ///     // Can create local variables
-    ///     let temp = ctx.var(0i64);
-    ///     // Recursive call: f(x - 1)
-    ///     call1(f, sub(x, Const::<i64>::new(1)))
-    /// });
-    /// ```
-    pub fn fun1_rec<A, OUT, F, BODY>(&mut self, name: &str, body_fn: F) -> FunRef1<A, OUT>
-    where
-        A: StagedType,
-        OUT: StagedType,
-        F: FnOnce(FunRef1<A, OUT>, &Ctx, Var<A>) -> BODY,
-        BODY: Staged<Out = OUT> + 'static,
-    {
-        FunDef::make_fun1_rec(
-            self.debug_ir_source(),
-            &mut self.next_var_id,
-            &mut self.functions,
-            name,
-            body_fn,
-        )
-    }
-
-    /// Define a zero-argument function.
-    pub fn fun0<OUT, F, BODY>(&mut self, name: &str, body_fn: F) -> FunRef0<OUT>
-    where
-        OUT: StagedType,
-        F: FnOnce(&Ctx) -> BODY,
-        BODY: Staged<Out = OUT> + 'static,
-    {
-        FunDef::make_fun0(
-            self.debug_ir_source(),
-            &mut self.next_var_id,
-            &mut self.functions,
-            name,
-            body_fn,
-        )
-    }
-
-    /// Define a recursive zero-argument function.
-    pub fn fun0_rec<OUT, F, BODY>(&mut self, name: &str, body_fn: F) -> FunRef0<OUT>
-    where
-        OUT: StagedType,
-        F: FnOnce(FunRef0<OUT>, &Ctx) -> BODY,
-        BODY: Staged<Out = OUT> + 'static,
-    {
-        FunDef::make_fun0_rec(
-            self.debug_ir_source(),
-            &mut self.next_var_id,
-            &mut self.functions,
-            name,
-            body_fn,
-        )
-    }
-
-    /// Define a binary function.
-    pub fn fun2<A, B, OUT, F, BODY>(&mut self, name: &str, body_fn: F) -> FunRef2<A, B, OUT>
-    where
-        A: StagedType,
-        B: StagedType,
-        OUT: StagedType,
-        F: FnOnce(&Ctx, Var<A>, Var<B>) -> BODY,
-        BODY: Staged<Out = OUT> + 'static,
-    {
-        FunDef::make_fun2(
-            self.debug_ir_source(),
-            &mut self.next_var_id,
-            &mut self.functions,
-            name,
-            body_fn,
-        )
-    }
-
-    /// Define a recursive binary function.
-    pub fn fun2_rec<A, B, OUT, F, BODY>(&mut self, name: &str, body_fn: F) -> FunRef2<A, B, OUT>
-    where
-        A: StagedType,
-        B: StagedType,
-        OUT: StagedType,
-        F: FnOnce(FunRef2<A, B, OUT>, &Ctx, Var<A>, Var<B>) -> BODY,
-        BODY: Staged<Out = OUT> + 'static,
-    {
-        FunDef::make_fun2_rec(
-            self.debug_ir_source(),
-            &mut self.next_var_id,
-            &mut self.functions,
-            name,
-            body_fn,
-        )
-    }
-
-    /// Define a ternary function.
-    pub fn fun3<A, B, C, OUT, F, BODY>(&mut self, name: &str, body_fn: F) -> FunRef3<A, B, C, OUT>
-    where
-        A: StagedType,
-        B: StagedType,
-        C: StagedType,
-        OUT: StagedType,
-        F: FnOnce(&Ctx, Var<A>, Var<B>, Var<C>) -> BODY,
-        BODY: Staged<Out = OUT> + 'static,
-    {
-        FunDef::make_fun3(
-            self.debug_ir_source(),
-            &mut self.next_var_id,
-            &mut self.functions,
-            name,
-            body_fn,
-        )
-    }
-
-    /// Define a recursive ternary function.
-    pub fn fun3_rec<A, B, C, OUT, F, BODY>(
-        &mut self,
-        name: &str,
-        body_fn: F,
-    ) -> FunRef3<A, B, C, OUT>
-    where
-        A: StagedType,
-        B: StagedType,
-        C: StagedType,
-        OUT: StagedType,
-        F: FnOnce(FunRef3<A, B, C, OUT>, &Ctx, Var<A>, Var<B>, Var<C>) -> BODY,
-        BODY: Staged<Out = OUT> + 'static,
-    {
-        FunDef::make_fun3_rec(
-            self.debug_ir_source(),
-            &mut self.next_var_id,
-            &mut self.functions,
-            name,
-            body_fn,
-        )
-    }
-
-    /// Define a 4-parameter function.
-    pub fn fun4<A, B, C, D, OUT, F, BODY>(
-        &mut self,
-        name: &str,
-        body_fn: F,
-    ) -> FunRef4<A, B, C, D, OUT>
-    where
-        A: StagedType,
-        B: StagedType,
-        C: StagedType,
-        D: StagedType,
-        OUT: StagedType,
-        F: FnOnce(&Ctx, Var<A>, Var<B>, Var<C>, Var<D>) -> BODY,
-        BODY: Staged<Out = OUT> + 'static,
-    {
-        FunDef::make_fun4(
-            self.debug_ir_source(),
-            &mut self.next_var_id,
-            &mut self.functions,
-            name,
-            body_fn,
-        )
-    }
-
-    /// Define a recursive 4-parameter function.
-    pub fn fun4_rec<A, B, C, D, OUT, F, BODY>(
-        &mut self,
-        name: &str,
-        body_fn: F,
-    ) -> FunRef4<A, B, C, D, OUT>
-    where
-        A: StagedType,
-        B: StagedType,
-        C: StagedType,
-        D: StagedType,
-        OUT: StagedType,
-        F: FnOnce(FunRef4<A, B, C, D, OUT>, &Ctx, Var<A>, Var<B>, Var<C>, Var<D>) -> BODY,
-        BODY: Staged<Out = OUT> + 'static,
-    {
-        FunDef::make_fun4_rec(
-            self.debug_ir_source(),
-            &mut self.next_var_id,
-            &mut self.functions,
-            name,
-            body_fn,
-        )
-    }
-
-    /// Define a 5-parameter function.
-    pub fn fun5<A, B, C, D, E, OUT, F, BODY>(
-        &mut self,
-        name: &str,
-        body_fn: F,
-    ) -> FunRef5<A, B, C, D, E, OUT>
-    where
-        A: StagedType,
-        B: StagedType,
-        C: StagedType,
-        D: StagedType,
-        E: StagedType,
-        OUT: StagedType,
-        F: FnOnce(&Ctx, Var<A>, Var<B>, Var<C>, Var<D>, Var<E>) -> BODY,
-        BODY: Staged<Out = OUT> + 'static,
-    {
-        FunDef::make_fun5(
-            self.debug_ir_source(),
-            &mut self.next_var_id,
-            &mut self.functions,
-            name,
-            body_fn,
-        )
-    }
-
-    /// Define a recursive 5-parameter function.
-    pub fn fun5_rec<A, B, C, D, E, OUT, F, BODY>(
-        &mut self,
-        name: &str,
-        body_fn: F,
-    ) -> FunRef5<A, B, C, D, E, OUT>
-    where
-        A: StagedType,
-        B: StagedType,
-        C: StagedType,
-        D: StagedType,
-        E: StagedType,
-        OUT: StagedType,
-        F: FnOnce(
-            FunRef5<A, B, C, D, E, OUT>,
-            &Ctx,
-            Var<A>,
-            Var<B>,
-            Var<C>,
-            Var<D>,
-            Var<E>,
-        ) -> BODY,
-        BODY: Staged<Out = OUT> + 'static,
-    {
-        FunDef::make_fun5_rec(
-            self.debug_ir_source(),
-            &mut self.next_var_id,
-            &mut self.functions,
-            name,
-            body_fn,
-        )
-    }
-
-    /// Define a 6-parameter function.
-    pub fn fun6<A, B, C, D, E, FF, OUT, FN, BODY>(
-        &mut self,
-        name: &str,
-        body_fn: FN,
-    ) -> FunRef6<A, B, C, D, E, FF, OUT>
-    where
-        A: StagedType,
-        B: StagedType,
-        C: StagedType,
-        D: StagedType,
-        E: StagedType,
-        FF: StagedType,
-        OUT: StagedType,
-        FN: FnOnce(&Ctx, Var<A>, Var<B>, Var<C>, Var<D>, Var<E>, Var<FF>) -> BODY,
-        BODY: Staged<Out = OUT> + 'static,
-    {
-        FunDef::make_fun6(
-            self.debug_ir_source(),
-            &mut self.next_var_id,
-            &mut self.functions,
-            name,
-            body_fn,
-        )
-    }
-
-    /// Define a recursive 6-parameter function.
-    pub fn fun6_rec<A, B, C, D, E, FF, OUT, FN, BODY>(
-        &mut self,
-        name: &str,
-        body_fn: FN,
-    ) -> FunRef6<A, B, C, D, E, FF, OUT>
-    where
-        A: StagedType,
-        B: StagedType,
-        C: StagedType,
-        D: StagedType,
-        E: StagedType,
-        FF: StagedType,
-        OUT: StagedType,
-        FN: FnOnce(
-            FunRef6<A, B, C, D, E, FF, OUT>,
-            &Ctx,
-            Var<A>,
-            Var<B>,
-            Var<C>,
-            Var<D>,
-            Var<E>,
-            Var<FF>,
-        ) -> BODY,
-        BODY: Staged<Out = OUT> + 'static,
-    {
-        FunDef::make_fun6_rec(
-            self.debug_ir_source(),
-            &mut self.next_var_id,
-            &mut self.functions,
-            name,
-            body_fn,
-        )
-    }
-
-    /// Define a 7-parameter function.
-    pub fn fun7<A, B, C, D, E, FF, G, OUT, FN, BODY>(
-        &mut self,
-        name: &str,
-        body_fn: FN,
-    ) -> FunRef7<A, B, C, D, E, FF, G, OUT>
-    where
-        A: StagedType,
-        B: StagedType,
-        C: StagedType,
-        D: StagedType,
-        E: StagedType,
-        FF: StagedType,
-        G: StagedType,
-        OUT: StagedType,
-        FN: FnOnce(&Ctx, Var<A>, Var<B>, Var<C>, Var<D>, Var<E>, Var<FF>, Var<G>) -> BODY,
-        BODY: Staged<Out = OUT> + 'static,
-    {
-        FunDef::make_fun7(
-            self.debug_ir_source(),
-            &mut self.next_var_id,
-            &mut self.functions,
-            name,
-            body_fn,
-        )
-    }
-
-    /// Define a recursive 7-parameter function.
-    pub fn fun7_rec<A, B, C, D, E, FF, G, OUT, FN, BODY>(
-        &mut self,
-        name: &str,
-        body_fn: FN,
-    ) -> FunRef7<A, B, C, D, E, FF, G, OUT>
-    where
-        A: StagedType,
-        B: StagedType,
-        C: StagedType,
-        D: StagedType,
-        E: StagedType,
-        FF: StagedType,
-        G: StagedType,
-        OUT: StagedType,
-        FN: FnOnce(
-            FunRef7<A, B, C, D, E, FF, G, OUT>,
-            &Ctx,
-            Var<A>,
-            Var<B>,
-            Var<C>,
-            Var<D>,
-            Var<E>,
-            Var<FF>,
-            Var<G>,
-        ) -> BODY,
-        BODY: Staged<Out = OUT> + 'static,
-    {
-        FunDef::make_fun7_rec(
-            self.debug_ir_source(),
-            &mut self.next_var_id,
-            &mut self.functions,
-            name,
-            body_fn,
-        )
-    }
-
-    /// Define an 8-parameter function.
-    pub fn fun8<A, B, C, D, E, FF, G, H, OUT, FN, BODY>(
-        &mut self,
-        name: &str,
-        body_fn: FN,
-    ) -> FunRef8<A, B, C, D, E, FF, G, H, OUT>
-    where
-        A: StagedType,
-        B: StagedType,
-        C: StagedType,
-        D: StagedType,
-        E: StagedType,
-        FF: StagedType,
-        G: StagedType,
-        H: StagedType,
-        OUT: StagedType,
-        FN: FnOnce(&Ctx, Var<A>, Var<B>, Var<C>, Var<D>, Var<E>, Var<FF>, Var<G>, Var<H>) -> BODY,
-        BODY: Staged<Out = OUT> + 'static,
-    {
-        FunDef::make_fun8(
-            self.debug_ir_source(),
-            &mut self.next_var_id,
-            &mut self.functions,
-            name,
-            body_fn,
-        )
-    }
-
-    /// Define a recursive 8-parameter function.
-    pub fn fun8_rec<A, B, C, D, E, FF, G, H, OUT, FN, BODY>(
-        &mut self,
-        name: &str,
-        body_fn: FN,
-    ) -> FunRef8<A, B, C, D, E, FF, G, H, OUT>
-    where
-        A: StagedType,
-        B: StagedType,
-        C: StagedType,
-        D: StagedType,
-        E: StagedType,
-        FF: StagedType,
-        G: StagedType,
-        H: StagedType,
-        OUT: StagedType,
-        FN: FnOnce(
-            FunRef8<A, B, C, D, E, FF, G, H, OUT>,
-            &Ctx,
-            Var<A>,
-            Var<B>,
-            Var<C>,
-            Var<D>,
-            Var<E>,
-            Var<FF>,
-            Var<G>,
-            Var<H>,
-        ) -> BODY,
-        BODY: Staged<Out = OUT> + 'static,
-    {
-        FunDef::make_fun8_rec(
-            self.debug_ir_source(),
-            &mut self.next_var_id,
-            &mut self.functions,
-            name,
-            body_fn,
-        )
+        crate::ffi::ExternRef::new(self.brand.id(extern_id))
     }
 
     /// Compile an expression to native code.
@@ -628,6 +171,7 @@ impl Compiler {
     fn compile_llvm<S: Staged>(self, expr: S) -> Result<Compiled<S::Out>, CompileError> {
         let return_info = TypeInfo::from_staged_type::<S::Out>();
         let (executable, main_ptr, kept) = crate::llvm::assemble(
+            self.brand,
             self.functions,
             &self.extern_functions,
             &return_info,
@@ -661,38 +205,10 @@ impl Compiler {
         let source_dir = debug_ir_source
             .then(crate::cranelift::source::source_dir)
             .flatten();
-        // Create the ISA: optimisation level and other performance settings
-        let mut flag_builder = settings::builder();
-        // Cranelift's optimiser rebuilds pure instructions without their ids, so readable
-        // text is kept unoptimised: every line keeps its id, at the cost of running code
-        // that differs from the optimised build's.
-        let opt_level = if debug_ir_source { "none" } else { "speed" };
-        flag_builder
-            .set("opt_level", opt_level)
-            .map_err(|e| CompileError::JitError(e.to_string()))?;
-        // The IR verifier catches malformed CLIF — mis-ordered `seal_block` above
-        // all — which is worth the ~3x compile-time cost while authoring codegen,
-        // and not worth it once the emitted shapes are known good. Debug builds
-        // keep the net; release builds pay only for what they use.
-        if !cfg!(debug_assertions) {
-            flag_builder
-                .set("enable_verifier", "false")
-                .map_err(|e| CompileError::JitError(e.to_string()))?;
-        }
-        flag_builder
-            .set("use_colocated_libcalls", "true")
-            .map_err(|e| CompileError::JitError(e.to_string()))?;
-        // The Spectre guard on a jump table index (`csdb` on aarch64) protects a wasm
-        // sandbox from its guest; a kernel is trusted code, and `switch` is in its hot
-        // loops.
-        flag_builder
-            .set("enable_table_access_spectre_mitigation", "false")
-            .map_err(|e| CompileError::JitError(e.to_string()))?;
-        let isa_builder =
-            cranelift_native::builder().map_err(|e| CompileError::JitError(e.to_string()))?;
-        let isa = isa_builder
-            .finish(settings::Flags::new(flag_builder))
-            .map_err(|e| CompileError::JitError(e.to_string()))?;
+        let isa = match self.isa {
+            Some(ref isa) => isa.clone(),
+            None => make_isa(debug_ir_source)?,
+        };
 
         // Create the JIT module with optimized ISA
         let mut builder = JITBuilder::with_isa(isa, default_libcall_names());
@@ -843,6 +359,7 @@ impl Compiler {
                             scope_depth: 0,
                             kept: Vec::new(),
                             hoist_depth: None,
+                            brand: self.brand,
                         };
                         func::emit_function_body(
                             &mut ctx,
@@ -938,6 +455,7 @@ impl Compiler {
                         scope_depth: 0,
                         kept: Vec::new(),
                         hoist_depth: None,
+                        brand: self.brand,
                     };
                     func::emit_function_body(
                         &mut ctx,

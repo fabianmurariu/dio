@@ -105,9 +105,14 @@ RUST_LMS_DEBUG_IR=1 cargo test -p rust-lms <name> -- --nocapture
 - **Operations as types** (`src/num/ops.rs`) — `Add<L,R>`, `Lt<L,R>`, … are generic
   structs, not enum variants; bounds enforce type safety; comparisons are
   heterogeneous (`Out = BoolType`). `select`/`min`/`max` are branchless.
-- **Compiler & functions** (`src/func.rs`, `func_impl.rs`, `func_def.rs`) —
-  `Compiler` owns definitions; `fun0..8`(`_rec`) define functions; `compile`
-  performs ABI lowering and JIT; `Compiled::run()`/`as_fn()` execute.
+- **Compiler & functions** (`src/func.rs`, `func_impl.rs`,
+  `compiler_funs.rs`) — `Compiler` is one compile: it owns definitions;
+  `fun0..9`(`_rec`) define functions; `compile` performs ABI lowering and JIT;
+  `Compiled::run()`/`as_fn()` execute. A `Jit` (`src/jit.rs`) is `Send + Sync`
+  and outlives compiles: any thread makes a `Compiler` from it (`jit.compiler()`),
+  sharing the Cranelift target ISA, and compiles at once with no lock. A handle
+  (`FunRefN`, `ExternRef`) is branded with its compile; used in another, staging
+  panics. LLVM compiles share their thread's MLIR context, replaced every 256.
 - **Authoring style** — imperative `Ctx`: `ctx.var`/`bind`/`store`/`emit`/
   `if_then`/`if_then_else`/`while_loop`/`break_loop`. `&Ctx` is a shared handle
   (`Rc<RefCell<..>>`); statements land in the innermost open scope, so closures
